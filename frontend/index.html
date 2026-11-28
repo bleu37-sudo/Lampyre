@@ -646,10 +646,23 @@
       padding-top: 12px;
     }
 
-    .compare-overlay { display: none; position: absolute; inset: 0; pointer-events: none; }
+    .compare-overlay { display: none; position: absolute; inset: 0; pointer-events: auto; cursor: ew-resize; touch-action: none; user-select: none; }
     .compare-overlay img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill; }
     .compare-after-wrap { position: absolute; inset: 0; overflow: hidden; }
-    .compare-line { position: absolute; top: 0; bottom: 0; width: 2px; background: #fff; }
+    .compare-line { position: absolute; top: 0; bottom: 0; width: 2px; background: #fff; pointer-events: none; }
+    .compare-line::after {
+      content: "";
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      width: 18px;
+      height: 18px;
+      transform: translate(-50%, -50%);
+      border: 2px solid #fff;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.55);
+    }
     .compare-bar {
       display: none;
       position: absolute;
@@ -1190,6 +1203,7 @@
     let isProcessing = false;
     let serverProcessing = false;
     let compareActive = false;
+    let compareDragging = false;
     let settingsSyncedOnce = false;
     let currentFileBaseName = "Lampyre";
     let zoomScale = 0; // 0 = ajusté à l'écran
@@ -2419,9 +2433,46 @@
 
     function updateCompare(val) {
       const pct = Number(val);
+      document.getElementById("compareSlider").value = String(pct);
       document.getElementById("compareAfterWrap").style.clipPath = `inset(0 ${100 - pct}% 0 0)`;
       document.getElementById("compareLine").style.left = `${pct}%`;
     }
+
+    const compareOverlay = document.getElementById("compareOverlay");
+
+    function moveCompareFromPointer(event) {
+      const rect = compareOverlay.getBoundingClientRect();
+      if (!rect.width) return;
+      const pct = Math.max(0, Math.min(100, ((event.clientX - rect.left) / rect.width) * 100));
+      updateCompare(pct);
+    }
+
+    compareOverlay.addEventListener("pointerdown", (event) => {
+      if (!compareActive || (event.pointerType === "mouse" && event.button !== 0)) return;
+      event.preventDefault();
+      compareDragging = true;
+      compareOverlay.setPointerCapture(event.pointerId);
+      moveCompareFromPointer(event);
+    });
+
+    compareOverlay.addEventListener("pointermove", (event) => {
+      if (!compareDragging) return;
+      event.preventDefault();
+      moveCompareFromPointer(event);
+    });
+
+    compareOverlay.addEventListener("pointerup", (event) => {
+      if (!compareDragging) return;
+      moveCompareFromPointer(event);
+      compareDragging = false;
+      if (compareOverlay.hasPointerCapture(event.pointerId)) {
+        compareOverlay.releasePointerCapture(event.pointerId);
+      }
+    });
+
+    compareOverlay.addEventListener("pointercancel", () => {
+      compareDragging = false;
+    });
 
     function buildMaskedCropData(includeMaskOverlay = false) {
       const w = maskCanvas.width;
