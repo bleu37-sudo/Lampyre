@@ -3,7 +3,7 @@ runtime/
 data/
 dist/
 test_install/
-lampyre.zip
+!lampyre.zip
 
 # Caches Python
 __pycache__/
