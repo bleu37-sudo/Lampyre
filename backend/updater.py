@@ -1,10 +1,12 @@
 import json
 import os
+import re
 import shutil
 import ssl
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
 import urllib.error
 import zipfile
@@ -29,6 +31,7 @@ class Updater:
         self.pending_restart = False
         self.last_error = ""
         self.latest_version = ""
+        self.remote_branch = self.branch
         self.release_url = ""
         self.download_url = ""
 
@@ -52,12 +55,25 @@ class Updater:
             value = value[1:]
         return value
 
+    @staticmethod
+    def _version_key(version: str):
+        value = Updater._normalize_version(version)
+        match = re.match(r"^(\d+(?:\.\d+)*)", value)
+        if not match:
+            return ()
+        parts = tuple(int(part) for part in match.group(1).split("."))
+        width = max(len(parts), 3)
+        parts += (0,) * (width - len(parts))
+        prerelease = re.search(r"(?:-|[^0-9])([a-z][a-z0-9]*)", value, re.I)
+        return (*parts, 1 if prerelease is None else 0)
+
     def _urlopen(self, url: str):
         request = urllib.request.Request(
             url,
             headers={
                 "Accept": "application/vnd.github+json",
                 "User-Agent": "Lampyre-Updater/1.0",
+                "Cache-Control": "no-cache",
             },
         )
         context = ssl.create_default_context()
@@ -68,14 +84,27 @@ class Updater:
             self.last_error = ""
             self.downloading = False
         try:
-            version_url = (
-                f"https://raw.githubusercontent.com/"
-                f"{self.owner}/{self.repo}/{self.branch}/VERSION"
-            )
-            with self._urlopen(version_url) as response:
-                latest = self._normalize_version(
-                    response.read().decode("utf-8")
+            latest = ""
+            branches = [self.branch]
+            if self.branch == "main":
+                branches.append("master")
+            for branch in branches:
+                version_url = (
+                    f"https://raw.githubusercontent.com/"
+                    f"{self.owner}/{self.repo}/{branch}/VERSION"
+                    f"?cachebust={int(time.time())}"
                 )
+                try:
+                    with self._urlopen(version_url) as response:
+                        latest = self._normalize_version(
+                            response.read().decode("utf-8")
+                        )
+                    if latest:
+                        self.remote_branch = branch
+                        break
+                except urllib.error.HTTPError as exc:
+                    if exc.code != 404:
+                        raise
             if not latest:
                 raise RuntimeError("Le fichier VERSION distant est vide.")
 
@@ -92,18 +121,20 @@ class Updater:
                 if not download_url:
                     download_url = str(release.get("zipball_url") or "")
                 release_url = str(release.get("html_url") or release_url)
-            except urllib.error.HTTPError as exc:
-                if exc.code != 404:
-                    raise
+            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+                download_url = ""
 
             if not download_url:
                 download_url = (
                     f"https://raw.githubusercontent.com/"
-                    f"{self.owner}/{self.repo}/{self.branch}/{self.asset_name}"
+                    f"{self.owner}/{self.repo}/{self.remote_branch}/{self.asset_name}"
+                    f"?cachebust={int(time.time())}"
                 )
 
             current = self._normalize_version(self.current_version())
-            update_available = latest != current and bool(latest)
+            update_available = bool(latest) and bool(current)
+            if update_available:
+                update_available = self._version_key(latest) > self._version_key(current)
             with self.lock:
                 self.latest_version = latest
                 self.release_url = release_url
@@ -117,9 +148,9 @@ class Updater:
     def status_locked(self, update_available: Optional[bool] = None) -> dict:
         if update_available is None:
             current = self.current_version()
-            update_available = bool(self.latest_version) and (
-                self._normalize_version(self.latest_version) != self._normalize_version(current)
-            )
+            update_available = bool(self.latest_version) and bool(current)
+            if update_available:
+                update_available = self._version_key(self.latest_version) > self._version_key(current)
         return {
             "current_version": self.current_version(),
             "latest_version": self.latest_version,
