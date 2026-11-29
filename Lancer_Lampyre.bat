@@ -9,6 +9,19 @@ set "RUNTIME_DIR=%~dp0runtime"
 set "PY_EXE=%RUNTIME_DIR%\python.exe"
 set "READY_MARKER=%RUNTIME_DIR%\.lampyre_ready"
 set "SETUP_ONLY=0"
+set "CUDA_INDEX=cu124"
+set "GPU_NAME="
+for /f "delims=" %%G in ('nvidia-smi --query-gpu=name --format=csv,noheader 2^>nul') do (
+    if not defined GPU_NAME set "GPU_NAME=%%G"
+)
+for /f "tokens=1 delims=. " %%C in ('nvidia-smi --query-gpu=compute_cap --format=csv,noheader,nounits 2^>nul') do (
+    if %%C GEq 10 set "CUDA_INDEX=cu128"
+)
+if "%CUDA_INDEX%"=="cu124" if "%GPU_NAME%"=="" (
+    for /f "delims=" %%G in ('powershell -NoProfile -Command "(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'NVIDIA|GeForce' } | Select-Object -First 1 -ExpandProperty Name)" 2^>nul') do (
+        set "GPU_NAME=%%G"
+    )
+)
 if /i "%~1"=="--setup-only" set "SETUP_ONLY=1"
 if "%LAMPYRE_SETUP_ONLY%"=="1" set "SETUP_ONLY=1"
 
@@ -18,6 +31,12 @@ if not exist "%READY_MARKER%" goto :install_runtime
 if %ERRORLEVEL% NEQ 0 (
     echo [REPARATION] Le runtime Python existe, mais PyTorch ne se charge pas.
     echo [REPARATION] Reinstallation des composants avec verification du Redistributable VC++.
+    goto :install_runtime
+)
+"%PY_EXE%" -c "import sys,torch; ok=torch.cuda.is_available(); major=torch.cuda.get_device_capability(0)[0] if ok else 0; cuda=(torch.version.cuda or ''); expected=(major >= 10 and cuda.startswith('12.8')) or (6 <= major < 10 and cuda.startswith('12.4')); sys.exit(0 if ok and major >= 6 and expected else 1)"
+if %ERRORLEVEL% NEQ 0 (
+    echo [REPARATION] Runtime CUDA incompatible ou non initialise sur "%GPU_NAME%".
+    echo [REPARATION] Reinstallation de PyTorch pour l'architecture de la carte detectee.
     goto :install_runtime
 )
 goto :start_app
@@ -93,8 +112,12 @@ set "VC_REDIST=%RUNTIME_DIR%\vc_redist.x64.exe"
 call :install_vc_redist
 if %ERRORLEVEL% NEQ 0 goto :fail
 
-echo [SETUP 4/5] Installation de PyTorch CUDA 12.4 pour GPU NVIDIA...
-"%PY_EXE%" -m pip install --no-warn-script-location --index-url https://download.pytorch.org/whl/cu124 torch torchvision
+if "%CUDA_INDEX%"=="cu128" (
+    echo [SETUP 4/5] Installation de PyTorch CUDA 12.8 pour GPU NVIDIA Blackwell detecte : %GPU_NAME%
+) else (
+    echo [SETUP 4/5] Installation de PyTorch CUDA 12.4 pour GPU NVIDIA : %GPU_NAME%
+)
+"%PY_EXE%" -m pip install --no-warn-script-location --index-url "https://download.pytorch.org/whl/%CUDA_INDEX%" torch torchvision
 if %ERRORLEVEL% NEQ 0 (
     echo [ERREUR] Echec de l'installation de PyTorch CUDA.
     goto :fail
@@ -104,6 +127,13 @@ echo [SETUP 5/5] Installation des bibliotheques diffusers, transformers, fastapi
 "%PY_EXE%" -m pip install --no-warn-script-location -r "%~dp0requirements.txt"
 if %ERRORLEVEL% NEQ 0 (
     echo [ERREUR] Echec de l'installation des dependances Python.
+    goto :fail
+)
+
+"%PY_EXE%" -c "import sys,torch; ok=torch.cuda.is_available(); major=torch.cuda.get_device_capability(0)[0] if ok else 0; cuda=(torch.version.cuda or ''); expected=(major >= 10 and cuda.startswith('12.8')) or (6 <= major < 10 and cuda.startswith('12.4')); sys.exit(0 if ok and major >= 6 and expected else 1)"
+if %ERRORLEVEL% NEQ 0 (
+    echo [ERREUR] PyTorch est installe, mais CUDA ne reconnait pas "%GPU_NAME%".
+    echo [ERREUR] Verifiez le pilote NVIDIA et redemarrez Windows avant de relancer Lampyre.
     goto :fail
 )
 

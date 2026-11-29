@@ -153,6 +153,44 @@ class FiboTurboEngine:
             return f"{hw_name} (CUDA non actif)"
         return "Processeur (CPU)"
 
+    def _get_cuda_arch_info(self) -> dict:
+        info = {
+            "cuda_version": torch.version.cuda or "",
+            "compute_capability": "",
+            "blackwell": False,
+            "bf16_supported": False,
+            "architecture": "inconnue",
+            "supported": False,
+        }
+        if not torch.cuda.is_available():
+            return info
+        try:
+            major, minor = torch.cuda.get_device_capability(0)
+            info["compute_capability"] = f"{major}.{minor}"
+            info["blackwell"] = major >= 12
+            info["supported"] = major >= 6
+            if major >= 12:
+                info["architecture"] = "Blackwell"
+            elif major == 10 or major == 11:
+                info["architecture"] = "Blackwell"
+            elif major == 9:
+                info["architecture"] = "Hopper"
+            elif major == 8 and minor >= 9:
+                info["architecture"] = "Ada Lovelace"
+            elif major == 8:
+                info["architecture"] = "Ampere"
+            elif major == 7 and minor >= 5:
+                info["architecture"] = "Turing"
+            elif major == 7:
+                info["architecture"] = "Volta"
+            elif major == 6:
+                info["architecture"] = "Pascal"
+            if hasattr(torch.cuda, "is_bf16_supported"):
+                info["bf16_supported"] = bool(torch.cuda.is_bf16_supported())
+        except Exception:
+            pass
+        return info
+
     def _query_vram_mb(self) -> tuple[float, float]:
         if self.device == "cuda" and torch.cuda.is_available():
             try:
@@ -225,6 +263,7 @@ class FiboTurboEngine:
             "downloaded": self.is_model_downloaded(),
             "device": self.device,
             "gpu_name": self.gpu_name,
+            "cuda": self._get_cuda_arch_info(),
             "dtype": str(self.loaded_dtype).replace("torch.", "") if self.loaded_dtype else "auto",
             "offload_mode": self.offload_mode,
             "active_profile": profile,
@@ -670,6 +709,13 @@ class FiboTurboEngine:
 
         vram_txt = f"{total_vram:.0f} Mo total / {free_vram:.0f} Mo libres" if total_vram > 0 else "N/A"
         notify(f"[MATÉRIEL] {self.device.upper()} ({self.gpu_name}) | VRAM : {vram_txt} | Profil : {profile.upper()}")
+        cuda_arch = self._get_cuda_arch_info()
+        if cuda_arch["compute_capability"]:
+            notify(
+                f"[CUDA] PyTorch {torch.__version__} / CUDA {cuda_arch['cuda_version'] or 'inconnu'} "
+                f"| {cuda_arch['architecture']} SM {cuda_arch['compute_capability']} "
+                f"| BF16 {'compatible' if cuda_arch['bf16_supported'] else 'non compatible'}"
+            )
 
         local_ready = self.is_model_downloaded()
         if local_ready:
