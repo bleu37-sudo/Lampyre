@@ -267,11 +267,25 @@ class Updater:
 
         def stop_and_restart():
             try:
-                subprocess.Popen(
-                    [sys.executable, str(self.app_root / "launcher.py")],
-                    cwd=str(self.app_root),
-                    close_fds=True,
-                )
+                bat_path = self.app_root / "Lancer_Lampyre.bat"
+                if os.name == "nt" and bat_path.exists():
+                    subprocess.Popen(
+                        [
+                            os.environ.get("COMSPEC", "cmd.exe"),
+                            "/d",
+                            "/s",
+                            "/c",
+                            f'call ""{bat_path}""',
+                        ],
+                        cwd=str(self.app_root),
+                        close_fds=True,
+                    )
+                else:
+                    subprocess.Popen(
+                        [sys.executable, str(self.app_root / "launcher.py")],
+                        cwd=str(self.app_root),
+                        close_fds=True,
+                    )
             except Exception:
                 pass
             os._exit(0)

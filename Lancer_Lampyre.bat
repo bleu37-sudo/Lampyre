@@ -10,19 +10,37 @@ set "PY_EXE=%RUNTIME_DIR%\python.exe"
 set "READY_MARKER=%RUNTIME_DIR%\.lampyre_ready"
 set "SETUP_ONLY=0"
 set "CUDA_INDEX=cu124"
+set "TORCH_VERSION=2.6.0"
+set "TORCHVISION_VERSION=0.21.0"
 set "GPU_NAME="
-for /f "delims=" %%G in ('nvidia-smi --query-gpu=name --format=csv,noheader 2^>nul') do (
-    if not defined GPU_NAME set "GPU_NAME=%%G"
+
+REM Détection principale par Windows (fonctionne indépendamment des options supportées par nvidia-smi).
+for /f "delims=" %%G in ('powershell -NoProfile -Command "(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'NVIDIA|GeForce|RTX|Quadro|Tesla' } | Select-Object -ExpandProperty Name) -join '; '" 2^>nul') do (
+    set "GPU_NAME=%%G"
 )
-echo(!GPU_NAME! | findstr /I /C:"RTX 50" /C:"RTX50" /C:"Blackwell" >nul
+
+echo(!GPU_NAME! | findstr /I /C:"RTX 50" /C:"RTX50" /C:"Blackwell" /C:"B100" /C:"B200" /C:"GB200" >nul
 if !ERRORLEVEL! EQU 0 set "CUDA_INDEX=cu128"
-for /f "tokens=1 delims=. " %%C in ('nvidia-smi --query-gpu=compute_cap --format=csv,noheader,nounits 2^>nul') do (
-    if %%C GEq 10 set "CUDA_INDEX=cu128"
-)
-if "%CUDA_INDEX%"=="cu124" if "%GPU_NAME%"=="" (
-    for /f "delims=" %%G in ('powershell -NoProfile -Command "(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'NVIDIA|GeForce' } | Select-Object -First 1 -ExpandProperty Name)" 2^>nul') do (
-        set "GPU_NAME=%%G"
+
+if exist "%PY_EXE%" (
+    for /f "delims=" %%G in ('"%PY_EXE%" -c "import torch; print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else '')" 2^>nul') do (
+        if not defined GPU_NAME set "GPU_NAME=%%G"
     )
+    echo(!GPU_NAME! | findstr /I /C:"RTX 50" /C:"RTX50" /C:"Blackwell" /C:"B100" /C:"B200" /C:"GB200" >nul
+    if !ERRORLEVEL! EQU 0 set "CUDA_INDEX=cu128"
+    for /f "tokens=1 delims=." %%C in ('"%PY_EXE%" -c "import torch; print(torch.cuda.get_device_capability(0)[0] if torch.cuda.is_available() else 0)" 2^>nul') do (
+        if %%C GEq 10 set "CUDA_INDEX=cu128"
+    )
+)
+
+if "%GPU_NAME%"=="" (
+    for /f "skip=1 delims=" %%G in ('nvidia-smi --query-gpu=name --format=csv 2^>nul') do (
+        if not defined GPU_NAME set "GPU_NAME=%%G"
+    )
+)
+if "%CUDA_INDEX%"=="cu128" (
+    set "TORCH_VERSION=2.7.1"
+    set "TORCHVISION_VERSION=0.22.1"
 )
 if /i "%~1"=="--setup-only" set "SETUP_ONLY=1"
 if "%LAMPYRE_SETUP_ONLY%"=="1" set "SETUP_ONLY=1"
@@ -35,7 +53,7 @@ if %ERRORLEVEL% NEQ 0 (
     echo [REPARATION] Reinstallation des composants avec verification du Redistributable VC++.
     goto :install_runtime
 )
-"%PY_EXE%" -c "import sys,torch; ok=torch.cuda.is_available(); major=torch.cuda.get_device_capability(0)[0] if ok else 0; cuda=(torch.version.cuda or ''); arch=tuple(torch._C._cuda_get_arch_flags()) if hasattr(torch._C,'_cuda_get_arch_flags') else (); sm120=any('120' in str(x) for x in arch); expected=(major >= 10 and cuda.startswith('12.8') and sm120) or (6 <= major < 10 and cuda.startswith('12.4')); sys.exit(0 if ok and major >= 6 and expected else 1)"
+"%PY_EXE%" -c "import sys,torch; ok=torch.cuda.is_available(); major=torch.cuda.get_device_capability(0)[0] if ok else 0; cuda=(torch.version.cuda or ''); expected=(major >= 10 and cuda.startswith('12.8')) or (5 <= major < 10 and cuda.startswith('12.4')); probe=ok and bool((torch.ones(1,device='cuda') + 1).item() == 2); sys.exit(0 if ok and probe and major >= 5 and expected else 1)"
 if %ERRORLEVEL% NEQ 0 (
     echo [REPARATION] Runtime CUDA incompatible ou non initialise sur "%GPU_NAME%".
     echo [REPARATION] Reinstallation de PyTorch pour l'architecture de la carte detectee.
@@ -120,7 +138,7 @@ if "%CUDA_INDEX%"=="cu128" (
     echo [SETUP 4/5] Installation de PyTorch CUDA 12.4 pour GPU NVIDIA : %GPU_NAME%
 )
 "%PY_EXE%" -m pip uninstall -y torch torchvision
-"%PY_EXE%" -m pip install --no-warn-script-location --upgrade --force-reinstall --index-url "https://download.pytorch.org/whl/%CUDA_INDEX%" torch torchvision
+"%PY_EXE%" -m pip install --no-warn-script-location --no-cache-dir --upgrade --force-reinstall --index-url "https://download.pytorch.org/whl/%CUDA_INDEX%" "torch==%TORCH_VERSION%" "torchvision==%TORCHVISION_VERSION%"
 if %ERRORLEVEL% NEQ 0 (
     echo [ERREUR] Echec de l'installation de PyTorch CUDA.
     goto :fail
@@ -133,7 +151,7 @@ if %ERRORLEVEL% NEQ 0 (
     goto :fail
 )
 
-"%PY_EXE%" -c "import sys,torch; ok=torch.cuda.is_available(); major=torch.cuda.get_device_capability(0)[0] if ok else 0; cuda=(torch.version.cuda or ''); arch=tuple(torch._C._cuda_get_arch_flags()) if hasattr(torch._C,'_cuda_get_arch_flags') else (); sm120=any('120' in str(x) for x in arch); expected=(major >= 10 and cuda.startswith('12.8') and sm120) or (6 <= major < 10 and cuda.startswith('12.4')); sys.exit(0 if ok and major >= 6 and expected else 1)"
+"%PY_EXE%" -c "import sys,torch; ok=torch.cuda.is_available(); major=torch.cuda.get_device_capability(0)[0] if ok else 0; cuda=(torch.version.cuda or ''); expected=(major >= 10 and cuda.startswith('12.8')) or (5 <= major < 10 and cuda.startswith('12.4')); probe=ok and bool((torch.ones(1,device='cuda') + 1).item() == 2); sys.exit(0 if ok and probe and major >= 5 and expected else 1)"
 if %ERRORLEVEL% NEQ 0 (
     echo [ERREUR] PyTorch est installe, mais CUDA ne reconnait pas "%GPU_NAME%".
     echo [ERREUR] Verifiez le pilote NVIDIA et redemarrez Windows avant de relancer Lampyre.

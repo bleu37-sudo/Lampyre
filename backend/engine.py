@@ -168,7 +168,7 @@ class FiboTurboEngine:
             major, minor = torch.cuda.get_device_capability(0)
             info["compute_capability"] = f"{major}.{minor}"
             info["blackwell"] = major >= 12
-            info["supported"] = major >= 6
+            info["supported"] = major >= 5
             if major >= 12:
                 info["architecture"] = "Blackwell"
             elif major == 10 or major == 11:
@@ -185,6 +185,8 @@ class FiboTurboEngine:
                 info["architecture"] = "Volta"
             elif major == 6:
                 info["architecture"] = "Pascal"
+            elif major == 5:
+                info["architecture"] = "Maxwell"
             if hasattr(torch.cuda, "is_bf16_supported"):
                 info["bf16_supported"] = bool(torch.cuda.is_bf16_supported())
         except Exception:
@@ -207,21 +209,21 @@ class FiboTurboEngine:
                 f"(SM {major}.{minor}, PyTorch CUDA {cuda_version or 'inconnu'}). "
                 "Redémarrez Lampyre pour réinstaller automatiquement PyTorch CUDA 12.8."
             )
-        if major >= 10:
-            try:
-                arch_flags = getattr(torch._C, "_cuda_get_arch_flags", None)
-                if callable(arch_flags):
-                    compiled_flags = arch_flags()
-                    if isinstance(compiled_flags, (list, tuple)) and compiled_flags:
-                        sm120_supported = any("120" in str(flag) for flag in compiled_flags)
-                        if not sm120_supported:
-                            return (
-                                False,
-                                "Ce build PyTorch ne contient aucun noyau CUDA pour SM 12.0 "
-                                "(RTX 50 / Blackwell). Réinstallez le runtime PyTorch CUDA 12.8."
-                            )
-            except Exception:
-                pass
+        if major < 5:
+            return (
+                False,
+                f"La capacité CUDA SM {major}.{minor} est trop ancienne pour le runtime pris en charge.",
+            )
+        try:
+            probe = torch.ones(1, device="cuda") + 1
+            if probe.item() != 2:
+                raise RuntimeError("résultat CUDA inattendu")
+        except Exception as exc:
+            return (
+                False,
+                "PyTorch reconnaît le GPU mais aucun noyau CUDA ne peut être exécuté "
+                f"sur l'architecture SM {major}.{minor}: {exc}",
+            )
         return True, ""
 
     def _query_vram_mb(self) -> tuple[float, float]:
