@@ -6,7 +6,6 @@ sentencepiece
 protobuf
 safetensors
 einops
-torchvision
 molmo_utils
 decord2
 fastapi

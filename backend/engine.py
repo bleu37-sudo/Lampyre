@@ -191,6 +191,39 @@ class FiboTurboEngine:
             pass
         return info
 
+    def _validate_cuda_runtime(self) -> tuple[bool, str]:
+        if not torch.cuda.is_available():
+            return True, ""
+        try:
+            major, minor = torch.cuda.get_device_capability(0)
+        except Exception as exc:
+            return False, f"Impossible de déterminer la capacité CUDA de la carte: {exc}"
+
+        cuda_version = torch.version.cuda or ""
+        if major >= 10 and not cuda_version.startswith("12.8"):
+            return (
+                False,
+                "PyTorch/CUDA incompatible avec cette carte Blackwell "
+                f"(SM {major}.{minor}, PyTorch CUDA {cuda_version or 'inconnu'}). "
+                "Redémarrez Lampyre pour réinstaller automatiquement PyTorch CUDA 12.8."
+            )
+        if major >= 10:
+            try:
+                arch_flags = getattr(torch._C, "_cuda_get_arch_flags", None)
+                if callable(arch_flags):
+                    compiled_flags = arch_flags()
+                    if isinstance(compiled_flags, (list, tuple)) and compiled_flags:
+                        sm120_supported = any("120" in str(flag) for flag in compiled_flags)
+                        if not sm120_supported:
+                            return (
+                                False,
+                                "Ce build PyTorch ne contient aucun noyau CUDA pour SM 12.0 "
+                                "(RTX 50 / Blackwell). Réinstallez le runtime PyTorch CUDA 12.8."
+                            )
+            except Exception:
+                pass
+        return True, ""
+
     def _query_vram_mb(self) -> tuple[float, float]:
         if self.device == "cuda" and torch.cuda.is_available():
             try:
@@ -696,6 +729,9 @@ class FiboTurboEngine:
         cfg_settings = settings or load_config().get("settings", DEFAULT_SETTINGS)
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.gpu_name = self._resolve_gpu_name()
+        cuda_valid, cuda_error = self._validate_cuda_runtime()
+        if not cuda_valid:
+            raise RuntimeError(cuda_error)
         total_vram, free_vram = self._query_vram_mb()
         profile = self._resolve_vram_profile(cfg_settings, total_vram)
         dtype = self._select_cuda_dtype(profile)
