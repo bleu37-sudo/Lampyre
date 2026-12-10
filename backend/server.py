@@ -14,6 +14,7 @@ from backend.engine import (
     FiboTurboEngine,
     MODEL_ID,
     DEFAULT_SETTINGS,
+    normalize_settings,
     load_config,
     save_config,
 )
@@ -70,6 +71,12 @@ class EditRequest(BaseModel):
     settings: dict | None = None
 
 
+class ResolutionEstimateRequest(BaseModel):
+    image_b64: str
+    mask_b64: str
+    settings: dict | None = None
+
+
 class DescribeRequest(BaseModel):
     image_b64: str
     mask_b64: str = ""
@@ -108,7 +115,7 @@ def _is_auth_error(err_text: str) -> bool:
 def _init_worker(explicit_token: str = "", force_reload: bool = False):
     with _worker_lock:
         cfg = load_config()
-        current_settings = cfg.get("settings", dict(DEFAULT_SETTINGS))
+        current_settings = normalize_settings(cfg.get("settings", dict(DEFAULT_SETTINGS)))
         status_state["state"] = "loading"
 
         if force_reload and engine.pipe is not None:
@@ -203,7 +210,7 @@ def serve_logo():
 @app.get("/api/status")
 def get_status():
     cfg = load_config()
-    current_settings = cfg.get("settings", dict(DEFAULT_SETTINGS))
+    current_settings = normalize_settings(cfg.get("settings", dict(DEFAULT_SETTINGS)))
     telemetry = engine.get_vram_and_model_info(settings=current_settings)
     with _log_lock:
         recent_logs = list(log_buffer)
@@ -242,7 +249,11 @@ def restart_after_update():
 @app.post("/api/settings")
 def update_settings(req: SettingsRequest):
     cfg = load_config()
-    merged = {**DEFAULT_SETTINGS, **(cfg.get("settings") or {}), **(req.settings or {})}
+    merged = {
+        **DEFAULT_SETTINGS,
+        **normalize_settings(cfg.get("settings") or {}),
+        **normalize_settings(req.settings or {}),
+    }
     cfg["settings"] = merged
     save_config(cfg)
     push_log(f"[RÉGLAGES] Paramètres enregistrés : {merged}")
@@ -309,7 +320,11 @@ def edit_image_endpoint(req: EditRequest):
         mask = Image.open(io.BytesIO(base64.b64decode(mask_part)))
 
         cfg = load_config()
-        merged_settings = {**DEFAULT_SETTINGS, **(cfg.get("settings") or {}), **(req.settings or {})}
+        merged_settings = {
+            **DEFAULT_SETTINGS,
+            **normalize_settings(cfg.get("settings") or {}),
+            **normalize_settings(req.settings or {}),
+        }
 
         if not _inference_lock.acquire(blocking=False):
             raise HTTPException(status_code=409, detail="Une retouche est déjà en cours. Veuillez patienter.")
@@ -338,6 +353,9 @@ def edit_image_endpoint(req: EditRequest):
             "result_b64": res_b64,
             "telemetry": engine.get_vram_and_model_info(settings=merged_settings),
         }
+    except InterruptedError as cancel_exc:
+        push_log(f"[API /edit ANNULATION] {cancel_exc}")
+        raise HTTPException(status_code=409, detail=str(cancel_exc))
     except ValueError as val_exc:
         err_text = str(val_exc)
         push_log(f"[API /edit AVERTISSEMENT] {err_text}")
@@ -346,6 +364,41 @@ def edit_image_endpoint(req: EditRequest):
         err_text = f"{type(exc).__name__}: {exc}"
         push_log(f"[API /edit ERREUR] {err_text}")
         raise HTTPException(status_code=500, detail=err_text)
+
+
+@app.post("/api/edit/estimate-resolution")
+def estimate_edit_resolution(req: ResolutionEstimateRequest):
+    try:
+        img_part = req.image_b64.split(",", 1)[1] if "," in req.image_b64 else req.image_b64
+        mask_part = req.mask_b64.split(",", 1)[1] if "," in req.mask_b64 else req.mask_b64
+        image = Image.open(io.BytesIO(base64.b64decode(img_part)))
+        mask = Image.open(io.BytesIO(base64.b64decode(mask_part)))
+        merged_settings = {
+            **DEFAULT_SETTINGS,
+            **normalize_settings(load_config().get("settings") or {}),
+            **normalize_settings(req.settings or {}),
+        }
+        return engine.estimate_processing_resolution(
+            image=image,
+            mask=mask,
+            settings=merged_settings,
+        )
+    except ValueError as val_exc:
+        raise HTTPException(status_code=400, detail=str(val_exc))
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"{type(exc).__name__}: {exc}",
+        )
+
+
+@app.post("/api/edit/cancel")
+def cancel_edit_endpoint():
+    if not status_state["processing"]:
+        return {"ok": False, "message": "Aucune retouche en cours."}
+    engine.request_cancel()
+    push_log("[API /edit] Annulation demandée ; application à la prochaine tuile.")
+    return {"ok": True}
 
 
 @app.post("/api/describe-region")

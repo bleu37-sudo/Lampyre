@@ -532,6 +532,38 @@
       padding: 20px;
     }
     #updateModal.open { display: flex; }
+    #resolutionModal {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(10, 11, 16, 0.78);
+      backdrop-filter: blur(5px);
+      z-index: 96;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    #resolutionModal.open { display: flex; }
+    .resolution-summary {
+      display: grid;
+      gap: 9px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      font-size: 0.84rem;
+    }
+    .resolution-summary-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      align-items: baseline;
+    }
+    .resolution-actions {
+      display: grid;
+      grid-template-columns: 0.8fr 1.2fr 1.3fr;
+      gap: 8px;
+    }
     .update-card {
       background: var(--surface);
       border: 1px solid var(--border);
@@ -890,11 +922,31 @@
       <div class="proc-timer" id="procTimer">00:00</div>
       <p class="proc-hint">L'interface est verrouillée pendant le traitement GPU pour éviter toute erreur. Veuillez patienter.</p>
       <div class="proc-log" id="procLog">Préparation du crop et envoi au moteur FIBO 2.0...</div>
+      <button class="secondary" id="cancelHQBtn" type="button" onclick="cancelHQEdit()" style="display:none;">Annuler entre les tuiles</button>
     </div>
   </div>
 
   <div id="brushCursor"></div>
   <div id="toastContainer"></div>
+
+  <div id="resolutionModal" aria-modal="true" role="dialog">
+    <div class="update-card">
+      <h3>La résolution de travail sera réduite</h3>
+      <p>Le mode normal réduit la zone envoyée au modèle pour préserver la VRAM. Choisissez la stratégie avant de lancer la retouche.</p>
+      <div class="resolution-summary">
+        <div class="resolution-summary-row"><span class="kv-label">Image originale</span><strong id="resolutionOriginal">--</strong></div>
+        <div class="resolution-summary-row"><span class="kv-label">Zones natives</span><strong id="resolutionNative">--</strong></div>
+        <div class="resolution-summary-row"><span class="kv-label">Résolution envoyée en mode normal</span><strong id="resolutionProcessing">--</strong></div>
+        <div class="resolution-summary-row"><span class="kv-label">Résolution finale conservée</span><strong id="resolutionOutput">--</strong></div>
+      </div>
+      <p style="color:var(--warn);">HQ conserve les dimensions originales pendant le traitement grâce aux tuiles, mais prend davantage de temps.</p>
+      <div class="resolution-actions">
+        <button class="secondary" onclick="chooseResolutionMode('cancel')">Annuler</button>
+        <button class="secondary" onclick="chooseResolutionMode('reduce')">Réduire la résolution<br /><small>plus rapide</small></button>
+        <button onclick="chooseResolutionMode('hq')">HQ : garder la résolution originale<br /><small>plus lent</small></button>
+      </div>
+    </div>
+  </div>
 
   <div id="updateModal" aria-modal="true" role="dialog">
     <div class="update-card">
@@ -1064,6 +1116,7 @@
         <div class="kv-row"><span class="kv-label">Offload / Placement</span><span class="kv-val" id="telOffload">--</span></div>
         <div class="kv-row"><span class="kv-label">Profil actif</span><span class="kv-val" id="telProfile">--</span></div>
         <div class="kv-row"><span class="kv-label">Taille max zone</span><span class="kv-val" id="telMaxSide">--</span></div>
+        <div class="kv-row"><span class="kv-label">Dernier HQ</span><span class="kv-val" id="telHQ">Inactif</span></div>
         <div class="kv-row"><span class="kv-label">Dernière zone</span><span class="kv-val" id="telRegion">--</span></div>
         <div class="kv-row"><span class="kv-label">Dernier rendu</span><span class="kv-val" id="telTime">--</span></div>
         <div class="kv-row"><span class="kv-label">Pic VRAM (rendu)</span><span class="kv-val" id="telPeakVram">--</span></div>
@@ -1123,6 +1176,38 @@
             <option value="1280">1280 px (Très détaillé)</option>
           </select>
         </div>
+
+        <label class="checkbox-row">
+          <input type="checkbox" id="optFullResolution" />
+          <span>HQ (haute qualité) — résolution originale, tuiles GPU et traitement plus long</span>
+        </label>
+
+        <div class="field-group">
+          <label for="optHQTileSide">Taille des tuiles HQ</label>
+          <select id="optHQTileSide">
+            <option value="0">Automatique selon la VRAM disponible</option>
+            <option value="512">512 px</option>
+            <option value="640">640 px</option>
+            <option value="768">768 px</option>
+            <option value="896">896 px</option>
+            <option value="1024">1024 px</option>
+            <option value="1280">1280 px (limité par la résolution max configurée)</option>
+          </select>
+        </div>
+
+        <div class="field-group">
+          <label for="optHQOverlap">Chevauchement HQ</label>
+          <select id="optHQOverlap">
+            <option value="64">64 px</option>
+            <option value="96">96 px</option>
+            <option value="128">128 px</option>
+          </select>
+        </div>
+
+        <label class="checkbox-row">
+          <input type="checkbox" id="optHQFallback" />
+          <span>Revenir au mode actuel si toutes les tailles de tuile échouent</span>
+        </label>
 
         <div class="field-group">
           <label for="optCropPadding">Marge autour du masque (px)</label>
@@ -1227,6 +1312,8 @@
     let procTimerInterval = null;
     let procStartMs = 0;
     let updatePopupShown = false;
+    let resolutionDecisionResolve = null;
+    let resolutionCheckPending = false;
 
     function showToast(msg, type = "info") {
       const container = document.getElementById("toastContainer");
@@ -1701,6 +1788,10 @@
       document.getElementById("optPromptEncoder").value = s.prompt_encoder || "qwen3-vl";
       document.getElementById("optVramProfile").value = s.vram_profile || "auto";
       document.getElementById("optMaxSide").value = String(s.max_edit_side ?? 0);
+      document.getElementById("optFullResolution").checked = Boolean(s.hq_mode);
+      document.getElementById("optHQTileSide").value = String(s.hq_tile_side ?? 0);
+      document.getElementById("optHQOverlap").value = String(s.hq_overlap_px ?? 96);
+      document.getElementById("optHQFallback").checked = s.hq_fallback_to_current !== false;
       document.getElementById("optCropPadding").value = s.crop_padding ?? 64;
       document.getElementById("optFeather").value = s.feather_px ?? 12;
       document.getElementById("optSteps").value = s.steps ?? 4;
@@ -1715,6 +1806,11 @@
         prompt_encoder: document.getElementById("optPromptEncoder").value,
         vram_profile: document.getElementById("optVramProfile").value,
         max_edit_side: Number(document.getElementById("optMaxSide").value || 0),
+        hq_mode: document.getElementById("optFullResolution").checked,
+        hq_tile_side: Number(document.getElementById("optHQTileSide").value || 0),
+        hq_overlap_px: Number(document.getElementById("optHQOverlap").value || 96),
+        hq_tile_batch_size: 1,
+        hq_fallback_to_current: document.getElementById("optHQFallback").checked,
         crop_padding: Number(document.getElementById("optCropPadding").value || 64),
         feather_px: Number(document.getElementById("optFeather").value || 12),
         steps: Number(document.getElementById("optSteps").value || 4),
@@ -1752,8 +1848,20 @@
       document.getElementById("telDtype").textContent = t.dtype || "--";
       document.getElementById("telOffload").textContent = t.offload_mode || "--";
       document.getElementById("telProfile").textContent = (t.active_profile || "auto").toUpperCase();
-      document.getElementById("telMaxSide").textContent = `${t.effective_max_edit_side || 768} px`;
+      document.getElementById("telMaxSide").textContent =
+        `${t.effective_max_edit_side || 768} px` +
+        (t.effective_hq_tile_side
+          ? ` / HQ ${t.effective_hq_tile_side}px ${t.hq_tile_mode === "auto" ? "(auto)" : "(manuel)"}`
+          : "");
       document.getElementById("telRegion").textContent = t.last_edit_region || "Aucune";
+      const hq = t.last_hq_stats;
+      document.getElementById("telHQ").textContent = hq
+        ? hq.cancelled
+          ? "Annulé"
+          : hq.fallback
+            ? `Fallback (${(hq.attempts || []).join("→")} px)`
+            : `${hq.active_tiles || 0} tuile(s) • ${hq.tile_side || "--"} px`
+        : "Inactif";
       document.getElementById("telTime").textContent =
         t.last_inference_ms != null ? `${(t.last_inference_ms / 1000).toFixed(1)} s` : "--";
       document.getElementById("telPeakVram").textContent =
@@ -2327,21 +2435,88 @@
       document.getElementById("referenceCountBtn").textContent = `Références x${referenceCount}`;
     }
 
+    function askResolutionMode(estimate) {
+      if (resolutionDecisionResolve) resolutionDecisionResolve("cancel");
+      const formatSize = (size) => `${size[0]} × ${size[1]} px`;
+      const formatRegions = (key) =>
+        estimate.regions.map((region) => formatSize(region[key])).join(" • ");
+      document.getElementById("resolutionOriginal").textContent =
+        formatSize(estimate.original_size);
+      document.getElementById("resolutionNative").textContent =
+        formatRegions("native_size");
+      document.getElementById("resolutionProcessing").textContent =
+        formatRegions("processing_size");
+      document.getElementById("resolutionOutput").textContent =
+        formatSize(estimate.output_size);
+      document.getElementById("resolutionModal").classList.add("open");
+      return new Promise((resolve) => {
+        resolutionDecisionResolve = resolve;
+      });
+    }
+
+    function chooseResolutionMode(choice) {
+      const resolve = resolutionDecisionResolve;
+      resolutionDecisionResolve = null;
+      document.getElementById("resolutionModal").classList.remove("open");
+      if (resolve) resolve(choice);
+    }
+
     async function runEdit() {
-      if (!modelReady || !imageLoaded || isProcessing) return;
+      if (!modelReady || !imageLoaded || isProcessing || resolutionCheckPending) return;
+      resolutionCheckPending = true;
+      const promptText = document.getElementById("promptInput").value.trim();
+      const s = readSettingsFromForm();
+      const imageB64 = imgCanvas.toDataURL("image/png");
+      const maskB64 = exportBinaryMaskDataUrl();
+
+      try {
+        if (!s.hq_mode) {
+          const estimateRes = await fetch("/api/edit/estimate-resolution", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              image_b64: imageB64,
+              mask_b64: maskB64,
+              settings: s,
+            }),
+          });
+          const estimate = await estimateRes.json();
+          if (!estimateRes.ok) {
+            throw new Error(estimate.detail || "Impossible d'estimer la résolution");
+          }
+          if (estimate.needs_confirmation) {
+            const choice = await askResolutionMode(estimate);
+            if (choice === "cancel") {
+              resolutionCheckPending = false;
+              return;
+            }
+            if (choice === "hq") {
+              s.hq_mode = true;
+              document.getElementById("optFullResolution").checked = true;
+              showToast("Mode HQ activé pour cette retouche.", "info");
+            }
+          }
+        }
+      } catch (estimateError) {
+        resolutionCheckPending = false;
+        showToast("Erreur d'estimation : " + estimateError.message, "err");
+        return;
+      }
+      resolutionCheckPending = false;
+
       if (compareActive) toggleCompare(false);
 
       const applyBtn = document.getElementById("applyBtn");
-      const promptText = document.getElementById("promptInput").value.trim();
       applyBtn.textContent = "Traitement...";
       document.getElementById("procLog").textContent = "Préparation du crop et lancement de l'inférence GPU...";
+      document.getElementById("cancelHQBtn").style.display =
+        document.getElementById("optFullResolution").checked ? "inline-flex" : "none";
       setProcessingState(true, "Retouche IA en cours (FIBO 2.0)...");
 
       try {
-        const s = readSettingsFromForm();
         const payload = {
-          image_b64: imgCanvas.toDataURL("image/png"),
-          mask_b64: exportBinaryMaskDataUrl(),
+          image_b64: imageB64,
+          mask_b64: maskB64,
           prompt: promptText,
           steps: s.steps,
           seed: s.seed,
@@ -2396,8 +2571,28 @@
         showToast("Erreur : " + err.message, "err");
       } finally {
         applyBtn.textContent = "Appliquer";
+        const cancelBtn = document.getElementById("cancelHQBtn");
+        cancelBtn.disabled = false;
+        cancelBtn.textContent = "Annuler entre les tuiles";
+        cancelBtn.style.display = "none";
         serverProcessing = false;
         setProcessingState(false);
+      }
+    }
+
+    async function cancelHQEdit() {
+      const btn = document.getElementById("cancelHQBtn");
+      btn.disabled = true;
+      btn.textContent = "Annulation demandée...";
+      try {
+        const res = await fetch("/api/edit/cancel", { method: "POST" });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Impossible d'annuler");
+        document.getElementById("procLog").textContent += "\nAnnulation demandée ; attente de la fin de la tuile en cours...";
+      } catch (err) {
+        showToast("Erreur : " + err.message, "err");
+        btn.disabled = false;
+        btn.textContent = "Annuler entre les tuiles";
       }
     }
 

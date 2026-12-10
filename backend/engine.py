@@ -6,6 +6,8 @@ import subprocess
 import logging
 import gc
 import time
+import threading
+import math
 import numpy as np
 import torch
 from PIL import Image, ImageDraw, ImageFilter
@@ -51,7 +53,29 @@ DEFAULT_SETTINGS = {
     "guidance_scale": 1.0,
     "seed": None,
     "auto_unload_idle": False,
+    "hq_mode": False,
+    "hq_tile_side": 0,
+    "hq_overlap_px": 96,
+    "hq_tile_batch_size": 1,
+    "hq_fallback_to_current": True,
 }
+
+LEGACY_HQ_SETTINGS = {
+    "full_resolution_mode": "hq_mode",
+    "lowvram_tile_side": "hq_tile_side",
+    "lowvram_overlap_px": "hq_overlap_px",
+    "lowvram_tile_batch_size": "hq_tile_batch_size",
+    "lowvram_fallback_to_current": "hq_fallback_to_current",
+}
+
+
+def normalize_settings(settings: dict | None) -> dict:
+    normalized = dict(settings or {})
+    for legacy_key, hq_key in LEGACY_HQ_SETTINGS.items():
+        if hq_key not in normalized and legacy_key in normalized:
+            normalized[hq_key] = normalized[legacy_key]
+        normalized.pop(legacy_key, None)
+    return normalized
 
 
 def load_config() -> dict:
@@ -65,7 +89,10 @@ def load_config() -> dict:
                     base["hf_token"] = data.get("hf_token", "") or ""
                     saved_s = data.get("settings", {})
                     if isinstance(saved_s, dict):
-                        base["settings"].update({k: v for k, v in saved_s.items() if k in DEFAULT_SETTINGS})
+                        migrated = normalize_settings(saved_s)
+                        base["settings"].update(
+                            {k: v for k, v in migrated.items() if k in DEFAULT_SETTINGS}
+                        )
         except Exception:
             pass
     return base
@@ -73,9 +100,13 @@ def load_config() -> dict:
 
 def save_config(cfg: dict):
     os.makedirs(DATA_DIR, exist_ok=True)
+    saved_settings = normalize_settings(cfg.get("settings") or {})
     merged = {
         "hf_token": (cfg.get("hf_token") or ""),
-        "settings": {**DEFAULT_SETTINGS, **(cfg.get("settings") or {})},
+        "settings": {
+            **DEFAULT_SETTINGS,
+            **{k: v for k, v in saved_settings.items() if k in DEFAULT_SETTINGS},
+        },
     }
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
         json.dump(merged, f, indent=2)
@@ -130,6 +161,8 @@ class FiboTurboEngine:
         self.last_inference_ms = None
         self.last_peak_vram_mb = None
         self.last_edit_region = None
+        self.last_hq_stats = None
+        self._cancel_event = threading.Event()
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.gpu_name = self._resolve_gpu_name()
         self.total_vram_mb, self.free_vram_mb = self._query_vram_mb()
@@ -241,6 +274,7 @@ class FiboTurboEngine:
         return 0.0, 0.0
 
     def get_vram_and_model_info(self, settings: dict | None = None) -> dict:
+        settings = normalize_settings(settings)
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.gpu_name = self._resolve_gpu_name()
         total_now, free_now = 0.0, 0.0
@@ -262,8 +296,11 @@ class FiboTurboEngine:
                 pass
 
         self.total_vram_mb, self.free_vram_mb = total_now, free_now
-        profile = self._resolve_vram_profile(settings or {}, total_now)
-        max_side = self._resolve_max_edit_side(settings or {}, profile)
+        profile = self._resolve_vram_profile(settings, total_now)
+        max_side = self._resolve_max_edit_side(settings, profile)
+        hq_settings = self._resolve_hq_settings(
+            settings, max_side, free_now
+        )
 
         components = []
         if self.pipe is not None:
@@ -303,6 +340,8 @@ class FiboTurboEngine:
             "offload_mode": self.offload_mode,
             "active_profile": profile,
             "effective_max_edit_side": max_side,
+            "effective_hq_tile_side": hq_settings["tile_side"],
+            "hq_tile_mode": "auto" if hq_settings["auto"] else "manual",
             "vram_total_mb": total_now,
             "vram_free_mb": free_now,
             "vram_allocated_mb": allocated_mb,
@@ -310,8 +349,75 @@ class FiboTurboEngine:
             "last_inference_ms": self.last_inference_ms,
             "last_peak_vram_mb": self.last_peak_vram_mb,
             "last_edit_region": self.last_edit_region,
+            "last_hq_stats": self.last_hq_stats,
             "components": components,
         }
+
+    def request_cancel(self) -> bool:
+        self._cancel_event.set()
+        return True
+
+    @staticmethod
+    def _resolve_hq_settings(settings: dict, model_max_side: int, free_vram_mb: float = 0.0) -> dict:
+        settings = normalize_settings(settings)
+        allowed_overlaps = (64, 96, 128)
+        model_max_side = max(512, (int(model_max_side) // 16) * 16)
+        try:
+            tile_side = int(settings.get("hq_tile_side", 0) or 0)
+        except (TypeError, ValueError):
+            tile_side = 0
+        try:
+            overlap_px = int(settings.get("hq_overlap_px", 96))
+        except (TypeError, ValueError):
+            overlap_px = 96
+        auto = tile_side <= 0
+        if auto:
+            tile_side = FiboTurboEngine._auto_hq_tile_side(
+                free_vram_mb, model_max_side
+            )
+        else:
+            tile_side = max(512, min(model_max_side, (tile_side // 16) * 16))
+        overlap_px = min(allowed_overlaps, key=lambda value: abs(value - overlap_px))
+        return {
+            "tile_side": tile_side,
+            "auto": auto,
+            "model_max_side": model_max_side,
+            "overlap_px": min(overlap_px, tile_side - 16),
+            "tile_batch_size": 1,
+            "fallback_to_current": bool(settings.get("hq_fallback_to_current", True)),
+        }
+
+    @staticmethod
+    def _auto_hq_tile_side(free_vram_mb: float, model_max_side: int) -> int:
+        model_max_side = max(512, (int(model_max_side) // 16) * 16)
+        if free_vram_mb <= 0:
+            return min(768, model_max_side)
+        thresholds = (
+            (10000.0, 1280),
+            (7500.0, 1024),
+            (6000.0, 896),
+            (4800.0, 768),
+            (3600.0, 640),
+            (0.0, 512),
+        )
+        for threshold, side in thresholds:
+            if free_vram_mb >= threshold:
+                return min(side, model_max_side)
+        return min(512, model_max_side)
+
+    @staticmethod
+    def _hq_retry_sides(first_side: int, minimum_side: int = 512) -> list[int]:
+        first_side = max(minimum_side, (int(first_side) // 16) * 16)
+        candidates = []
+        side = first_side
+        while side > minimum_side:
+            candidates.append(side)
+            next_side = max(minimum_side, side - 128)
+            if next_side == side:
+                break
+            side = next_side
+        candidates.append(minimum_side)
+        return candidates
 
     def _resolve_vram_profile(self, settings: dict, total_vram_mb: float) -> str:
         requested = (settings.get("vram_profile") or "auto").strip().lower()
@@ -728,7 +834,9 @@ class FiboTurboEngine:
             if progress_callback:
                 progress_callback(m)
 
-        cfg_settings = settings or load_config().get("settings", DEFAULT_SETTINGS)
+        cfg_settings = normalize_settings(
+            settings or load_config().get("settings", DEFAULT_SETTINGS)
+        )
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.gpu_name = self._resolve_gpu_name()
         cuda_valid, cuda_error = self._validate_cuda_runtime()
@@ -989,6 +1097,385 @@ class FiboTurboEngine:
         out_full.paste(Image.fromarray(merged_arr, mode="RGB"), (x0, y0))
         return out_full
 
+    @staticmethod
+    def _tile_axis_spans(length: int, tile_side: int, overlap_px: int) -> list[tuple[int, int]]:
+        length = max(1, int(length))
+        tile_side = max(16, int(tile_side))
+        overlap_px = min(max(0, int(overlap_px)), tile_side - 1)
+        if length <= tile_side:
+            return [(0, length)]
+
+        spans = []
+        start = 0
+        while start < length:
+            end = min(length, start + tile_side)
+            spans.append((start, end))
+            if end == length:
+                break
+            start = end - overlap_px
+        return spans
+
+    def build_full_resolution_tile_grid(
+        self,
+        crop_box: tuple[int, int, int, int],
+        tile_side: int,
+        overlap_px: int,
+    ) -> list[dict]:
+        x0, y0, x1, y1 = crop_box
+        spans_x = self._tile_axis_spans(x1 - x0, tile_side, overlap_px)
+        spans_y = self._tile_axis_spans(y1 - y0, tile_side, overlap_px)
+        grid = []
+        for row, (local_y0, local_y1) in enumerate(spans_y):
+            for col, (local_x0, local_x1) in enumerate(spans_x):
+                grid.append({
+                    "index": len(grid),
+                    "row": row,
+                    "col": col,
+                    "rows": len(spans_y),
+                    "cols": len(spans_x),
+                    "box": (
+                        x0 + local_x0,
+                        y0 + local_y0,
+                        x0 + local_x1,
+                        y0 + local_y1,
+                    ),
+                    "neighbors": {
+                        "left": col > 0,
+                        "right": col + 1 < len(spans_x),
+                        "top": row > 0,
+                        "bottom": row + 1 < len(spans_y),
+                    },
+                })
+        return grid
+
+    def get_active_tiles(
+        self,
+        tiles: list[dict],
+        mask_full_l: Image.Image,
+        has_mask_pixels: bool,
+    ) -> list[dict]:
+        if not has_mask_pixels:
+            return list(tiles)
+        mask_arr = np.asarray(mask_full_l, dtype=np.uint8)
+        active = []
+        for tile in tiles:
+            x0, y0, x1, y1 = tile["box"]
+            if np.any(mask_arr[y0:y1, x0:x1] > 127):
+                active.append(tile)
+        return active
+
+    @staticmethod
+    def blend_weight_map(
+        width: int,
+        height: int,
+        overlap_px: int,
+        neighbors: dict,
+    ) -> np.ndarray:
+        width = max(1, int(width))
+        height = max(1, int(height))
+        overlap_px = max(1, int(overlap_px))
+        wx = np.ones(width, dtype=np.float32)
+        wy = np.ones(height, dtype=np.float32)
+        nx = min(overlap_px, max(1, width - 1))
+        ny = min(overlap_px, max(1, height - 1))
+        if nx > 1:
+            ramp = np.sin(np.linspace(0.0, np.pi / 2.0, nx, dtype=np.float32)) ** 2
+            if neighbors.get("left"):
+                wx[:nx] *= ramp
+            if neighbors.get("right"):
+                wx[-nx:] *= ramp[::-1]
+        if ny > 1:
+            ramp = np.sin(np.linspace(0.0, np.pi / 2.0, ny, dtype=np.float32)) ** 2
+            if neighbors.get("top"):
+                wy[:ny] *= ramp
+            if neighbors.get("bottom"):
+                wy[-ny:] *= ramp[::-1]
+        return (wy[:, None] * wx[None, :]).astype(np.float32, copy=False)
+
+    @staticmethod
+    def _tile_gpu_dimensions(width: int, height: int, tile_side: int) -> tuple[int, int]:
+        width = max(1, int(width))
+        height = max(1, int(height))
+        tile_side = max(16, int(tile_side))
+        if max(width, height) > tile_side:
+            raise ValueError(
+                f"Tuile native {width}x{height} dépasse le plafond GPU {tile_side}px."
+            )
+        gpu_w = max(16, int(math.ceil(width / 16.0)) * 16)
+        gpu_h = max(16, int(math.ceil(height / 16.0)) * 16)
+        return gpu_w, gpu_h
+
+    @staticmethod
+    def _pad_tile_for_gpu(
+        image: Image.Image,
+        mask: Image.Image,
+        gpu_width: int,
+        gpu_height: int,
+    ) -> tuple[Image.Image, Image.Image]:
+        native_w, native_h = image.size
+        pad_w = gpu_width - native_w
+        pad_h = gpu_height - native_h
+        if pad_w < 0 or pad_h < 0:
+            raise ValueError("Les dimensions GPU doivent être supérieures aux dimensions natives.")
+        if pad_w == 0 and pad_h == 0:
+            return image.copy(), mask.copy().convert("L")
+
+        image_arr = np.asarray(image.convert("RGB"), dtype=np.uint8)
+        mask_arr = np.asarray(mask.convert("L"), dtype=np.uint8)
+        padded_image = np.pad(
+            image_arr,
+            ((0, pad_h), (0, pad_w), (0, 0)),
+            mode="edge",
+        )
+        padded_mask = np.pad(
+            mask_arr,
+            ((0, pad_h), (0, pad_w)),
+            mode="constant",
+            constant_values=0,
+        )
+        return (
+            Image.fromarray(padded_image, mode="RGB"),
+            Image.fromarray(padded_mask, mode="L"),
+        )
+
+    def merge_full_resolution_tiles(
+        self,
+        base_rgb: Image.Image,
+        tile_results: list[tuple[dict, Image.Image]],
+        overlap_px: int,
+        mask_l: Image.Image | None = None,
+    ) -> Image.Image:
+        width, height = base_rgb.size
+        accumulator = np.zeros((height, width, 3), dtype=np.float32)
+        weights = np.zeros((height, width), dtype=np.float32)
+        for tile, output in tile_results:
+            x0, y0, x1, y1 = tile["local_box"]
+            native_w = x1 - x0
+            native_h = y1 - y0
+            output_rgb = output.convert("RGB")
+            if output_rgb.width >= native_w and output_rgb.height >= native_h:
+                output_rgb = output_rgb.crop((0, 0, native_w, native_h))
+            else:
+                output_rgb = output_rgb.resize(
+                    (native_w, native_h), Image.Resampling.LANCZOS
+                )
+            patch = np.asarray(output_rgb, dtype=np.float32)
+            weight = self.blend_weight_map(native_w, native_h, overlap_px, tile["neighbors"])
+            accumulator[y0:y1, x0:x1] += patch * weight[..., None]
+            weights[y0:y1, x0:x1] += weight
+
+        base_arr = np.asarray(base_rgb.convert("RGB"), dtype=np.uint8)
+        valid = weights > 1e-6
+        merged = base_arr.astype(np.float32)
+        merged[valid] = (
+            accumulator[valid] / weights[valid, None]
+        ).clip(0.0, 255.0)
+        if mask_l is not None:
+            mask_valid = np.asarray(mask_l.convert("L"), dtype=np.uint8) > 127
+            merged[~mask_valid] = base_arr[~mask_valid]
+        return Image.fromarray(
+            np.rint(merged.clip(0.0, 255.0)).astype(np.uint8),
+            mode="RGB",
+        )
+
+    @staticmethod
+    def _is_cuda_oom(exc: BaseException) -> bool:
+        oom_type = getattr(torch.cuda, "OutOfMemoryError", None)
+        if oom_type is not None and isinstance(exc, oom_type):
+            return True
+        message = str(exc).lower()
+        return "out of memory" in message or "cuda oom" in message
+
+    def _check_cancelled(self):
+        if self._cancel_event.is_set():
+            raise InterruptedError("Traitement HQ annulé par l'utilisateur.")
+
+    def run_full_resolution_edit(
+        self,
+        full_rgb: Image.Image,
+        mask_full_l: Image.Image,
+        crop_boxes: list[tuple[int, int, int, int]],
+        is_cropped: bool,
+        prompt: str,
+        steps: int,
+        guidance_scale: float,
+        seed: int | None,
+        reference_count: int,
+        tile_side: int,
+        overlap_px: int,
+        has_mask_pixels: bool,
+        feather_px: int,
+    ) -> tuple[Image.Image, list[str], dict]:
+        del is_cropped, feather_px
+        final_img = full_rgb.copy()
+        region_summaries = []
+        all_tiles = []
+        processed_tiles = 0
+        peak_vram_mb = 0.0
+        effective_reference_count = max(1, min(4, int(reference_count)))
+        plans = []
+        for crop_box in crop_boxes:
+            grid = self.build_full_resolution_tile_grid(crop_box, tile_side, overlap_px)
+            active_tiles = self.get_active_tiles(grid, mask_full_l, has_mask_pixels)
+            plans.append((crop_box, grid, active_tiles))
+        total_tiles = sum(len(active_tiles) for _, _, active_tiles in plans)
+
+        for crop_box, grid, active_tiles in plans:
+            self._check_cancelled()
+            x0, y0, x1, y1 = crop_box
+            crop_w, crop_h = x1 - x0, y1 - y0
+            source_crop = final_img.crop(crop_box).convert("RGB")
+            mask_crop = mask_full_l.crop(crop_box)
+            rows = max((tile["rows"] for tile in grid), default=1)
+            cols = max((tile["cols"] for tile in grid), default=1)
+            self.emit_log(
+                f"[HQ PLEINE RÉSOLUTION] Crop {crop_w}x{crop_h} -> grille "
+                f"{cols}x{rows}, {len(active_tiles)} tuile(s) active(s) {tile_side}px max"
+            )
+            if not active_tiles:
+                region_summaries.append(
+                    f"Crop {crop_w}x{crop_h}px @ ({x0},{y0}) -> aucune tuile masquée"
+                )
+                continue
+
+            accumulator = np.zeros((crop_h, crop_w, 3), dtype=np.float32)
+            denominator = np.zeros((crop_h, crop_w), dtype=np.float32)
+            crop_start_index = processed_tiles
+            active_positions = {(tile["row"], tile["col"]) for tile in active_tiles}
+
+            for tile in active_tiles:
+                self._check_cancelled()
+                tx0, ty0, tx1, ty1 = tile["box"]
+                native_w, native_h = tx1 - tx0, ty1 - ty0
+                local_tile = dict(tile)
+                local_tile["local_box"] = (tx0 - x0, ty0 - y0, tx1 - x0, ty1 - y0)
+                work_img = final_img.crop(tile["box"]).convert("RGB")
+                work_mask = mask_full_l.crop(tile["box"]).convert("L")
+                gpu_w, gpu_h = self._tile_gpu_dimensions(native_w, native_h, tile_side)
+                img_in, mask_in = self._pad_tile_for_gpu(
+                    work_img, work_mask, gpu_w, gpu_h
+                )
+
+                if getattr(self.pipe, "vae", None) is not None:
+                    try:
+                        if hasattr(self.pipe.vae, "enable_tiling"):
+                            self.pipe.vae.enable_tiling()
+                        if hasattr(self.pipe.vae, "enable_slicing"):
+                            self.pipe.vae.enable_slicing()
+                    except Exception as exc:
+                        self.emit_log(
+                            f"[HQ AVERTISSEMENT] Optimisation VAE ignorée : {exc}"
+                        )
+                if hasattr(self.pipe, "text_encoder_image_size"):
+                    self.pipe.text_encoder_image_size = min(
+                        tile_side, max(256, max(gpu_w, gpu_h))
+                    )
+
+                generator = None
+                tile_seed = None
+                if seed is not None and str(seed).strip() != "":
+                    tile_seed = int(seed) + processed_tiles
+                    generator = torch.Generator(device="cpu").manual_seed(tile_seed)
+
+                self.emit_log(
+                    f"[HQ TUILE {processed_tiles + 1}/{total_tiles or len(active_tiles)}] "
+                    f"{gpu_w}x{gpu_h} @ ({tx0},{ty0}) native {native_w}x{native_h} | "
+                    f"seed={tile_seed if tile_seed is not None else 'aléatoire'}"
+                )
+                raw_out = self._call_pipeline_adaptively(
+                    prompt=prompt,
+                    img_rgb=img_in,
+                    mask_l=mask_in,
+                    steps=steps,
+                    guidance_scale=guidance_scale,
+                    width=gpu_w,
+                    height=gpu_h,
+                    generator=generator,
+                    reference_count=effective_reference_count,
+                )
+                raw_out_rgb = raw_out.convert("RGB")
+                if raw_out_rgb.size != (gpu_w, gpu_h):
+                    raw_out_rgb = raw_out_rgb.resize(
+                        (gpu_w, gpu_h), Image.Resampling.LANCZOS
+                    )
+                patch = np.asarray(
+                    raw_out_rgb.crop((0, 0, native_w, native_h)),
+                    dtype=np.float32,
+                )
+                row, col = tile["row"], tile["col"]
+                active_neighbors = {
+                    "left": (row, col - 1) in active_positions,
+                    "right": (row, col + 1) in active_positions,
+                    "top": (row - 1, col) in active_positions,
+                    "bottom": (row + 1, col) in active_positions,
+                }
+                weight = self.blend_weight_map(
+                    native_w, native_h, overlap_px, active_neighbors
+                )
+                lx0, ly0, lx1, ly1 = local_tile["local_box"]
+                accumulator[ly0:ly1, lx0:lx1] += patch * weight[..., None]
+                denominator[ly0:ly1, lx0:lx1] += weight
+                processed_tiles += 1
+                all_tiles.append({
+                    "box": tile["box"],
+                    "gpu_size": [gpu_w, gpu_h],
+                    "seed": tile_seed,
+                })
+
+                del patch, raw_out, img_in, mask_in, work_img, work_mask
+                gc.collect()
+                if self.device == "cuda" and torch.cuda.is_available():
+                    try:
+                        peak_vram_mb = max(
+                            peak_vram_mb,
+                            torch.cuda.max_memory_allocated() / (1024 ** 2),
+                        )
+                        torch.cuda.empty_cache()
+                        if hasattr(torch.cuda, "reset_peak_memory_stats"):
+                            torch.cuda.reset_peak_memory_stats()
+                    except Exception as exc:
+                        self.emit_log(
+                            f"[HQ AVERTISSEMENT] Mesure/nettoyage CUDA ignoré : {exc}"
+                        )
+
+            base_arr = np.asarray(source_crop, dtype=np.uint8)
+            valid = denominator > 1e-6
+            merged = base_arr.astype(np.float32)
+            merged[valid] = (accumulator[valid] / denominator[valid, None]).clip(0, 255)
+            if has_mask_pixels:
+                mask_valid = np.asarray(mask_crop, dtype=np.uint8) > 127
+                merged[~mask_valid] = base_arr[~mask_valid]
+            merged_crop = Image.fromarray(
+                np.rint(merged.clip(0, 255)).astype(np.uint8), mode="RGB"
+            )
+            final_img.paste(merged_crop, (x0, y0))
+            crop_processed = processed_tiles - crop_start_index
+            region_summaries.append(
+                f"Crop {crop_w}x{crop_h}px @ ({x0},{y0}) -> "
+                f"{crop_processed} tuile(s) {tile_side}px"
+            )
+            del accumulator, denominator, merged, merged_crop, source_crop, mask_crop
+
+        if processed_tiles == 0:
+            raise ValueError("Aucune tuile active n'a pu être construite pour cette retouche.")
+
+        stats = {
+            "enabled": True,
+            "tile_side": int(tile_side),
+            "overlap_px": int(overlap_px),
+            "tile_batch_size": 1,
+            "active_tiles": processed_tiles,
+            "crops": len(crop_boxes),
+            "peak_vram_mb": round(peak_vram_mb, 1) if peak_vram_mb else None,
+            "fallback": False,
+            "output_size": [full_rgb.width, full_rgb.height],
+            "native_input_resampling": False,
+            "padded_input_cropback": True,
+            "reference_count": effective_reference_count,
+            "tiles": all_tiles,
+        }
+        return final_img, region_summaries, stats
+
     def _extract_output_image(self, out) -> Image.Image:
         if hasattr(out, "images") and out.images:
             return out.images[0]
@@ -1114,9 +1601,15 @@ class FiboTurboEngine:
         settings: dict | None = None,
     ) -> Image.Image:
         t0 = time.perf_counter()
+        self._cancel_event.clear()
+        self.last_hq_stats = None
 
         cfg_all = load_config()
-        merged_settings = {**DEFAULT_SETTINGS, **(cfg_all.get("settings") or {}), **(settings or {})}
+        merged_settings = {
+            **DEFAULT_SETTINGS,
+            **normalize_settings(cfg_all.get("settings") or {}),
+            **normalize_settings(settings),
+        }
 
         total_vram, free_vram = self._query_vram_mb()
         profile = self._resolve_vram_profile(merged_settings, total_vram)
@@ -1179,6 +1672,140 @@ class FiboTurboEngine:
                 "Remove the masked object or region cleanly and fill in the background naturally "
                 "matching surrounding textures, lighting, and perspective."
             )
+
+        if bool(merged_settings.get("hq_mode", False)):
+            _, live_free_mb = self._query_vram_mb()
+            hq = self._resolve_hq_settings(
+                merged_settings,
+                model_max_side=max_side,
+                free_vram_mb=live_free_mb,
+            )
+            requested_tile_side = hq["tile_side"]
+            first_tile_side = requested_tile_side
+            candidate_sides = self._hq_retry_sides(first_tile_side)
+            self.emit_log(
+                "[HQ VRAM] "
+                f"Taille {'automatique' if hq['auto'] else 'configurée'}="
+                f"{requested_tile_side}px | plafond modèle={hq['model_max_side']}px "
+                f"| VRAM libre={live_free_mb:.0f} Mo"
+            )
+            attempts = []
+            last_oom = None
+            observed_oom_peak_mb = None
+            for candidate_side in candidate_sides:
+                try:
+                    if self.device == "cuda" and torch.cuda.is_available():
+                        torch.cuda.reset_peak_memory_stats()
+                    final_img, region_summaries, low_stats = self.run_full_resolution_edit(
+                        full_rgb=full_rgb,
+                        mask_full_l=mask_full_l,
+                        crop_boxes=crop_boxes,
+                        is_cropped=is_cropped,
+                        prompt=effective_prompt,
+                        steps=eff_steps,
+                        guidance_scale=eff_cfg,
+                        seed=eff_seed,
+                        reference_count=1 if candidate_side < requested_tile_side else reference_count,
+                        tile_side=candidate_side,
+                        overlap_px=hq["overlap_px"],
+                        has_mask_pixels=has_mask_pixels,
+                        feather_px=feather_px,
+                    )
+                    if final_img.size != (orig_w, orig_h):
+                        raise RuntimeError(
+                            f"Sortie HQ inattendue {final_img.size}, "
+                            f"attendu {(orig_w, orig_h)}"
+                        )
+                    self.last_edit_region = " + ".join(region_summaries)
+                    self.last_peak_vram_mb = low_stats.get("peak_vram_mb")
+                    self.last_hq_stats = {
+                        **low_stats,
+                        "requested_tile_side": requested_tile_side,
+                        "attempts": attempts + [candidate_side],
+                    }
+                    self.last_inference_ms = round(
+                        (time.perf_counter() - t0) * 1000.0, 1
+                    )
+                    self.emit_log(
+                        f"[HQ OK] Sortie native {orig_w}x{orig_h} conservée | "
+                        f"{low_stats['active_tiles']} tuile(s) | "
+                        f"{self.last_inference_ms / 1000.0:.1f}s"
+                    )
+                    self.flush_vram("fin inférence HQ")
+                    if merged_settings.get("auto_unload_idle"):
+                        self.unload_model()
+                    return final_img
+
+                except InterruptedError:
+                    self.last_hq_stats = {
+                        "enabled": True,
+                        "cancelled": True,
+                        "attempts": attempts + [candidate_side],
+                    }
+                    self.flush_vram("annulation HQ")
+                    raise
+                except Exception as exc:
+                    if not self._is_cuda_oom(exc):
+                        raise
+                    last_oom = exc
+                    attempts.append(candidate_side)
+                    if self.device == "cuda" and torch.cuda.is_available():
+                        try:
+                            peak_now_mb = round(
+                                torch.cuda.max_memory_allocated() / (1024 ** 2), 1
+                            )
+                            observed_oom_peak_mb = max(
+                                observed_oom_peak_mb or 0.0, peak_now_mb
+                            )
+                        except Exception as exc:
+                            self.emit_log(
+                                f"[HQ AVERTISSEMENT] Pic OOM non mesurable : {exc}"
+                            )
+                    gc.collect()
+                    if self.device == "cuda" and torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    self.emit_log(
+                        f"[HQ OOM] Tuile {candidate_side}px : {exc} | "
+                        f"Pic observé : {observed_oom_peak_mb or 'N/A'} Mo"
+                    )
+
+            if not hq["fallback_to_current"]:
+                self.last_hq_stats = {
+                    "enabled": True,
+                    "fallback": False,
+                    "attempts": attempts,
+                    "failed": True,
+                    "peak_vram_mb": observed_oom_peak_mb,
+                }
+                if last_oom is not None:
+                    raise last_oom
+                raise RuntimeError("Échec HQ sans erreur OOM disponible.")
+
+            self.emit_log(
+                "[HQ FALLBACK] Toutes les tailles ont échoué ; retour explicite "
+                f"au mode actuel (demandé={requested_tile_side}px, final=512px, "
+                f"pic OOM observé={observed_oom_peak_mb or 'N/A'} Mo)."
+            )
+            fallback_settings = dict(merged_settings)
+            fallback_settings["hq_mode"] = False
+            fallback_img = self.edit_image(
+                image=image,
+                mask=mask,
+                prompt=prompt,
+                steps=steps,
+                seed=seed,
+                reference_count=reference_count,
+                settings=fallback_settings,
+            )
+            self.last_hq_stats = {
+                "enabled": True,
+                "fallback": True,
+                "requested_tile_side": requested_tile_side,
+                "attempts": attempts,
+                "output_size": [fallback_img.width, fallback_img.height],
+                "peak_vram_mb": observed_oom_peak_mb,
+            }
+            return fallback_img
 
         if self.device == "cuda" and torch.cuda.is_available():
             try:
@@ -1275,6 +1902,71 @@ class FiboTurboEngine:
         if merged_settings.get("auto_unload_idle"):
             self.unload_model()
         return final_img
+
+    def estimate_processing_resolution(
+        self,
+        image: Image.Image,
+        mask: Image.Image,
+        settings: dict | None = None,
+    ) -> dict:
+        merged_settings = {
+            **DEFAULT_SETTINGS,
+            **normalize_settings(load_config().get("settings") or {}),
+            **normalize_settings(settings),
+        }
+        orig_w, orig_h = image.size
+        mask_full_l = mask.convert("L").resize(
+            (orig_w, orig_h), Image.Resampling.NEAREST
+        )
+        has_mask_pixels = bool(
+            np.any(np.array(mask_full_l, dtype=np.uint8) > 127)
+        )
+        crop_padding = int(merged_settings.get("crop_padding") or 64)
+        feather_px = int(merged_settings.get("feather_px") or 12)
+        total_vram, _ = self._query_vram_mb()
+        profile = self._resolve_vram_profile(merged_settings, total_vram)
+        max_side = self._resolve_max_edit_side(merged_settings, profile)
+        user_forced_side = int(merged_settings.get("max_edit_side") or 0)
+        adaptive_max_side = max_side
+        if user_forced_side < 256 and self.device == "cuda":
+            _, live_free_mb = self._query_vram_mb()
+            if 0 < live_free_mb < 4200:
+                adaptive_max_side = min(adaptive_max_side, 512)
+            elif 0 < live_free_mb < 5600:
+                adaptive_max_side = min(adaptive_max_side, 640)
+
+        crop_boxes, _ = self._compute_smart_crop_boxes(
+            orig_w=orig_w,
+            orig_h=orig_h,
+            mask_l=mask_full_l,
+            has_mask_pixels=has_mask_pixels,
+            padding=crop_padding,
+            feather_px=feather_px,
+        )
+        regions = []
+        needs_confirmation = False
+        for x0, y0, x1, y1 in crop_boxes:
+            native = (x1 - x0, y1 - y0)
+            processed = self._fit_target_dimensions(
+                native[0], native[1], adaptive_max_side
+            )
+            reduced = processed != native
+            needs_confirmation = needs_confirmation or reduced
+            regions.append({
+                "native_size": list(native),
+                "processing_size": list(processed),
+                "position": [x0, y0],
+                "reduced": reduced,
+            })
+        return {
+            "hq_mode": bool(merged_settings.get("hq_mode", False)),
+            "needs_confirmation": needs_confirmation
+            and not bool(merged_settings.get("hq_mode", False)),
+            "original_size": [orig_w, orig_h],
+            "output_size": [orig_w, orig_h],
+            "max_processing_side": adaptive_max_side,
+            "regions": regions,
+        }
 
     def _load_molmo_encoder(self, encoder_choice: str):
         model_id = "allenai/Molmo2-8B" if encoder_choice == "molmo2-8b" else "allenai/Molmo2-4B"
@@ -1426,7 +2118,7 @@ class FiboTurboEngine:
                 "modifier cette description comme prompt de retouche photo. Réponds uniquement par la description."
             )
 
-        encoder_choice = (settings or {}).get("prompt_encoder", "qwen3-vl")
+        encoder_choice = normalize_settings(settings).get("prompt_encoder", "qwen3-vl")
         if encoder_choice.startswith("molmo2"):
             return self._describe_with_molmo(
                 vis_img=vis_img,
