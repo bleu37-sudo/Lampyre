@@ -955,8 +955,9 @@ class FiboTurboEngine:
         x1 = min(orig_w, mx1 + dyn_pad_x)
         y1 = min(orig_h, my1 + dyn_pad_y)
 
-        # Petite retouche locale -> 256px suffit (très rapide) ; zone moyenne -> 384px pour le contexte.
-        desired_min = 256 if max(mask_w, mask_h) <= 128 else 384
+        # FIBO perd fortement le contexte sur des crops trop petits.
+        # Une fenêtre 512px évite les replis et textures incohérentes sur les petits masques.
+        desired_min = 512
         min_box = min(desired_min, orig_w, orig_h)
         cur_w = x1 - x0
         cur_h = y1 - y0
@@ -1306,7 +1307,7 @@ class FiboTurboEngine:
         has_mask_pixels: bool,
         feather_px: int,
     ) -> tuple[Image.Image, list[str], dict]:
-        del is_cropped, feather_px
+        del is_cropped
         final_img = full_rgb.copy()
         region_summaries = []
         all_tiles = []
@@ -1442,13 +1443,19 @@ class FiboTurboEngine:
             valid = denominator > 1e-6
             merged = base_arr.astype(np.float32)
             merged[valid] = (accumulator[valid] / denominator[valid, None]).clip(0, 255)
-            if has_mask_pixels:
-                mask_valid = np.asarray(mask_crop, dtype=np.uint8) > 127
-                merged[~mask_valid] = base_arr[~mask_valid]
             merged_crop = Image.fromarray(
                 np.rint(merged.clip(0, 255)).astype(np.uint8), mode="RGB"
             )
-            final_img.paste(merged_crop, (x0, y0))
+            if has_mask_pixels:
+                final_img = self._paste_back_seamlessly(
+                    full_rgb=final_img,
+                    edited_patch_rgb=merged_crop,
+                    crop_box=crop_box,
+                    mask_crop_l=mask_crop,
+                    feather_px=feather_px,
+                )
+            else:
+                final_img.paste(merged_crop, (x0, y0))
             crop_processed = processed_tiles - crop_start_index
             region_summaries.append(
                 f"Crop {crop_w}x{crop_h}px @ ({x0},{y0}) -> "

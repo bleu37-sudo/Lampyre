@@ -148,6 +148,17 @@ class HQGridTests(unittest.TestCase):
             [1024, 896, 768, 640, 512],
         )
 
+    def test_small_mask_gets_enough_context_for_fibo(self):
+        box = self.engine._expand_mask_box(
+            (800, 450, 840, 490),
+            1737,
+            973,
+            padding=64,
+            feather_px=12,
+        )
+        self.assertGreaterEqual(box[2] - box[0], 512)
+        self.assertGreaterEqual(box[3] - box[1], 512)
+
 
 class HQEditingTests(unittest.TestCase):
     def setUp(self):
@@ -186,7 +197,12 @@ class HQEditingTests(unittest.TestCase):
         edited = np.asarray(result)
         selected = np.asarray(mask) > 127
         self.assertTrue(np.any(np.all(edited[selected] != original[selected], axis=1)))
-        np.testing.assert_array_equal(edited[~selected], original[~selected])
+        y, x = np.indices(selected.shape)
+        far_from_mask = (x < 50) | (x > 850) | (y < 200) | (y > 500)
+        np.testing.assert_array_equal(
+            edited[far_from_mask],
+            original[far_from_mask],
+        )
         self.assertGreater(len(calls), 1)
         self.assertEqual(
             [call["generator"].initial_seed() for call in calls],
@@ -202,6 +218,32 @@ class HQEditingTests(unittest.TestCase):
             gpu_w, gpu_h = tile["gpu_size"]
             self.assertGreaterEqual(gpu_w, x1 - x0)
             self.assertGreaterEqual(gpu_h, y1 - y0)
+
+    def test_hq_blends_mask_boundary_using_configured_feather(self):
+        image = Image.new("RGB", (512, 384), (10, 20, 30))
+        mask = Image.new("L", image.size, 0)
+        mask.paste(255, (180, 120, 332, 264))
+
+        self.engine._call_pipeline_adaptively = lambda **kwargs: Image.new(
+            "RGB", kwargs["img_rgb"].size, (240, 230, 220)
+        )
+        result = self.engine.edit_image(
+            image=image,
+            mask=mask,
+            prompt="changer la zone",
+            settings={
+                "hq_mode": True,
+                "hq_tile_side": 512,
+                "feather_px": 12,
+                "auto_unload_idle": False,
+            },
+        )
+
+        original = np.asarray(image)
+        edited = np.asarray(result)
+        self.assertTrue(np.all(edited[180, 250] != original[180, 250]))
+        self.assertTrue(np.all(edited[117, 250] != original[117, 250]))
+        np.testing.assert_array_equal(edited[60, 250], original[60, 250])
 
     def test_hq_identity_pipeline_preserves_high_frequency_details_pixel_for_pixel(self):
         y, x = np.indices((307, 603))

@@ -304,7 +304,7 @@
     /* Panneau latéral gauche des versions */
     .versions-panel {
       display: none;
-      width: 248px;
+      width: 224px;
       background: var(--surface);
       border-right: 1px solid var(--border);
       flex-direction: column;
@@ -323,18 +323,40 @@
     }
     .versions-list {
       flex: 1;
-      overflow-y: auto;
-      padding: 10px;
+      min-height: 0;
+      overflow-x: hidden;
+      overflow-y: scroll;
+      padding: 8px 7px 8px 8px;
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      gap: 8px;
+      scrollbar-gutter: stable;
+      scrollbar-color: #596177 #171920;
+      scrollbar-width: thin;
+      overscroll-behavior: contain;
+    }
+    .versions-list::-webkit-scrollbar {
+      width: 9px;
+    }
+    .versions-list::-webkit-scrollbar-track {
+      background: #171920;
+      border-left: 1px solid var(--border);
+    }
+    .versions-list::-webkit-scrollbar-thumb {
+      background: #596177;
+      border: 2px solid #171920;
+      border-radius: 999px;
+    }
+    .versions-list::-webkit-scrollbar-thumb:hover {
+      background: #727b94;
     }
     .version-card {
       background: var(--surface-2);
       border: 2px solid var(--border);
-      border-radius: 10px;
+      border-radius: 9px;
       overflow: hidden;
       cursor: pointer;
+      flex-shrink: 0;
       transition: border-color 0.15s ease, transform 0.12s ease;
     }
     .version-card:hover { border-color: #4f556b; }
@@ -344,7 +366,7 @@
     }
     .version-thumb-wrap {
       position: relative;
-      height: 112px;
+      height: 68px;
       background: #0d0e12;
       display: flex;
       align-items: center;
@@ -358,14 +380,14 @@
     }
     .version-tag {
       position: absolute;
-      top: 6px;
-      left: 6px;
+      top: 4px;
+      left: 4px;
       background: rgba(15, 16, 20, 0.86);
       color: #e5e7eb;
       border: 1px solid var(--border);
       border-radius: 6px;
-      padding: 2px 7px;
-      font-size: 0.72rem;
+      padding: 2px 6px;
+      font-size: 0.68rem;
       font-weight: 700;
     }
     .version-card.active .version-tag {
@@ -374,8 +396,8 @@
       color: #fff;
     }
     .version-meta {
-      padding: 8px 9px;
-      font-size: 0.76rem;
+      padding: 6px 7px 7px;
+      font-size: 0.72rem;
     }
     .version-prompt {
       color: var(--text);
@@ -383,26 +405,28 @@
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
-      margin-bottom: 4px;
+      margin-bottom: 3px;
     }
     .version-sub {
       color: var(--muted);
-      font-size: 0.71rem;
+      font-size: 0.66rem;
       display: flex;
       justify-content: space-between;
       align-items: center;
-      gap: 6px;
+      gap: 4px;
     }
     .version-actions {
       display: flex;
-      gap: 5px;
-      margin-top: 7px;
+      gap: 4px;
+      margin-top: 5px;
     }
     .version-actions button {
       flex: 1;
-      padding: 4px 6px;
-      font-size: 0.73rem;
+      min-width: 0;
+      padding: 4px 5px;
+      font-size: 0.68rem;
       justify-content: center;
+      white-space: nowrap;
     }
     .version-actions button.danger:hover:not(:disabled) {
       background: #991b1b;
@@ -1658,12 +1682,8 @@
                   <span>${escapeHtml(metaSub)}</span>
                 </div>
                 <div class="version-actions">
-                  <button class="secondary" onclick="event.stopPropagation(); downloadVersion('${v.id}')" title="Enregistrer cette version">⬇ Enregistrer</button>
-                  ${
-                    isOrig
-                      ? ""
-                      : `<button class="secondary danger" onclick="event.stopPropagation(); deleteVersion('${v.id}')" title="Supprimer cette version">✕</button>`
-                  }
+                  <button class="secondary" onclick="event.stopPropagation(); downloadVersion('${v.id}')" title="Télécharger cette version">⬇ Télécharger</button>
+                  <button class="secondary danger" onclick="event.stopPropagation(); deleteVersion('${v.id}')" title="Fermer cette version">✕ Fermer</button>
                 </div>
               </div>
             </div>
@@ -1710,11 +1730,15 @@
     }
 
     function deleteVersion(versionId) {
-      if (isProcessing || versionId === "v0") return;
+      if (isProcessing) return;
       const idx = versions.findIndex((v) => v.id === versionId);
       if (idx === -1) return;
       const removed = versions[idx];
       versions.splice(idx, 1);
+      if (versions.length === 0) {
+        closeImage();
+        return;
+      }
       if (activeVersionId === versionId) {
         const fallback = versions[Math.max(0, idx - 1)] || versions[0];
         selectVersion(fallback.id);
@@ -1726,7 +1750,7 @@
         }
         updateActionButtons();
       }
-      showToast(`Version supprimée : ${removed.label}`);
+      showToast(`Version fermée : ${removed.label}`);
     }
 
     function exportDataUrlAsFormat(dataUrl, fileStem) {
