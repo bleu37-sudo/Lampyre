@@ -1,0 +1,303 @@
+import gc
+import logging
+import time
+
+import torch
+from PIL import Image
+
+from backend.config import DEFAULT_SETTINGS
+
+logger = logging.getLogger("LampyreEditing")
+VAE_TILING_THRESHOLD = 512
+MIN_HQ_FALLBACK_SIDE = 512
+
+
+def edit_image(
+    engine,
+    image: Image.Image,
+    mask: Image.Image,
+    prompt: str = "",
+    steps: int | None = None,
+    seed: int | None = None,
+    reference_count: int = 1,
+    settings: dict | None = None,
+) -> Image.Image:
+    t0 = time.perf_counter()
+    engine._cancel_event.clear()
+    engine.last_hq_stats = None
+    plan = engine._resolve_processing_plan(image=image, mask=mask, settings=settings)
+    merged_settings = plan["settings"]
+    max_side = plan["max_side"]
+    adaptive_max_side = plan["adaptive_max_side"]
+    feather_px = plan["feather_px"]
+    full_rgb = plan["full_rgb"]
+    original_alpha = plan["original_alpha"]
+    mask_full_l = plan["mask"]
+    has_mask_pixels = plan["has_mask_pixels"]
+    crop_boxes = plan["crop_boxes"]
+    is_cropped = plan["is_cropped"]
+    eff_steps = max(2, min(12, int(steps if steps is not None else (merged_settings.get("steps") or 4))))
+    eff_cfg = float(merged_settings.get("guidance_scale") if merged_settings.get("guidance_scale") is not None else 1.0)
+    eff_seed = seed if seed is not None else merged_settings.get("seed")
+
+    orig_w, orig_h = image.size
+    clean_prompt = (prompt or "").strip()
+
+    if not has_mask_pixels and not clean_prompt:
+        raise ValueError("Veuillez colorier une zone au pinceau ou saisir une description de retouche.")
+
+    if engine.pipe is None:
+        engine.load_model(settings=merged_settings)
+
+    accepted = engine._get_pipe_call_params()
+    has_native_mask = any(k in accepted for k in ("mask_image", "mask", "inpaint_mask", "edit_mask"))
+
+    if has_mask_pixels and not has_native_mask:
+        if clean_prompt:
+            effective_prompt = (
+                f"In the red-highlighted masked area, {clean_prompt}. "
+                "Keep the rest of the image completely unchanged and blend seamlessly."
+            )
+        else:
+            effective_prompt = (
+                "Remove the object or content inside the red-highlighted masked area and fill in the background naturally, "
+                "matching surrounding textures, lighting, and perspective. Keep the rest of the image unchanged."
+            )
+    else:
+        effective_prompt = clean_prompt or (
+            "Remove the masked object or region cleanly and fill in the background naturally "
+            "matching surrounding textures, lighting, and perspective."
+        )
+
+    if bool(merged_settings.get("hq_mode", False)):
+        live_free_mb = plan["live_free_vram_mb"]
+        hq = engine._resolve_hq_settings(
+            merged_settings,
+            model_max_side=max_side,
+            free_vram_mb=live_free_mb,
+        )
+        requested_tile_side = hq["tile_side"]
+        first_tile_side = requested_tile_side
+        candidate_sides = engine._hq_retry_sides(first_tile_side)
+        engine.emit_log(
+            "[HQ VRAM] "
+            f"Taille {'automatique' if hq['auto'] else 'configurée'}="
+            f"{requested_tile_side}px | plafond modèle={hq['model_max_side']}px "
+            f"| VRAM libre={live_free_mb:.0f} Mo"
+        )
+        attempts = []
+        last_oom = None
+        observed_oom_peak_mb = None
+        for candidate_side in candidate_sides:
+            try:
+                if engine.device == "cuda" and torch.cuda.is_available():
+                    torch.cuda.reset_peak_memory_stats()
+                final_img, region_summaries, low_stats = engine.run_full_resolution_edit(
+                    full_rgb=full_rgb,
+                    mask_full_l=mask_full_l,
+                    crop_boxes=crop_boxes,
+                    is_cropped=is_cropped,
+                    prompt=effective_prompt,
+                    steps=eff_steps,
+                    guidance_scale=eff_cfg,
+                    seed=eff_seed,
+                    reference_count=1 if candidate_side < requested_tile_side else reference_count,
+                    tile_side=candidate_side,
+                    overlap_px=hq["overlap_px"],
+                    has_mask_pixels=has_mask_pixels,
+                    feather_px=feather_px,
+                )
+                if final_img.size != (orig_w, orig_h):
+                    raise RuntimeError(
+                        f"Sortie HQ inattendue {final_img.size}, "
+                        f"attendu {(orig_w, orig_h)}"
+                    )
+                engine.last_edit_region = " + ".join(region_summaries)
+                engine.last_peak_vram_mb = low_stats.get("peak_vram_mb")
+                engine.last_hq_stats = {
+                    **low_stats,
+                    "requested_tile_side": requested_tile_side,
+                    "attempts": attempts + [candidate_side],
+                }
+                engine.last_inference_ms = round(
+                    (time.perf_counter() - t0) * 1000.0, 1
+                )
+                engine.emit_log(
+                    f"[HQ OK] Sortie native {orig_w}x{orig_h} conservée | "
+                    f"{low_stats['active_tiles']} tuile(s) | "
+                    f"{engine.last_inference_ms / 1000.0:.1f}s"
+                )
+                engine.flush_vram("fin inférence HQ")
+                if merged_settings.get("auto_unload_idle"):
+                    engine.unload_model()
+                return engine._restore_alpha(final_img, original_alpha)
+
+            except InterruptedError:
+                engine.last_hq_stats = {
+                    "enabled": True,
+                    "cancelled": True,
+                    "attempts": attempts + [candidate_side],
+                }
+                engine.flush_vram("annulation HQ")
+                raise
+            except Exception as exc:
+                if not engine._is_cuda_oom(exc):
+                    raise
+                last_oom = exc
+                attempts.append(candidate_side)
+                if engine.device == "cuda" and torch.cuda.is_available():
+                    try:
+                        peak_now_mb = round(
+                            torch.cuda.max_memory_allocated() / (1024 ** 2), 1
+                        )
+                        observed_oom_peak_mb = max(
+                            observed_oom_peak_mb or 0.0, peak_now_mb
+                        )
+                    except Exception as exc:
+                        engine.emit_log(
+                            f"[HQ AVERTISSEMENT] Pic OOM non mesurable : {exc}"
+                        )
+                gc.collect()
+                if engine.device == "cuda" and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                engine.emit_log(
+                    f"[HQ OOM] Tuile {candidate_side}px : {exc} | "
+                    f"Pic observé : {observed_oom_peak_mb or 'N/A'} Mo"
+                )
+
+        if not hq["fallback_to_current"]:
+            engine.last_hq_stats = {
+                "enabled": True,
+                "fallback": False,
+                "attempts": attempts,
+                "failed": True,
+                "peak_vram_mb": observed_oom_peak_mb,
+            }
+            if last_oom is not None:
+                raise last_oom
+            raise RuntimeError("Échec HQ sans erreur OOM disponible.")
+
+        engine.emit_log(
+            "[HQ FALLBACK] Toutes les tailles ont échoué ; retour explicite "
+            f"au mode actuel (demandé={requested_tile_side}px, "
+            f"final={MIN_HQ_FALLBACK_SIDE}px, "
+            f"pic OOM observé={observed_oom_peak_mb or 'N/A'} Mo)."
+        )
+        fallback_settings = dict(merged_settings)
+        fallback_settings["hq_mode"] = False
+        fallback_img = engine.edit_image(
+            image=image,
+            mask=mask,
+            prompt=prompt,
+            steps=steps,
+            seed=seed,
+            reference_count=reference_count,
+            settings=fallback_settings,
+        )
+        engine.last_hq_stats = {
+            "enabled": True,
+            "fallback": True,
+            "requested_tile_side": requested_tile_side,
+            "attempts": attempts,
+            "output_size": [fallback_img.width, fallback_img.height],
+            "peak_vram_mb": observed_oom_peak_mb,
+        }
+        return fallback_img
+
+    if engine.device == "cuda" and torch.cuda.is_available():
+        try:
+            torch.cuda.reset_peak_memory_stats()
+        except Exception as exc:
+            logger.debug("Réinitialisation des statistiques CUDA impossible: %s", exc)
+
+    final_img = full_rgb.copy()
+    region_summaries = []
+
+    for box_idx, (x0, y0, x1, y1) in enumerate(crop_boxes):
+        engine._check_cancelled()
+        if is_cropped:
+            work_img = final_img.crop((x0, y0, x1, y1))
+            work_mask = mask_full_l.crop((x0, y0, x1, y1))
+            region_label = f"Crop {x1-x0}x{y1-y0}px @ ({x0},{y0})"
+        else:
+            work_img = final_img
+            work_mask = mask_full_l
+            region_label = f"Image complète {orig_w}x{orig_h}px"
+
+        target_w, target_h = engine._fit_target_dimensions(work_img.width, work_img.height, max_side=adaptive_max_side)
+        img_in = work_img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+        mask_in = work_mask.resize((target_w, target_h), Image.Resampling.NEAREST)
+
+        # Optimisation adaptative VAE + vision Qwen3-VL selon la taille du crop envoyé à FIBO
+        max_dim = max(target_w, target_h)
+        if getattr(engine.pipe, "vae", None) is not None:
+            try:
+                if max_dim <= VAE_TILING_THRESHOLD:
+                    if hasattr(engine.pipe.vae, "disable_tiling"):
+                        engine.pipe.vae.disable_tiling()
+                    if hasattr(engine.pipe.vae, "disable_slicing"):
+                        engine.pipe.vae.disable_slicing()
+                else:
+                    if hasattr(engine.pipe.vae, "enable_tiling"):
+                        engine.pipe.vae.enable_tiling()
+                    if hasattr(engine.pipe.vae, "enable_slicing"):
+                        engine.pipe.vae.enable_slicing()
+            except Exception as exc:
+                logger.warning("Optimisation VAE ignorée: %s", exc)
+
+        if hasattr(engine.pipe, "text_encoder_image_size"):
+            engine.pipe.text_encoder_image_size = min(768, max(256, max_dim))
+
+        generator = None
+        if eff_seed is not None and str(eff_seed).strip() != "":
+            try:
+                generator = torch.Generator(device="cpu").manual_seed(int(eff_seed) + box_idx)
+            except Exception as exc:
+                logger.warning("Graine ignorée car invalide: %s", exc)
+                generator = None
+
+        engine.emit_log(
+            f"[INFÉRENCE {box_idx + 1}/{len(crop_boxes)}] {region_label} -> {target_w}x{target_h}px | "
+            f"steps={eff_steps} | cfg={eff_cfg} | références={max(1, min(4, int(reference_count)))} | "
+            f"masque={'oui' if has_mask_pixels else 'non'}"
+        )
+        region_summaries.append(f"{region_label} -> {target_w}x{target_h}px")
+
+        raw_out = engine._call_pipeline_adaptively(
+            prompt=effective_prompt,
+            img_rgb=img_in,
+            mask_l=mask_in,
+            steps=eff_steps,
+            guidance_scale=eff_cfg,
+            width=target_w,
+            height=target_h,
+            generator=generator,
+            reference_count=reference_count,
+        )
+
+        if has_mask_pixels:
+            final_img = engine._paste_back_seamlessly(
+                full_rgb=final_img,
+                edited_patch_rgb=raw_out,
+                crop_box=(x0, y0, x1, y1),
+                mask_crop_l=work_mask,
+                feather_px=feather_px,
+            )
+        else:
+            final_img = raw_out.resize((orig_w, orig_h), Image.Resampling.LANCZOS)
+
+    engine.last_edit_region = " + ".join(region_summaries)
+
+    if engine.device == "cuda" and torch.cuda.is_available():
+        try:
+            engine.last_peak_vram_mb = round(torch.cuda.max_memory_allocated() / (1024 ** 2), 1)
+        except Exception as exc:
+            logger.debug("Lecture du pic VRAM impossible: %s", exc)
+
+    engine.last_inference_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    peak_info = f" | Pic VRAM : {engine.last_peak_vram_mb} Mo" if engine.last_peak_vram_mb is not None else ""
+    engine.emit_log(f"[INFÉRENCE OK] Terminé en {engine.last_inference_ms / 1000.0:.1f}s{peak_info}.")
+    engine.flush_vram("fin inférence")
+    if merged_settings.get("auto_unload_idle"):
+        engine.unload_model()
+    return engine._restore_alpha(final_img, original_alpha)

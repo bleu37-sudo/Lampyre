@@ -1,6 +1,7 @@
 import os
 import sys
 import socket
+import subprocess
 import threading
 import time
 import urllib.request
@@ -10,21 +11,63 @@ APP_ROOT = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(APP_ROOT, "data")
 os.makedirs(DATA_DIR, exist_ok=True)
 LOG_FILE = os.path.join(DATA_DIR, "lampyre.log")
+MAX_LOG_BYTES = 5 * 1024 * 1024
+MAX_LOG_ARCHIVES = 3
 
 
 class TeeLogger:
+    _file_lock = threading.Lock()
+    _shared_file = None
+    _filepath = LOG_FILE
+
     def __init__(self, filepath, stream):
-        self.file = open(filepath, "a", encoding="utf-8", buffering=1)
+        with self._file_lock:
+            if TeeLogger._shared_file is None:
+                TeeLogger._filepath = filepath
+                self._rotate(filepath)
+                TeeLogger._shared_file = open(
+                    filepath, "a", encoding="utf-8", buffering=1
+                )
+        self.file = TeeLogger._shared_file
         self.stream = stream
         self.encoding = getattr(stream, "encoding", None) or "utf-8"
+
+    @staticmethod
+    def _rotate(filepath):
+        if not os.path.exists(filepath) or os.path.getsize(filepath) < MAX_LOG_BYTES:
+            return
+        oldest = f"{filepath}.{MAX_LOG_ARCHIVES}"
+        if os.path.exists(oldest):
+            os.unlink(oldest)
+        for index in range(MAX_LOG_ARCHIVES - 1, 0, -1):
+            source = f"{filepath}.{index}"
+            if os.path.exists(source):
+                os.replace(source, f"{filepath}.{index + 1}")
+        os.replace(filepath, f"{filepath}.1")
 
     def write(self, msg):
         if not isinstance(msg, str):
             msg = str(msg)
-        try:
-            self.file.write(msg)
-        except Exception:
-            pass
+        with self._file_lock:
+            try:
+                shared_file = TeeLogger._shared_file
+                if (
+                    shared_file is not None
+                    and shared_file.tell() >= MAX_LOG_BYTES
+                ):
+                    shared_file.close()
+                    self._rotate(TeeLogger._filepath)
+                    TeeLogger._shared_file = open(
+                        TeeLogger._filepath,
+                        "a",
+                        encoding="utf-8",
+                        buffering=1,
+                    )
+                    shared_file = TeeLogger._shared_file
+                if shared_file is not None:
+                    shared_file.write(msg)
+            except Exception:
+                pass
         if self.stream is not None:
             try:
                 self.stream.write(msg)
@@ -37,10 +80,12 @@ class TeeLogger:
                 pass
 
     def flush(self):
-        try:
-            self.file.flush()
-        except Exception:
-            pass
+        with self._file_lock:
+            try:
+                if TeeLogger._shared_file is not None:
+                    TeeLogger._shared_file.flush()
+            except Exception:
+                pass
         if self.stream is not None:
             try:
                 self.stream.flush()
@@ -66,7 +111,9 @@ if APP_ROOT not in sys.path:
     sys.path.insert(0, APP_ROOT)
 
 import uvicorn
-from backend.server import app
+from backend.server import app, updater
+
+RESTART_EXIT_CODE = 3
 
 
 def get_free_port() -> int:
@@ -95,10 +142,41 @@ def wait_for_server(url: str, timeout: float = 45.0) -> bool:
 if __name__ == "__main__":
     port = get_free_port()
     url = f"http://127.0.0.1:{port}"
-    threading.Thread(target=run_server, args=(port,), daemon=True).start()
-    if wait_for_server(url):
-        print(f"[LAMPYRE] Application disponible sur : {url}", flush=True)
-        print("[LAMPYRE] Cette adresse reste accessible si le navigateur ne s'ouvre pas automatiquement.", flush=True)
-        webbrowser.open(url)
-    while True:
+    server_thread = threading.Thread(target=run_server, args=(port,), daemon=True)
+    server_thread.start()
+    if not wait_for_server(url):
+        print(
+            "[LAMPYRE] Le serveur n'a pas démarré dans le délai imparti. "
+            f"Consultez {LOG_FILE}.",
+            flush=True,
+        )
+        sys.exit(1)
+    print(f"[LAMPYRE] Application disponible sur : {url}", flush=True)
+    print("[LAMPYRE] Cette adresse reste accessible si le navigateur ne s'ouvre pas automatiquement.", flush=True)
+    webbrowser.open(url)
+    while server_thread.is_alive():
+        if updater.restart_event.wait(timeout=0.25):
+            if os.environ.get("LAMPYRE_BATCH_ACTIVE_COPY") == "1":
+                sys.exit(RESTART_EXIT_CODE)
+            bat_path = os.path.join(APP_ROOT, "Lancer_Lampyre.bat")
+            if os.name == "nt" and os.path.exists(bat_path):
+                subprocess.Popen(
+                    [
+                        os.environ.get("COMSPEC", "cmd.exe"),
+                        "/d",
+                        "/s",
+                        "/c",
+                        f'call ""{bat_path}""',
+                    ],
+                    cwd=APP_ROOT,
+                    close_fds=True,
+                )
+            else:
+                subprocess.Popen(
+                    [sys.executable, os.path.join(APP_ROOT, "launcher.py")],
+                    cwd=APP_ROOT,
+                    close_fds=True,
+                )
+            sys.exit(0)
         time.sleep(1)
+    sys.exit(1)

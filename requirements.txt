@@ -12,4 +12,5 @@ fastapi
 uvicorn
 pillow
 numpy
+python-multipart
 

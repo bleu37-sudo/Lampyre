@@ -1,0 +1,288 @@
+import base64
+import io
+import threading
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from huggingface_hub.errors import GatedRepoError, HfHubHTTPError, RepositoryNotFoundError
+from PIL import Image
+
+from backend import server
+
+
+def image_b64(size=(2, 2), mode="RGB") -> str:
+    buffer = io.BytesIO()
+    Image.new(mode, size, (1, 2, 3)).save(buffer, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def image_bytes(size=(2, 2), mode="RGB") -> bytes:
+    buffer = io.BytesIO()
+    Image.new(mode, size, (1, 2, 3)).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+class AuthErrorTests(unittest.TestCase):
+    @staticmethod
+    def hub_error(error_type, status_code):
+        response = SimpleNamespace(status_code=status_code, headers={}, request=object())
+        return error_type("hub failure", response=response)
+
+    def test_huggingface_http_statuses_are_classified_precisely(self):
+        self.assertTrue(server._is_auth_error(self.hub_error(GatedRepoError, 403)))
+        self.assertTrue(server._is_auth_error(self.hub_error(RepositoryNotFoundError, 401)))
+        self.assertTrue(server._is_auth_error(self.hub_error(HfHubHTTPError, 403)))
+        self.assertFalse(server._is_auth_error(self.hub_error(HfHubHTTPError, 404)))
+
+    def test_tokenizer_text_and_embedded_numbers_are_not_auth_errors(self):
+        self.assertFalse(server._is_auth_error("Tokenizer error: token id 1401 is invalid"))
+        self.assertFalse(server._is_auth_error("HTTP error 4039 while loading tokenizer"))
+        self.assertTrue(server._is_auth_error("Hugging Face returned HTTP 401"))
+
+
+class ServerEndpointTests(unittest.TestCase):
+    def setUp(self):
+        self.old_state = server._status_snapshot()
+        self.old_config = server._config_cache
+        self.old_pipe = server.engine.pipe
+        server._config_cache = {
+            "hf_token": "",
+            "settings": dict(server.DEFAULT_SETTINGS),
+        }
+        server.engine.pipe = object()
+        server._set_status(state="ready", processing=False)
+
+        self.telemetry_patch = patch.object(
+            server.engine, "get_vram_and_model_info", return_value={}
+        )
+        self.flush_patch = patch.object(server.engine, "flush_vram")
+        self.telemetry_patch.start()
+        self.flush_patch.start()
+        self.client = TestClient(
+            server.app,
+            base_url="http://127.0.0.1:9876",
+            raise_server_exceptions=False,
+        )
+        response = self.client.get("/api/status")
+        self.assertEqual(response.status_code, 200)
+
+    def tearDown(self):
+        self.telemetry_patch.stop()
+        self.flush_patch.stop()
+        server.engine.pipe = self.old_pipe
+        server._config_cache = self.old_config
+        with server._status_lock:
+            server.status_state.clear()
+            server.status_state.update(self.old_state)
+        self.client.close()
+
+    def edit_payload(self):
+        encoded = image_b64()
+        return {
+            "image_b64": encoded,
+            "mask_b64": encoded,
+            "prompt": "modifier",
+            "settings": {},
+        }
+
+    def describe_payload(self):
+        return {
+            "image_b64": image_b64(),
+            "mask_b64": image_b64(),
+        }
+
+    def test_unready_model_returns_503(self):
+        server.engine.pipe = None
+        server._set_status(state="loading")
+        self.assertEqual(self.client.post("/api/edit", json=self.edit_payload()).status_code, 503)
+        self.assertEqual(
+            self.client.post("/api/describe-region", json=self.describe_payload()).status_code,
+            503,
+        )
+
+    def test_status_advertises_and_serves_split_frontend_multipart(self):
+        status = self.client.get("/api/status")
+        self.assertTrue(status.json()["capabilities"]["multipart_images"])
+        self.assertEqual(self.client.get("/styles.css").status_code, 200)
+        for module in (
+            "i18n.js",
+            "api.js",
+            "media.js",
+            "versions-utils.js",
+            "history.js",
+            "versions.js",
+            "settings.js",
+        ):
+            self.assertEqual(self.client.get(f"/{module}").status_code, 200)
+        self.assertEqual(self.client.get("/app.js").status_code, 200)
+
+        with patch.object(
+            server.engine,
+            "edit_image",
+            return_value=Image.new("RGB", (2, 2), (4, 5, 6)),
+        ):
+            response = self.client.post(
+                "/api/edit-multipart",
+                files={
+                    "image": ("image.png", image_bytes(), "image/png"),
+                    "mask": ("mask.png", image_bytes(), "image/png"),
+                },
+                data={"prompt": "modifier", "settings": "{}"},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("result_b64", response.json())
+
+    def test_invalid_images_and_engine_value_errors_return_400(self):
+        bad = self.edit_payload()
+        bad["image_b64"] = "not base64"
+        self.assertEqual(self.client.post("/api/edit", json=bad).status_code, 400)
+
+        with patch.object(server.engine, "edit_image", side_effect=ValueError("masque vide")):
+            self.assertEqual(
+                self.client.post("/api/edit", json=self.edit_payload()).status_code,
+                400,
+            )
+        with patch.object(
+            server.engine, "describe_masked_region", side_effect=ValueError("zone invalide")
+        ):
+            self.assertEqual(
+                self.client.post(
+                    "/api/describe-region", json=self.describe_payload()
+                ).status_code,
+                400,
+            )
+
+    def test_http_conflicts_are_not_rewritten_as_500(self):
+        with patch.object(
+            server.engine,
+            "edit_image",
+            side_effect=HTTPException(status_code=409, detail="traitement annulé"),
+        ):
+            response = self.client.post("/api/edit", json=self.edit_payload())
+        self.assertEqual(response.status_code, 409)
+
+        with patch.object(
+            server.engine,
+            "describe_masked_region",
+            side_effect=HTTPException(status_code=409, detail="GPU occupé"),
+        ):
+            response = self.client.post(
+                "/api/describe-region", json=self.describe_payload()
+            )
+        self.assertEqual(response.status_code, 409)
+
+    def test_second_edit_returns_409_while_first_holds_gpu_lock(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_edit(**_kwargs):
+            started.set()
+            release.wait(timeout=5)
+            return Image.new("RGB", (2, 2), (4, 5, 6))
+
+        with patch.object(server.engine, "edit_image", side_effect=slow_edit):
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                first = executor.submit(
+                    self.client.post, "/api/edit", json=self.edit_payload()
+                )
+                self.assertTrue(started.wait(timeout=2))
+                second = self.client.post("/api/edit", json=self.edit_payload())
+                self.assertEqual(second.status_code, 409)
+                description = self.client.post(
+                    "/api/describe-region", json=self.describe_payload()
+                )
+                self.assertEqual(description.status_code, 409)
+                release.set()
+                self.assertEqual(first.result(timeout=2).status_code, 200)
+
+    def test_reload_and_update_are_rejected_during_inference(self):
+        acquired = server._inference_lock.acquire(blocking=False)
+        self.assertTrue(acquired)
+        try:
+            with patch.object(server, "_save_cached_config") as save:
+                reload_response = self.client.post(
+                    "/api/settings",
+                    json={"settings": {}, "reload_model": True},
+                )
+            self.assertEqual(reload_response.status_code, 409)
+            save.assert_not_called()
+
+            install_response = self.client.post("/api/update/install")
+            self.assertEqual(install_response.status_code, 409)
+        finally:
+            server._inference_lock.release()
+
+    def test_session_token_host_and_origin_protect_bodyless_posts(self):
+        anonymous = TestClient(
+            server.app,
+            base_url="http://127.0.0.1:9876",
+            raise_server_exceptions=False,
+        )
+        try:
+            self.assertEqual(anonymous.post("/api/flush-vram").status_code, 403)
+        finally:
+            anonymous.close()
+
+        rejected = self.client.post(
+            "/api/open-hf-browser",
+            headers={"Origin": "http://evil.example"},
+        )
+        self.assertEqual(rejected.status_code, 403)
+
+        wrong_host = TestClient(
+            server.app,
+            base_url="http://evil.example",
+            raise_server_exceptions=False,
+        )
+        try:
+            self.assertEqual(wrong_host.get("/api/status").status_code, 403)
+        finally:
+            wrong_host.close()
+
+        header_client = TestClient(
+            server.app,
+            base_url="http://127.0.0.1:9876",
+            raise_server_exceptions=False,
+        )
+        try:
+            response = header_client.post(
+                "/api/flush-vram",
+                headers={"X-Lampyre-Session-Token": server.SESSION_TOKEN},
+            )
+            self.assertEqual(response.status_code, 200)
+        finally:
+            header_client.close()
+
+    def test_request_body_and_decoded_pixel_limits_are_enforced(self):
+        with patch.object(server, "MAX_REQUEST_BYTES", 32):
+            response = self.client.post(
+                "/api/flush-vram",
+                json={"padding": "x" * 100},
+            )
+        self.assertEqual(response.status_code, 413)
+
+        with patch.object(server, "MAX_IMAGE_PIXELS", 3):
+            response = self.client.post("/api/edit", json=self.edit_payload())
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("trop grande", response.json()["detail"])
+
+    def test_status_uses_cached_config_between_saves(self):
+        server._config_cache = None
+        config = {
+            "hf_token": "",
+            "settings": dict(server.DEFAULT_SETTINGS),
+        }
+        with patch.object(server, "load_config", return_value=config) as load:
+            first = self.client.get("/api/status")
+            second = self.client.get("/api/status")
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        load.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

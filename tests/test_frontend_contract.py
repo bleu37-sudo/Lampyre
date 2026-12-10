@@ -1,0 +1,103 @@
+import re
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+INDEX = ROOT / "frontend" / "index.html"
+SCRIPT = ROOT / "frontend" / "app.js"
+SCRIPT_MODULES = [
+    "i18n.js",
+    "api.js",
+    "media.js",
+    "versions-utils.js",
+    "history.js",
+    "versions.js",
+    "settings.js",
+    "app.js",
+]
+STYLES = ROOT / "frontend" / "styles.css"
+
+
+class FrontendContractTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.html = INDEX.read_text(encoding="utf-8")
+        cls.script = "\n".join(
+            (ROOT / "frontend" / name).read_text(encoding="utf-8")
+            for name in SCRIPT_MODULES
+        )
+        cls.styles = STYLES.read_text(encoding="utf-8")
+        cls.source = "\n".join((cls.html, cls.script, cls.styles))
+
+    def test_no_inline_event_handlers(self):
+        self.assertIsNone(
+            re.search(r"\son(?:click|change|input|keydown|keyup|submit)\s*=", self.html)
+        )
+
+    def test_data_actions_have_matching_functions_or_local_handlers(self):
+        actions = set(re.findall(r'data-action="([^"]+)"', self.html))
+        local = {"openFilePicker", "openMaskPicker"}
+        for action in actions - local:
+            self.assertRegex(self.script, rf"\bfunction\s+{re.escape(action)}\s*\(")
+
+    def test_document_ids_referenced_by_script_exist(self):
+        ids = set(re.findall(r'\bid="([^"]+)"', self.html))
+        for element_id in set(
+            re.findall(r'getElementById\(["\']([^"\']+)["\']\)', self.script)
+        ):
+            self.assertIn(element_id, ids)
+
+    def test_api_calls_are_centralized(self):
+        self.assertEqual(len(re.findall(r"\bfetch\s*\(", self.script)), 1)
+        self.assertIn("response.ok", self.script)
+        self.assertIn("X-Lampyre-Session-Token", self.script)
+
+    def test_async_generations_and_bounded_blob_versions_are_present(self):
+        for name in ("importGeneration", "restoreGeneration", "versionSelectionGeneration"):
+            self.assertIn(name, self.script)
+        for token in ("URL.createObjectURL", "URL.revokeObjectURL", "MAX_VERSIONS", "MAX_VERSION_BYTES"):
+            self.assertIn(token, self.script)
+
+    def test_invalid_edit_result_is_rejected_after_decode(self):
+        self.assertIn("image.onerror = () => reject", self.script)
+        self.assertNotIn("outImg.onerror = resolve", self.script)
+        self.assertLess(
+            self.script.index("await loadImage(resultUrl)"),
+            self.script.index("versions.push(newVersion)"),
+        )
+
+    def test_preflight_locks_workspace_before_async_upload(self):
+        lock = self.script.index('setProcessingState(true, "Estimation de la résolution...")')
+        capture = self.script.index("canvasToBlob(imgCanvas)", lock)
+        estimate = self.script.index("sendImageApi(", capture)
+        self.assertLess(lock, capture)
+        self.assertLess(lock, estimate)
+        self.assertIn("if (isProcessing === nextActive) return;", self.script)
+
+    def test_empty_mask_and_resize_accessibility_contracts(self):
+        self.assertIn("maskHasPixels()", self.script)
+        self.assertIn("window.confirm", self.script)
+        self.assertIn("ResizeObserver", self.script)
+        self.assertIn(":focus-visible", self.styles)
+        self.assertNotIn("compEl.innerHTML", self.script)
+
+    def test_index_loads_external_assets(self):
+        self.assertIn('href="/styles.css"', self.html)
+        for module in SCRIPT_MODULES:
+            self.assertIn(f'src="/{module}"', self.html)
+        self.assertLess(len(SCRIPT.read_text(encoding="utf-8")), 70000)
+
+    def test_mask_tools_and_binary_save_contract(self):
+        self.assertNotIn("fillMaskBtn", self.source)
+        self.assertNotIn("dilateMaskBtn", self.source)
+        self.assertNotIn("erodeMaskBtn", self.source)
+        self.assertIn('id="saveMaskBtn"', self.html)
+        self.assertIn("function saveMask()", self.script)
+        self.assertIn("createBinaryMaskCanvas()", self.script)
+        self.assertIn("const useAlpha = transparentPixels > 0 && opaquePixels > 0;", self.script)
+        self.assertIn("#maskCanvas.lasso-mode { cursor: crosshair; }", self.styles)
+
+
+if __name__ == "__main__":
+    unittest.main()

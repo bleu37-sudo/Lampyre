@@ -1,17 +1,19 @@
 # Lampyre — Retouche Photo IA Locale
 
-Application locale de retouche d'image par masque propulsée par **`briaai/Fibo-2.0-edit-turbo`** sur GPU NVIDIA, optimisée pour fonctionner dès **6 Go de VRAM**.
+Application locale de retouche d'image par masque propulsée par **`briaai/Fibo-2.0-edit-turbo`** sur GPU NVIDIA, avec des profils mémoire ciblant les cartes dès **6 Go de VRAM**.
 
 ## Fonctionnalités
 - **Installation 1-clic sous Windows** : environnement Python 3.11 portable, Redistributable Microsoft Visual C++ x64 et PyTorch CUDA installés automatiquement au premier lancement via `Lancer_Lampyre.bat`.
 - **Adaptation NVIDIA automatique** : détecte la capacité de calcul CUDA, installe PyTorch CUDA 12.8 pour les architectures Blackwell SM 12.x, CUDA 12.4 pour les cartes NVIDIA compatibles plus anciennes, et affiche un diagnostic avant tout fallback CPU.
-- **Optimisée 6 Go / 8 Go VRAM** : streaming asynchrone CUDA (`use_stream`), offload par couches sur Qwen3-VL, plafonnement VRAM anti-spillover WDDM et recadrage intelligent (*smart crop* mono et multi-zones).
+- **Profils 6 Go / 8 Go VRAM** : streaming asynchrone CUDA (`use_stream`), offload par couches sur Qwen3-VL, plafonnement VRAM anti-spillover WDDM et recadrage intelligent (*smart crop* mono et multi-zones). Les performances réelles dépendent du pilote, de la carte et du modèle chargé.
 - **Assistant Prompt intégré** : extraction automatique de la description de la zone masquée par vision IA (Qwen3-VL), modifiable et soumissible depuis une popup.
 - **Interface complète** : gestion multi-versions (Originale, v1, v2…), comparateur Avant / Après entre versions, export **PNG / JPG / WEBP**, pinceau/gomme avec aperçu de taille, réglage de la teinte du masque, zoom avec déplacement au clic-molette, Annuler/Rétablir (`Ctrl+Z` / `Ctrl+Y`) et verrouillage de l'interface pendant les calculs GPU.
+- **Historique mémoire borné** : les versions utilisent des `Blob` et des URL révoquées, avec limites de nombre et de poids.
+- **Interface bilingue et accessible** : français/anglais, navigation clavier, dialogues accessibles et outils de masque étendus.
 
 ## Prérequis
 - Windows 10 / 11 (64 bits)
-- Carte graphique NVIDIA compatible CUDA (**6 Go de VRAM minimum**)
+- Carte graphique NVIDIA compatible CUDA (**6 Go de VRAM visé ; validation matérielle recommandée selon le modèle**)
 - 16 Go de RAM minimum (**32 Go recommandés**)
 - ~30 Go d'espace disque libre pour le modèle local
 - Compte [Hugging Face](https://huggingface.co/briaai/Fibo-2.0-edit-turbo) (conditions du modèle acceptées + jeton *Read*)
@@ -27,3 +29,29 @@ Application locale de retouche d'image par masque propulsée par **`briaai/Fibo-
 - Le programme télécharge `lampyre.zip` avec Python et installe les nouveaux fichiers sans Git.
 - Vos données locales (`data\`), votre environnement Python portable (`runtime\`) et votre jeton Hugging Face sont conservés.
 - Après installation, utilisez **Redémarrer Lampyre** pour appliquer la mise à jour.
+- Les Releases et le repli `lampyre.zip` de la branche sont vérifiés par SHA-256 ; l'installation est transactionnelle avec sauvegarde, migration d'inventaire et retour arrière.
+- L'ancien lanceur reste protégé pendant une mise à jour. Les changements de `requirements.txt` ou des contraintes déclenchent leur réinstallation.
+
+## Sécurité locale
+- Le serveur écoute uniquement sur `127.0.0.1`.
+- Les requêtes API sont limitées par `Host`, `Origin`, un jeton de session et une taille maximale.
+- Les images sont validées avant décodage complet.
+- `data\config.json` est écrit atomiquement et les logs sont rotatifs.
+- Les images sont transférées en `multipart/form-data` pour éviter l'augmentation de volume du base64.
+
+## Développement
+
+Prérequis : Python 3.11.
+
+```bat
+runtime\python.exe -m unittest discover -s tests -p "test_*.py"
+runtime\python.exe -m ruff check backend launcher.py tests
+runtime\python.exe -m pip check
+```
+
+Les versions applicatives testées sont figées dans `constraints.txt`. Les
+versions PyTorch/torchvision sont séparées dans `constraints-cu124.txt` et
+`constraints-cu128.txt` afin de protéger le runtime CUDA installé.
+
+Les tags `vX.Y.Z` sont publiés par la CI Windows après validation que
+`VERSION` vaut `X.Y.Z`.

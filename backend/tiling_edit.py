@@ -1,0 +1,220 @@
+import gc
+
+import numpy as np
+import torch
+from PIL import Image
+
+
+def run_full_resolution_edit(
+    engine,
+    full_rgb: Image.Image,
+    mask_full_l: Image.Image,
+    crop_boxes: list[tuple[int, int, int, int]],
+    is_cropped: bool,
+    prompt: str,
+    steps: int,
+    guidance_scale: float,
+    seed: int | None,
+    reference_count: int,
+    tile_side: int,
+    overlap_px: int,
+    has_mask_pixels: bool,
+    feather_px: int,
+) -> tuple[Image.Image, list[str], dict]:
+    del is_cropped
+    final_img = full_rgb.copy()
+    region_summaries = []
+    all_tiles = []
+    processed_tiles = 0
+    peak_vram_mb = 0.0
+    effective_reference_count = max(1, min(4, int(reference_count)))
+    plans = []
+    for crop_box in crop_boxes:
+        grid = engine.build_full_resolution_tile_grid(crop_box, tile_side, overlap_px)
+        active_tiles = engine.get_active_tiles(grid, mask_full_l, has_mask_pixels)
+        plans.append((crop_box, grid, active_tiles))
+    total_tiles = sum(len(active_tiles) for _, _, active_tiles in plans)
+
+    for crop_box, grid, active_tiles in plans:
+        engine._check_cancelled()
+        x0, y0, x1, y1 = crop_box
+        crop_w, crop_h = x1 - x0, y1 - y0
+        source_crop = final_img.crop(crop_box).convert("RGB")
+        mask_crop = mask_full_l.crop(crop_box)
+        rows = max((tile["rows"] for tile in grid), default=1)
+        cols = max((tile["cols"] for tile in grid), default=1)
+        engine.emit_log(
+            f"[HQ PLEINE RÉSOLUTION] Crop {crop_w}x{crop_h} -> grille "
+            f"{cols}x{rows}, {len(active_tiles)} tuile(s) active(s) {tile_side}px max"
+        )
+        if not active_tiles:
+            region_summaries.append(
+                f"Crop {crop_w}x{crop_h}px @ ({x0},{y0}) -> aucune tuile masquée"
+            )
+            continue
+
+        active_x0 = min(tile["box"][0] for tile in active_tiles) - x0
+        active_y0 = min(tile["box"][1] for tile in active_tiles) - y0
+        active_x1 = max(tile["box"][2] for tile in active_tiles) - x0
+        active_y1 = max(tile["box"][3] for tile in active_tiles) - y0
+        accumulator = np.zeros(
+            (active_y1 - active_y0, active_x1 - active_x0, 3),
+            dtype=np.float32,
+        )
+        denominator = np.zeros(
+            (active_y1 - active_y0, active_x1 - active_x0),
+            dtype=np.float32,
+        )
+        crop_start_index = processed_tiles
+        active_positions = {(tile["row"], tile["col"]) for tile in active_tiles}
+
+        for tile in active_tiles:
+            engine._check_cancelled()
+            tx0, ty0, tx1, ty1 = tile["box"]
+            native_w, native_h = tx1 - tx0, ty1 - ty0
+            local_tile = dict(tile)
+            local_tile["local_box"] = (tx0 - x0, ty0 - y0, tx1 - x0, ty1 - y0)
+            work_img = final_img.crop(tile["box"]).convert("RGB")
+            work_mask = mask_full_l.crop(tile["box"]).convert("L")
+            gpu_w, gpu_h = engine._tile_gpu_dimensions(native_w, native_h, tile_side)
+            img_in, mask_in = engine._pad_tile_for_gpu(
+                work_img, work_mask, gpu_w, gpu_h
+            )
+
+            if hasattr(engine.pipe, "text_encoder_image_size"):
+                engine.pipe.text_encoder_image_size = min(
+                    tile_side, max(256, max(gpu_w, gpu_h))
+                )
+
+            generator = None
+            tile_seed = None
+            if seed is not None and str(seed).strip() != "":
+                tile_seed = int(seed) + processed_tiles
+                generator = torch.Generator(device="cpu").manual_seed(tile_seed)
+
+            engine.emit_log(
+                f"[HQ TUILE {processed_tiles + 1}/{total_tiles or len(active_tiles)}] "
+                f"{gpu_w}x{gpu_h} @ ({tx0},{ty0}) native {native_w}x{native_h} | "
+                f"seed={tile_seed if tile_seed is not None else 'aléatoire'}"
+            )
+            raw_out = engine._call_pipeline_adaptively(
+                prompt=prompt,
+                img_rgb=img_in,
+                mask_l=mask_in,
+                steps=steps,
+                guidance_scale=guidance_scale,
+                width=gpu_w,
+                height=gpu_h,
+                generator=generator,
+                reference_count=effective_reference_count,
+            )
+            raw_out_rgb = raw_out.convert("RGB")
+            if raw_out_rgb.size != (gpu_w, gpu_h):
+                raw_out_rgb = raw_out_rgb.resize(
+                    (gpu_w, gpu_h), Image.Resampling.LANCZOS
+                )
+            patch = np.asarray(
+                raw_out_rgb.crop((0, 0, native_w, native_h)),
+                dtype=np.float32,
+            )
+            row, col = tile["row"], tile["col"]
+            active_neighbors = {
+                "left": (row, col - 1) in active_positions,
+                "right": (row, col + 1) in active_positions,
+                "top": (row - 1, col) in active_positions,
+                "bottom": (row + 1, col) in active_positions,
+            }
+            weight = engine.blend_weight_map(
+                native_w, native_h, overlap_px, active_neighbors
+            )
+            lx0, ly0, lx1, ly1 = local_tile["local_box"]
+            ax0, ay0 = lx0 - active_x0, ly0 - active_y0
+            ax1, ay1 = lx1 - active_x0, ly1 - active_y0
+            accumulator[ay0:ay1, ax0:ax1] += patch * weight[..., None]
+            denominator[ay0:ay1, ax0:ax1] += weight
+            processed_tiles += 1
+            all_tiles.append({
+                "box": tile["box"],
+                "gpu_size": [gpu_w, gpu_h],
+                "seed": tile_seed,
+            })
+
+            del patch, raw_out, img_in, mask_in, work_img, work_mask
+            if processed_tiles % 4 == 0:
+                gc.collect()
+            if (
+                processed_tiles % 4 == 0
+                and engine.device == "cuda"
+                and torch.cuda.is_available()
+            ):
+                try:
+                    peak_vram_mb = max(
+                        peak_vram_mb,
+                        torch.cuda.max_memory_allocated() / (1024 ** 2),
+                    )
+                    torch.cuda.empty_cache()
+                    if hasattr(torch.cuda, "reset_peak_memory_stats"):
+                        torch.cuda.reset_peak_memory_stats()
+                except Exception as exc:
+                    engine.emit_log(
+                        f"[HQ AVERTISSEMENT] Mesure/nettoyage CUDA ignoré : {exc}"
+                    )
+
+        merged_arr = np.asarray(source_crop, dtype=np.uint8).copy()
+        base_active = merged_arr[
+            active_y0:active_y1, active_x0:active_x1
+        ].astype(np.float32)
+        valid = denominator > 1e-6
+        base_active[valid] = (
+            accumulator[valid] / denominator[valid, None]
+        ).clip(0, 255)
+        merged_arr[active_y0:active_y1, active_x0:active_x1] = (
+            np.rint(base_active).astype(np.uint8)
+        )
+        merged_crop = Image.fromarray(
+            merged_arr, mode="RGB"
+        )
+        if has_mask_pixels:
+            final_img = engine._paste_back_seamlessly(
+                full_rgb=final_img,
+                edited_patch_rgb=merged_crop,
+                crop_box=crop_box,
+                mask_crop_l=mask_crop,
+                feather_px=feather_px,
+            )
+        else:
+            final_img.paste(merged_crop, (x0, y0))
+        crop_processed = processed_tiles - crop_start_index
+        region_summaries.append(
+            f"Crop {crop_w}x{crop_h}px @ ({x0},{y0}) -> "
+            f"{crop_processed} tuile(s) {tile_side}px"
+        )
+        del (
+            accumulator,
+            denominator,
+            merged_arr,
+            base_active,
+            merged_crop,
+            source_crop,
+            mask_crop,
+        )
+
+    if processed_tiles == 0:
+        raise ValueError("Aucune tuile active n'a pu être construite pour cette retouche.")
+
+    stats = {
+        "enabled": True,
+        "tile_side": int(tile_side),
+        "overlap_px": int(overlap_px),
+        "tile_batch_size": 1,
+        "active_tiles": processed_tiles,
+        "crops": len(crop_boxes),
+        "peak_vram_mb": round(peak_vram_mb, 1) if peak_vram_mb else None,
+        "fallback": False,
+        "output_size": [full_rgb.width, full_rgb.height],
+        "native_input_resampling": False,
+        "padded_input_cropback": True,
+        "reference_count": effective_reference_count,
+        "tiles": all_tiles,
+    }
+    return final_img, region_summaries, stats

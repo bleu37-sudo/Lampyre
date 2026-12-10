@@ -2,6 +2,7 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
+import torch
 from PIL import Image
 
 from backend.engine import DEFAULT_SETTINGS, FiboTurboEngine, normalize_settings
@@ -158,6 +159,44 @@ class HQGridTests(unittest.TestCase):
         )
         self.assertGreaterEqual(box[2] - box[0], 512)
         self.assertGreaterEqual(box[3] - box[1], 512)
+
+    def test_empty_smart_crop_uses_complete_image_without_reduction(self):
+        mask = Image.new("L", (1600, 900), 0)
+        boxes, cropped = self.engine._compute_smart_crop_boxes(
+            1600,
+            900,
+            mask,
+            has_mask_pixels=False,
+            padding=64,
+            feather_px=12,
+        )
+        self.assertEqual(boxes, [(0, 0, 1600, 900)])
+        self.assertFalse(cropped)
+
+    def test_edge_masks_produce_bounded_nonempty_context_boxes(self):
+        size = (800, 600)
+        positions = ((0, 0, 24, 24), (776, 0, 800, 24), (0, 576, 24, 600))
+        for position in positions:
+            with self.subTest(position=position):
+                mask = Image.new("L", size, 0)
+                mask.paste(255, position)
+                boxes, cropped = self.engine._compute_smart_crop_boxes(
+                    size[0],
+                    size[1],
+                    mask,
+                    has_mask_pixels=True,
+                    padding=64,
+                    feather_px=12,
+                )
+                self.assertTrue(cropped)
+                self.assertTrue(boxes)
+                for x0, y0, x1, y1 in boxes:
+                    self.assertGreaterEqual(x0, 0)
+                    self.assertGreaterEqual(y0, 0)
+                    self.assertLessEqual(x1, size[0])
+                    self.assertLessEqual(y1, size[1])
+                    self.assertGreater(x1, x0)
+                    self.assertGreater(y1, y0)
 
 
 class HQEditingTests(unittest.TestCase):
@@ -327,6 +366,97 @@ class HQEditingTests(unittest.TestCase):
         self.assertTrue(any(region["reduced"] for region in estimate["regions"]))
         for region in estimate["regions"]:
             self.assertLessEqual(max(region["processing_size"]), 768)
+
+    def test_rgba_edit_keeps_original_transparency(self):
+        image = Image.new("RGBA", (400, 300), (10, 20, 30, 0))
+        image.putalpha(
+            Image.linear_gradient("L").resize(image.size).transpose(
+                Image.Transpose.FLIP_LEFT_RIGHT
+            )
+        )
+        mask = Image.new("L", image.size, 0)
+        mask.paste(255, (100, 100, 300, 200))
+        original_alpha = np.asarray(image.getchannel("A")).copy()
+        self.engine._call_pipeline_adaptively = lambda **kwargs: Image.new(
+            "RGB", kwargs["img_rgb"].size, (220, 210, 200)
+        )
+
+        result = self.engine.edit_image(
+            image=image,
+            mask=mask,
+            prompt="remplacer",
+            settings={"hq_mode": False, "auto_unload_idle": False},
+        )
+
+        self.assertEqual(result.mode, "RGBA")
+        np.testing.assert_array_equal(
+            np.asarray(result.getchannel("A")), original_alpha
+        )
+
+    def test_layer_offload_restores_cpu_forward_after_exception(self):
+        class FailingLinear(torch.nn.Linear):
+            def forward(self, _inputs):
+                raise RuntimeError("forward failed")
+
+        module = FailingLinear(2, 2)
+        original_forward = module.forward
+        original_data = [parameter.data.clone() for parameter in module.parameters()]
+        handles = self.engine._attach_layer_offload(
+            module, torch.device("cpu"), torch.device("cpu")
+        )
+        with self.assertRaises(RuntimeError):
+            module(torch.ones(1, 2))
+        for parameter, data in zip(module.parameters(), original_data):
+            self.assertEqual(parameter.device.type, "cpu")
+            torch.testing.assert_close(parameter.data, data)
+        for handle in handles:
+            handle.remove()
+        self.assertIs(module.forward.__func__, original_forward.__func__)
+        self.assertIs(module.forward.__self__, module)
+
+    def test_layer_offload_restores_parameters_when_transfer_fails(self):
+        from backend.offload import attach_layer_offload
+
+        class FakeStorage:
+            def __init__(self, fail=False):
+                self.fail = fail
+
+            def to(self, _device, non_blocking=False):
+                if self.fail:
+                    raise RuntimeError("CUDA out of memory")
+                return self
+
+        class FakeParameter:
+            def __init__(self, storage):
+                self.data = storage
+
+        class FakeModule:
+            def __init__(self):
+                self.first = FakeParameter(FakeStorage())
+                self.second = FakeParameter(FakeStorage(fail=True))
+
+            def to(self, _device):
+                return self
+
+            def parameters(self):
+                return (self.first, self.second)
+
+            def buffers(self):
+                return ()
+
+            def forward(self):
+                return None
+
+        module = FakeModule()
+        first_cpu = module.first.data
+        second_cpu = module.second.data
+        attach_layer_offload(
+            module, torch.device("cuda"), torch.device("cpu")
+        )
+        with self.assertRaises(RuntimeError):
+            module.forward()
+        self.assertIs(module.first.data, first_cpu)
+        self.assertIs(module.second.data, second_cpu)
 
     def test_hq_estimate_never_asks_for_reduction_confirmation(self):
         image = Image.new("RGB", (3840, 2160), (10, 20, 30))

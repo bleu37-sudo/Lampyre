@@ -3,12 +3,19 @@ setlocal EnableDelayedExpansion
 chcp 65001 >nul
 title Lampyre - Retouche photo par IA locale
 
-cd /d "%~dp0"
-set "APP_DIR=%~dp0"
+if defined LAMPYRE_APP_DIR (
+    set "APP_DIR=%LAMPYRE_APP_DIR%"
+) else (
+    set "APP_DIR=%~dp0"
+)
+cd /d "%APP_DIR%"
 set "RUNTIME_DIR=%APP_DIR%runtime"
 set "DATA_DIR=%APP_DIR%data"
 set "PY_EXE=%RUNTIME_DIR%\python.exe"
 set "READY_MARKER=%RUNTIME_DIR%\.lampyre_ready"
+set "REQUIREMENTS_FILE=%APP_DIR%requirements.txt"
+set "CONSTRAINTS_FILE=%APP_DIR%constraints.txt"
+set "TORCH_CONSTRAINTS_FILE="
 set "SETUP_LOG=%DATA_DIR%\installation.log"
 set "SETUP_ONLY=0"
 set "CUDA_INDEX=cu124"
@@ -17,6 +24,21 @@ set "TORCHVISION_VERSION=0.21.0"
 set "GPU_NAME="
 set "FAIL_REASON=Une erreur inattendue est survenue."
 set "FAIL_SOLUTION=Relancez Lampyre. Si le probleme persiste, consultez le journal technique."
+
+if not "%LAMPYRE_BATCH_ACTIVE_COPY%"=="1" (
+    if not exist "%RUNTIME_DIR%" mkdir "%RUNTIME_DIR%" 2>nul
+    set "ACTIVE_BATCH=%RUNTIME_DIR%\Lancer_Lampyre.active.bat"
+    copy /y "%~f0" "!ACTIVE_BATCH!" >nul
+    if !ERRORLEVEL! NEQ 0 (
+        echo  [ERREUR] Le lanceur ne peut pas proteger son script actif.
+        exit /b 1
+    )
+    set "LAMPYRE_APP_DIR=%APP_DIR%"
+    set "LAMPYRE_BATCH_ACTIVE_COPY=1"
+    call "!ACTIVE_BATCH!" %*
+    set "LAUNCH_EXIT=!ERRORLEVEL!"
+    exit /b !LAUNCH_EXIT!
+)
 
 if /i "%~1"=="--setup-only" set "SETUP_ONLY=1"
 if "%LAMPYRE_SETUP_ONLY%"=="1" set "SETUP_ONLY=1"
@@ -59,13 +81,24 @@ if "%CUDA_INDEX%"=="cu128" (
     set "TORCH_VERSION=2.7.1"
     set "TORCHVISION_VERSION=0.22.1"
 )
+set "TORCH_CONSTRAINTS_FILE=%APP_DIR%constraints-%CUDA_INDEX%.txt"
 
 echo  [OK] Carte detectee : %GPU_NAME%
 echo.
+:verify_environment
 echo  [2/2] Verification de l'environnement Lampyre...
 
 if not exist "%PY_EXE%" goto :install_runtime
 if not exist "%READY_MARKER%" goto :install_runtime
+
+call :compute_requirements_hash
+if %ERRORLEVEL% NEQ 0 goto :fail
+set "READY_HASH="
+set /p "READY_HASH="<"%READY_MARKER%" 2>nul
+if /i not "%READY_HASH%"=="%REQUIREMENTS_HASH%" (
+    echo  [A METTRE A JOUR] Les dependances de Lampyre ont change.
+    goto :install_dependencies
+)
 
 "%PY_EXE%" -c "import torch" >nul 2>&1
 if %ERRORLEVEL% NEQ 0 (
@@ -107,13 +140,7 @@ echo    Telechargement et installation de Python 3.11...
 set "PY_ZIP=%RUNTIME_DIR%\py311.zip"
 if exist "%PY_ZIP%" del /f /q "%PY_ZIP%" 2>nul
 
-where curl.exe >nul 2>&1
-if %ERRORLEVEL% EQU 0 (
-    curl.exe -fsSL --retry 3 --retry-delay 2 -o "%PY_ZIP%" "https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip" >> "%SETUP_LOG%" 2>&1
-)
-if not exist "%PY_ZIP%" (
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri 'https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip' -OutFile $env:PY_ZIP" >> "%SETUP_LOG%" 2>&1
-)
+call :download_file "Python 3.11.9 embarque (Windows 64 bits)" "https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip" "%PY_ZIP%" "32 Mo"
 if not exist "%PY_ZIP%" (
     set "FAIL_REASON=Python n'a pas pu etre telecharge."
     set "FAIL_SOLUTION=Verifiez votre connexion Internet, puis relancez le programme."
@@ -145,13 +172,7 @@ if %ERRORLEVEL% NEQ 0 (
 
 set "GET_PIP=%RUNTIME_DIR%\get-pip.py"
 if exist "%GET_PIP%" del /f /q "%GET_PIP%" 2>nul
-where curl.exe >nul 2>&1
-if %ERRORLEVEL% EQU 0 (
-    curl.exe -fsSL --retry 3 --retry-delay 2 -o "%GET_PIP%" "https://bootstrap.pypa.io/get-pip.py" >> "%SETUP_LOG%" 2>&1
-)
-if not exist "%GET_PIP%" (
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri 'https://bootstrap.pypa.io/get-pip.py' -OutFile $env:GET_PIP" >> "%SETUP_LOG%" 2>&1
-)
+call :download_file "Outil d'installation pip pour Python" "https://bootstrap.pypa.io/get-pip.py" "%GET_PIP%" "2 Mo"
 if not exist "%GET_PIP%" (
     set "FAIL_REASON=L'outil d'installation des bibliotheques n'a pas pu etre telecharge."
     set "FAIL_SOLUTION=Verifiez votre connexion Internet, puis relancez le programme."
@@ -180,6 +201,7 @@ if "%CUDA_INDEX%"=="cu128" (
     call :show_step "3/5" "Installation du moteur IA NVIDIA"
 )
 echo    Telechargement de PyTorch CUDA. Cette etape peut etre longue...
+echo    Paquets : torch %TORCH_VERSION%, torchvision %TORCHVISION_VERSION% ^(plusieurs Go possibles^)
 "%PY_EXE%" -m pip uninstall -y torch torchvision --disable-pip-version-check >> "%SETUP_LOG%" 2>&1
 call :run_quiet "%PY_EXE%" -m pip install --no-warn-script-location --disable-pip-version-check --no-cache-dir --upgrade --force-reinstall --index-url "https://download.pytorch.org/whl/%CUDA_INDEX%" "torch==%TORCH_VERSION%" "torchvision==%TORCHVISION_VERSION%"
 if %ERRORLEVEL% NEQ 0 (
@@ -191,7 +213,16 @@ call :show_done
 
 call :show_step "4/5" "Installation des fonctions de Lampyre"
 echo    Installation des bibliotheques necessaires a la retouche photo...
-call :run_quiet "%PY_EXE%" -m pip install --no-warn-script-location --disable-pip-version-check -r "%APP_DIR%requirements.txt"
+echo    Paquets : bibliotheques Lampyre depuis requirements.txt ^(plusieurs centaines de Mo possibles^)
+if exist "%CONSTRAINTS_FILE%" (
+    if exist "%TORCH_CONSTRAINTS_FILE%" (
+        call :run_quiet "%PY_EXE%" -m pip install --no-warn-script-location --disable-pip-version-check -r "%REQUIREMENTS_FILE%" -c "%CONSTRAINTS_FILE%" -c "%TORCH_CONSTRAINTS_FILE%"
+    ) else (
+        call :run_quiet "%PY_EXE%" -m pip install --no-warn-script-location --disable-pip-version-check -r "%REQUIREMENTS_FILE%" -c "%CONSTRAINTS_FILE%"
+    )
+) else (
+    call :run_quiet "%PY_EXE%" -m pip install --no-warn-script-location --disable-pip-version-check -r "%REQUIREMENTS_FILE%"
+)
 if %ERRORLEVEL% NEQ 0 (
     set "FAIL_REASON=Les bibliotheques de Lampyre n'ont pas pu etre installees."
     set "FAIL_SOLUTION=Verifiez la connexion Internet et l'espace disque disponible, puis relancez le programme."
@@ -207,7 +238,9 @@ if %ERRORLEVEL% NEQ 0 (
     set "FAIL_SOLUTION=Mettez a jour le pilote NVIDIA, redemarrez Windows, puis relancez Lampyre."
     goto :fail
 )
-echo ready> "%READY_MARKER%"
+call :compute_requirements_hash
+if %ERRORLEVEL% NEQ 0 goto :fail
+> "%READY_MARKER%" echo %REQUIREMENTS_HASH%
 call :show_done
 
 echo.
@@ -231,6 +264,15 @@ echo.
 "%PY_EXE%" "%APP_DIR%launcher.py"
 
 set "APP_EXIT=%ERRORLEVEL%"
+if %APP_EXIT% EQU 3 (
+    if "%LAMPYRE_BATCH_ACTIVE_COPY%"=="1" (
+        set "LAMPYRE_BATCH_ACTIVE_COPY="
+        call "%APP_DIR%\Lancer_Lampyre.bat"
+        set "EXIT_CODE=!ERRORLEVEL!"
+        goto :finish
+    )
+    goto :verify_environment
+)
 if %APP_EXIT% NEQ 0 (
     set "FAIL_REASON=Lampyre s'est arrete de maniere inattendue ^(code %APP_EXIT%^)."
     set "FAIL_SOLUTION=Consultez data\lampyre.log pour connaitre la cause precise."
@@ -238,6 +280,72 @@ if %APP_EXIT% NEQ 0 (
 )
 set "EXIT_CODE=0"
 goto :finish
+
+:install_dependencies
+if not exist "%PY_EXE%" goto :install_runtime
+>> "%SETUP_LOG%" echo ====================================================================
+>> "%SETUP_LOG%" echo Mise a jour des dependances Lampyre - %DATE% %TIME%
+>> "%SETUP_LOG%" echo ====================================================================
+echo.
+call :show_step "4/5" "Mise a jour des fonctions de Lampyre"
+echo    Verification du moteur PyTorch CUDA...
+echo    Paquets : torch %TORCH_VERSION%, torchvision %TORCHVISION_VERSION% ^(plusieurs Go possibles^)
+call :run_quiet "%PY_EXE%" -m pip install --no-warn-script-location --disable-pip-version-check --no-cache-dir --upgrade --force-reinstall --index-url "https://download.pytorch.org/whl/%CUDA_INDEX%" "torch==%TORCH_VERSION%" "torchvision==%TORCHVISION_VERSION%"
+if %ERRORLEVEL% NEQ 0 (
+    set "FAIL_REASON=Le moteur graphique PyTorch n'a pas pu etre mis a jour."
+    set "FAIL_SOLUTION=Verifiez la connexion Internet et l'espace disque disponible, puis relancez le programme."
+    goto :fail
+)
+echo    Installation des nouvelles bibliotheques necessaires...
+echo    Paquets : bibliotheques Lampyre depuis requirements.txt ^(plusieurs centaines de Mo possibles^)
+if exist "%CONSTRAINTS_FILE%" (
+    if exist "%TORCH_CONSTRAINTS_FILE%" (
+        call :run_quiet "%PY_EXE%" -m pip install --no-warn-script-location --disable-pip-version-check -r "%REQUIREMENTS_FILE%" -c "%CONSTRAINTS_FILE%" -c "%TORCH_CONSTRAINTS_FILE%"
+    ) else (
+        call :run_quiet "%PY_EXE%" -m pip install --no-warn-script-location --disable-pip-version-check -r "%REQUIREMENTS_FILE%" -c "%CONSTRAINTS_FILE%"
+    )
+) else (
+    call :run_quiet "%PY_EXE%" -m pip install --no-warn-script-location --disable-pip-version-check -r "%REQUIREMENTS_FILE%"
+)
+if %ERRORLEVEL% NEQ 0 (
+    set "FAIL_REASON=Les nouvelles bibliotheques de Lampyre n'ont pas pu etre installees."
+    set "FAIL_SOLUTION=Verifiez la connexion Internet et l'espace disque disponible, puis relancez le programme."
+    goto :fail
+)
+call :compute_requirements_hash
+if %ERRORLEVEL% NEQ 0 goto :fail
+> "%READY_MARKER%" echo %REQUIREMENTS_HASH%
+call :show_done
+"%PY_EXE%" -c "import sys,torch; ok=torch.cuda.is_available(); major=torch.cuda.get_device_capability(0)[0] if ok else 0; cuda=(torch.version.cuda or ''); expected=(major >= 10 and cuda.startswith('12.8')) or (5 <= major < 10 and cuda.startswith('12.4')); probe=ok and bool((torch.ones(1,device='cuda') + 1).item() == 2); sys.exit(0 if ok and probe and major >= 5 and expected else 1)" >nul 2>&1
+if %ERRORLEVEL% NEQ 0 (
+    set "FAIL_REASON=Le moteur CUDA mis a jour n'est pas utilisable."
+    set "FAIL_SOLUTION=Mettez a jour le pilote NVIDIA, redemarrez Windows, puis relancez Lampyre."
+    goto :fail
+)
+goto :start_app
+
+:download_file
+setlocal
+set "DL_LABEL=%~1"
+set "DL_URL=%~2"
+set "DL_OUT=%~3"
+set "DL_FALLBACK=%~4"
+echo    Telechargement : %DL_LABEL%
+
+for /f "delims=" %%S in ('powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; try { $r=Invoke-WebRequest -Method Head -UseBasicParsing -Uri $env:DL_URL -MaximumRedirection 5 -TimeoutSec 20 -ErrorAction Stop; $bytes=0; $value=$r.Headers['Content-Length']; if ($value) { [long]::TryParse([string]$value,[ref]$bytes) | Out-Null }; if ($bytes -gt 0) { if ($bytes -ge 1GB) { '{0:N1} Go' -f ($bytes/1GB) } elseif ($bytes -ge 1MB) { '{0:N0} Mo' -f ($bytes/1MB) } elseif ($bytes -ge 1KB) { '{0:N0} Ko' -f ($bytes/1KB) } else { '{0} octets' -f $bytes } } else { Write-Host $env:DL_FALLBACK } } catch { Write-Host $env:DL_FALLBACK }" 2^>nul') do (
+    echo        Taille approximative : %%S
+)
+
+where curl.exe >nul 2>&1
+if %ERRORLEVEL% EQU 0 (
+    curl.exe -fL --progress-bar --connect-timeout 15 --max-time 600 --retry 3 --retry-delay 2 -o "%DL_OUT%" "%DL_URL%"
+) else (
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "$ProgressPreference='Continue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri $env:DL_URL -OutFile $env:DL_OUT"
+)
+if exist "%DL_OUT%" (
+    for %%F in ("%DL_OUT%") do echo        Telecharge : %%~zF octets
+)
+endlocal & exit /b 0
 
 :install_vc_redist
 setlocal
@@ -249,13 +357,7 @@ if %ERRORLEVEL% EQU 0 (
 
 if exist "%VC_REDIST%" del /f /q "%VC_REDIST%" 2>nul
 echo    Telechargement du composant Microsoft...
-where curl.exe >nul 2>&1
-if %ERRORLEVEL% EQU 0 (
-    curl.exe -fsSL --connect-timeout 15 --max-time 300 --retry 3 --retry-delay 2 -o "%VC_REDIST%" "https://aka.ms/vs/17/release/vc_redist.x64.exe" >> "%SETUP_LOG%" 2>&1
-)
-if not exist "%VC_REDIST%" (
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri 'https://aka.ms/vs/17/release/vc_redist.x64.exe' -OutFile $env:VC_REDIST" >> "%SETUP_LOG%" 2>&1
-)
+call :download_file "Composant Microsoft Visual C++ Redistributable x64" "https://aka.ms/vs/17/release/vc_redist.x64.exe" "%VC_REDIST%" "25 Mo"
 if not exist "%VC_REDIST%" (
     endlocal & set "FAIL_REASON=Le composant Microsoft Visual C++ n'a pas pu etre telecharge." & set "FAIL_SOLUTION=Verifiez votre connexion Internet, puis relancez le programme." & exit /b 1
 )
@@ -282,7 +384,7 @@ shift
 goto :collect_run_args
 
 :execute_quiet
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$stdout=[IO.Path]::GetTempFileName(); $stderr=[IO.Path]::GetTempFileName(); try { $process=Start-Process -FilePath $env:LAMPYRE_RUN_EXE -ArgumentList $env:LAMPYRE_RUN_ARGS -PassThru -NoNewWindow -RedirectStandardOutput $stdout -RedirectStandardError $stderr; Write-Host -NoNewline '   Travail en cours'; while (-not $process.HasExited) { Write-Host -NoNewline '.'; Start-Sleep -Milliseconds 1500 }; $process.WaitForExit(); Write-Host; Get-Content -LiteralPath $stdout -ErrorAction SilentlyContinue | Add-Content -LiteralPath $env:SETUP_LOG; Get-Content -LiteralPath $stderr -ErrorAction SilentlyContinue | Add-Content -LiteralPath $env:SETUP_LOG; exit $process.ExitCode } catch { $_ | Out-String | Add-Content -LiteralPath $env:SETUP_LOG; exit 1 } finally { Remove-Item -LiteralPath $stdout,$stderr -Force -ErrorAction SilentlyContinue }"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$psi=New-Object System.Diagnostics.ProcessStartInfo; $psi.FileName=$env:LAMPYRE_RUN_EXE; $psi.Arguments=$env:LAMPYRE_RUN_ARGS; $psi.UseShellExecute=$false; $psi.RedirectStandardOutput=$true; $psi.RedirectStandardError=$true; $process=New-Object System.Diagnostics.Process; $process.StartInfo=$psi; $stdoutHandler={ param($sender,$args); if ($args.Data) { Write-Host $args.Data; Add-Content -LiteralPath $env:SETUP_LOG $args.Data } }; $stderrHandler={ param($sender,$args); if ($args.Data) { Write-Host $args.Data; Add-Content -LiteralPath $env:SETUP_LOG $args.Data } }; Register-ObjectEvent -InputObject $process -EventName OutputDataReceived -Action $stdoutHandler | Out-Null; Register-ObjectEvent -InputObject $process -EventName ErrorDataReceived -Action $stderrHandler | Out-Null; try { $process.Start() | Out-Null; $process.BeginOutputReadLine(); $process.BeginErrorReadLine(); $process.WaitForExit(); exit $process.ExitCode } catch { $_ | Out-String | Add-Content -LiteralPath $env:SETUP_LOG; exit 1 }"
 set "RUN_EXIT=%ERRORLEVEL%"
 endlocal & exit /b %RUN_EXIT%
 
@@ -302,6 +404,16 @@ exit /b 0
 
 :show_done
 echo         [TERMINE]
+exit /b 0
+
+:compute_requirements_hash
+set "REQUIREMENTS_HASH="
+for /f "usebackq delims=" %%H in (`powershell -NoProfile -ExecutionPolicy Bypass -Command "$bytes = [IO.File]::ReadAllBytes($env:REQUIREMENTS_FILE); if (Test-Path -LiteralPath $env:CONSTRAINTS_FILE) { $bytes += [IO.File]::ReadAllBytes($env:CONSTRAINTS_FILE) }; if (Test-Path -LiteralPath $env:TORCH_CONSTRAINTS_FILE) { $bytes += [IO.File]::ReadAllBytes($env:TORCH_CONSTRAINTS_FILE) }; $sha = [Security.Cryptography.SHA256]::Create(); try { ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-', '') } finally { $sha.Dispose() }" 2^>nul`) do set "REQUIREMENTS_HASH=%%H"
+if not defined REQUIREMENTS_HASH (
+    set "FAIL_REASON=Le fichier requirements.txt ne peut pas etre lu."
+    set "FAIL_SOLUTION=Retablissez les fichiers de Lampyre, puis relancez le programme."
+    exit /b 1
+)
 exit /b 0
 
 :fail
