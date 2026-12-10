@@ -27,4 +27,3 @@ Application locale de retouche d'image par masque propulsée par **`briaai/Fibo-
 - Le programme télécharge `lampyre.zip` avec Python et installe les nouveaux fichiers sans Git.
 - Vos données locales (`data\`), votre environnement Python portable (`runtime\`) et votre jeton Hugging Face sont conservés.
 - Après installation, utilisez **Redémarrer Lampyre** pour appliquer la mise à jour.
-
