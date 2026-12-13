@@ -1,6 +1,6 @@
 [project]
 name = "lampyre"
-version = "1.3.1"
+version = "3.1.2"
 description = "Retouche photo locale par IA avec FIBO et GPU NVIDIA"
 readme = "README.md"
 requires-python = ">=3.11,<3.12"

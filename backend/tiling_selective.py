@@ -495,8 +495,12 @@ def run_global_then_hr_edit(
 
     # Combine la zone retouchée agrandie avec l'image originale HR nette autour
     # afin que chaque tuile HR voie le niveau de détail réel de l'original.
+    global_work_size = list(global_result.work_size)
+    global_crop_box = list(global_result.crop_box)
+    global_scale_factor = global_result.scale_factor
     guidance_hr = Image.composite(global_result.edited_hr, full_rgb, masks.alpha)
-    detail_radius = _detail_radius_for_scale(global_result.scale_factor)
+    del global_result
+    detail_radius = _detail_radius_for_scale(global_scale_factor)
     attempts = []
     last_oom = None
     for tile_side in tile_sides:
@@ -520,9 +524,9 @@ def run_global_then_hr_edit(
             return final, regions, {
                 "enabled": True,
                 "mode": "global_then_hr_tiles",
-                "global_size": list(global_result.work_size),
-                "global_crop_box": list(global_result.crop_box),
-                "global_scale_factor": round(global_result.scale_factor, 2),
+                "global_size": global_work_size,
+                "global_crop_box": global_crop_box,
+                "global_scale_factor": round(global_scale_factor, 2),
                 "detail_radius": round(detail_radius, 2),
                 "tile_side": tile_side,
                 "overlap_px": overlap_px,
@@ -548,11 +552,10 @@ def run_global_then_hr_edit(
                 "[VHR FALLBACK] Tuiles HR épuisées ; conservation de la "
                 "décision globale sans relancer la retouche."
             )
-            final = Image.composite(global_result.edited_hr, full_rgb, masks.alpha)
-            return final, ["Passe globale VHR sans raffinement HR"], {
+            return guidance_hr, ["Passe globale VHR sans raffinement HR"], {
                 "enabled": True,
                 "mode": "global_then_hr_tiles",
-                "global_size": list(global_result.work_size),
+                "global_size": global_work_size,
                 "active_tiles": 0,
                 "attempts": attempts,
                 "change_mask": masks.stats,

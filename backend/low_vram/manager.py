@@ -216,7 +216,7 @@ class LowVRAMManager:
                     non_blocking=True,
                     use_stream=name == "transformer"
                     and self.profile.block_streaming,
-                    record_stream=False,
+                    record_stream=bool(self.settings.get("record_stream", False)),
                     low_cpu_mem_usage=True,
                 )
                 self.managed_modules.add(name)
@@ -237,6 +237,7 @@ class LowVRAMManager:
                     prefetch_blocks=int(self.settings.get("prefetch_blocks", 1))
                     if bool(self.settings.get("async_prefetch", True))
                     else 0,
+                    record_stream=True,
                     cancel_check=self.cancel_check,
                     pin_budget_bytes=(
                         self.pinning_budget_bytes
@@ -257,7 +258,7 @@ class LowVRAMManager:
                     ),
                     non_blocking=True,
                     use_stream=self.profile.block_streaming,
-                    record_stream=False,
+                    record_stream=bool(self.settings.get("record_stream", False)),
                     low_cpu_mem_usage=True,
                 )
                 self.managed_modules.add("transformer")

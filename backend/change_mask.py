@@ -50,17 +50,26 @@ def compute_change_masks(
         raise ValueError(
             f"Dimensions de comparaison incohérentes: {original.size} != {edited.size}."
         )
+    reference_src = (
+        comparison_reference if comparison_reference is not None else original
+    )
     reference = (
-        comparison_reference.convert("RGB")
-        if comparison_reference is not None
-        else original.convert("RGB")
+        reference_src if reference_src.mode == "RGB" else reference_src.convert("RGB")
     )
     if reference.size != original.size:
         raise ValueError("L'image de référence doit avoir les dimensions HR.")
     if selection_limit is not None and selection_limit.size != original.size:
         raise ValueError("Le masque de sélection doit avoir les dimensions HR.")
-    limit_l = selection_limit.convert("L") if selection_limit is not None else None
-    edited_rgb = edited.convert("RGB")
+    limit_l = (
+        None
+        if selection_limit is None
+        else (
+            selection_limit
+            if selection_limit.mode == "L"
+            else selection_limit.convert("L")
+        )
+    )
+    edited_rgb = edited if edited.mode == "RGB" else edited.convert("RGB")
     colour_offset = _sample_colour_offset(reference, edited_rgb)
     raw = Image.new("L", original.size, 0)
     changed_pixels = 0

@@ -1,4 +1,5 @@
 import gc
+import tempfile
 from contextlib import nullcontext
 
 import numpy as np
@@ -60,147 +61,176 @@ def run_full_resolution_edit(
         active_y0 = min(tile["box"][1] for tile in active_tiles) - y0
         active_x1 = max(tile["box"][2] for tile in active_tiles) - x0
         active_y1 = max(tile["box"][3] for tile in active_tiles) - y0
-        accumulator = np.zeros(
-            (active_y1 - active_y0, active_x1 - active_x0, 3),
-            dtype=np.float32,
-        )
-        denominator = np.zeros(
-            (active_y1 - active_y0, active_x1 - active_x0),
-            dtype=np.float32,
-        )
         crop_start_index = processed_tiles
         active_positions = {(tile["row"], tile["col"]) for tile in active_tiles}
+        tile_records = []
 
-        for tile in active_tiles:
-            engine._check_cancelled()
-            tx0, ty0, tx1, ty1 = tile["box"]
-            native_w, native_h = tx1 - tx0, ty1 - ty0
-            local_tile = dict(tile)
-            local_tile["local_box"] = (tx0 - x0, ty0 - y0, tx1 - x0, ty1 - y0)
-            work_img = final_img.crop(tile["box"]).convert("RGB")
-            work_mask = mask_full_l.crop(tile["box"]).convert("L")
-            gpu_w, gpu_h = engine._tile_gpu_dimensions(native_w, native_h, tile_side)
-            img_in, mask_in = engine._pad_tile_for_gpu(
-                work_img, work_mask, gpu_w, gpu_h
-            )
-            manager = getattr(engine, "low_vram_manager", None)
-            if manager is not None:
-                decision = decide_vae_tiling(
-                    gpu_w,
-                    gpu_h,
-                    profile=manager.profile.index,
-                    free_vram_mb=engine._query_vram_mb()[1],
-                    previous=engine._last_vae_tiling_decision,
+        with tempfile.TemporaryFile() as tile_cache:
+            for tile in active_tiles:
+                engine._check_cancelled()
+                tx0, ty0, tx1, ty1 = tile["box"]
+                native_w, native_h = tx1 - tx0, ty1 - ty0
+                local_box = (tx0 - x0, ty0 - y0, tx1 - x0, ty1 - y0)
+                work_img = final_img.crop(tile["box"]).convert("RGB")
+                work_mask = mask_full_l.crop(tile["box"]).convert("L")
+                gpu_w, gpu_h = engine._tile_gpu_dimensions(native_w, native_h, tile_side)
+                img_in, mask_in = engine._pad_tile_for_gpu(
+                    work_img, work_mask, gpu_w, gpu_h
                 )
-                if decision.changed:
-                    apply_vae_tiling(getattr(engine.pipe, "vae", None), decision)
-                    engine.emit_log(
-                        f"[LowVRAM VAE] Tiling "
-                        f"{'activé' if decision.enabled else 'désactivé'} "
-                        f": {decision.reason}."
+                manager = getattr(engine, "low_vram_manager", None)
+                if manager is not None:
+                    decision = decide_vae_tiling(
+                        gpu_w,
+                        gpu_h,
+                        profile=manager.profile.index,
+                        free_vram_mb=engine._query_vram_mb()[1],
+                        previous=engine._last_vae_tiling_decision,
                     )
-                engine._last_vae_tiling_decision = decision
+                    if decision.changed:
+                        apply_vae_tiling(getattr(engine.pipe, "vae", None), decision)
+                        engine.emit_log(
+                            f"[LowVRAM VAE] Tiling "
+                            f"{'activé' if decision.enabled else 'désactivé'} "
+                            f": {decision.reason}."
+                        )
+                    engine._last_vae_tiling_decision = decision
 
-            if hasattr(engine.pipe, "text_encoder_image_size"):
-                engine.pipe.text_encoder_image_size = min(
-                    tile_side, max(256, max(gpu_w, gpu_h))
-                )
-
-            generator = None
-            tile_seed = None
-            if seed is not None and str(seed).strip() != "":
-                tile_seed = int(seed) + processed_tiles
-                generator = torch.Generator(device="cpu").manual_seed(tile_seed)
-
-            engine.emit_log(
-                f"[HQ TUILE {processed_tiles + 1}/{total_tiles or len(active_tiles)}] "
-                f"{gpu_w}x{gpu_h} @ ({tx0},{ty0}) native {native_w}x{native_h} | "
-                f"seed={tile_seed if tile_seed is not None else 'aléatoire'}"
-            )
-            phase_context = (
-                manager.phase("tile_step")
-                if manager is not None
-                else nullcontext()
-            )
-            with phase_context:
-                raw_out = engine._call_pipeline_adaptively(
-                    prompt=prompt,
-                    img_rgb=img_in,
-                    mask_l=mask_in,
-                    steps=steps,
-                    guidance_scale=guidance_scale,
-                    width=gpu_w,
-                    height=gpu_h,
-                    generator=generator,
-                    reference_count=effective_reference_count,
-                )
-            engine._check_cancelled()
-            raw_out_rgb = raw_out.convert("RGB")
-            if raw_out_rgb.size != (gpu_w, gpu_h):
-                raw_out_rgb = raw_out_rgb.resize(
-                    (gpu_w, gpu_h), Image.Resampling.LANCZOS
-                )
-            patch = np.asarray(
-                raw_out_rgb.crop((0, 0, native_w, native_h)),
-                dtype=np.float32,
-            )
-            row, col = tile["row"], tile["col"]
-            active_neighbors = {
-                "left": (row, col - 1) in active_positions,
-                "right": (row, col + 1) in active_positions,
-                "top": (row - 1, col) in active_positions,
-                "bottom": (row + 1, col) in active_positions,
-            }
-            weight = engine.blend_weight_map(
-                native_w, native_h, overlap_px, active_neighbors
-            )
-            lx0, ly0, lx1, ly1 = local_tile["local_box"]
-            ax0, ay0 = lx0 - active_x0, ly0 - active_y0
-            ax1, ay1 = lx1 - active_x0, ly1 - active_y0
-            accumulator[ay0:ay1, ax0:ax1] += patch * weight[..., None]
-            denominator[ay0:ay1, ax0:ax1] += weight
-            processed_tiles += 1
-            all_tiles.append({
-                "box": tile["box"],
-                "gpu_size": [gpu_w, gpu_h],
-                "seed": tile_seed,
-            })
-
-            del patch, raw_out, img_in, mask_in, work_img, work_mask
-            if processed_tiles % 4 == 0:
-                gc.collect()
-            if (
-                processed_tiles % 4 == 0
-                and engine.device == "cuda"
-                and torch.cuda.is_available()
-            ):
-                try:
-                    peak_vram_mb = max(
-                        peak_vram_mb,
-                        torch.cuda.max_memory_allocated() / (1024 ** 2),
-                    )
-                    torch.cuda.empty_cache()
-                    if hasattr(torch.cuda, "reset_peak_memory_stats"):
-                        torch.cuda.reset_peak_memory_stats()
-                except Exception as exc:
-                    engine.emit_log(
-                        f"[HQ AVERTISSEMENT] Mesure/nettoyage CUDA ignoré : {exc}"
+                if hasattr(engine.pipe, "text_encoder_image_size"):
+                    engine.pipe.text_encoder_image_size = min(
+                        tile_side, max(256, max(gpu_w, gpu_h))
                     )
 
-        merged_arr = np.asarray(source_crop, dtype=np.uint8).copy()
-        base_active = merged_arr[
-            active_y0:active_y1, active_x0:active_x1
-        ].astype(np.float32)
-        valid = denominator > 1e-6
-        base_active[valid] = (
-            accumulator[valid] / denominator[valid, None]
-        ).clip(0, 255)
-        merged_arr[active_y0:active_y1, active_x0:active_x1] = (
-            np.rint(base_active).astype(np.uint8)
-        )
-        merged_crop = Image.fromarray(
-            merged_arr, mode="RGB"
-        )
+                generator = None
+                tile_seed = None
+                if seed is not None and str(seed).strip() != "":
+                    tile_seed = int(seed) + processed_tiles
+                    generator = torch.Generator(device="cpu").manual_seed(tile_seed)
+
+                engine.emit_log(
+                    f"[HQ TUILE {processed_tiles + 1}/{total_tiles or len(active_tiles)}] "
+                    f"{gpu_w}x{gpu_h} @ ({tx0},{ty0}) native {native_w}x{native_h} | "
+                    f"seed={tile_seed if tile_seed is not None else 'aléatoire'}"
+                )
+                phase_context = (
+                    manager.phase("tile_step")
+                    if manager is not None
+                    else nullcontext()
+                )
+                with phase_context:
+                    raw_out = engine._call_pipeline_adaptively(
+                        prompt=prompt,
+                        img_rgb=img_in,
+                        mask_l=mask_in,
+                        steps=steps,
+                        guidance_scale=guidance_scale,
+                        width=gpu_w,
+                        height=gpu_h,
+                        generator=generator,
+                        reference_count=effective_reference_count,
+                    )
+                engine._check_cancelled()
+                raw_out_rgb = raw_out if raw_out.mode == "RGB" else raw_out.convert("RGB")
+                if raw_out_rgb.size != (gpu_w, gpu_h):
+                    raw_out_rgb = raw_out_rgb.resize(
+                        (gpu_w, gpu_h), Image.Resampling.LANCZOS
+                    )
+                patch_bytes = np.asarray(
+                    raw_out_rgb.crop((0, 0, native_w, native_h)),
+                    dtype=np.uint8,
+                ).tobytes()
+                tile_records.append({
+                    "local_box": local_box,
+                    "row": tile["row"],
+                    "col": tile["col"],
+                    "offset": tile_cache.tell(),
+                })
+                tile_cache.write(patch_bytes)
+                processed_tiles += 1
+                all_tiles.append({
+                    "box": tile["box"],
+                    "gpu_size": [gpu_w, gpu_h],
+                    "seed": tile_seed,
+                })
+
+                del patch_bytes, raw_out_rgb, raw_out, img_in, mask_in, work_img, work_mask
+                if processed_tiles % 4 == 0:
+                    gc.collect()
+                if (
+                    processed_tiles % 4 == 0
+                    and engine.device == "cuda"
+                    and torch.cuda.is_available()
+                ):
+                    try:
+                        peak_vram_mb = max(
+                            peak_vram_mb,
+                            torch.cuda.max_memory_allocated() / (1024 ** 2),
+                        )
+                        torch.cuda.empty_cache()
+                        if hasattr(torch.cuda, "reset_peak_memory_stats"):
+                            torch.cuda.reset_peak_memory_stats()
+                    except Exception as exc:
+                        engine.emit_log(
+                            f"[HQ AVERTISSEMENT] Mesure/nettoyage CUDA ignoré : {exc}"
+                        )
+
+            # Fusion par bandes de 256 px afin de ne pas allouer un accumulateur float32 plein cadre.
+            merged_crop = source_crop.copy()
+            strip_height = 256
+            active_w = active_x1 - active_x0
+            for sy0 in range(active_y0, active_y1, strip_height):
+                engine._check_cancelled()
+                sy1 = min(active_y1, sy0 + strip_height)
+                accumulator = np.zeros(
+                    (sy1 - sy0, active_w, 3), dtype=np.float32
+                )
+                denominator = np.zeros(
+                    (sy1 - sy0, active_w), dtype=np.float32
+                )
+                for record in tile_records:
+                    lx0, ly0, lx1, ly1 = record["local_box"]
+                    iy0, iy1 = max(sy0, ly0), min(sy1, ly1)
+                    if iy0 >= iy1:
+                        continue
+                    native_w, native_h = lx1 - lx0, ly1 - ly0
+                    row_bytes = native_w * 3
+                    tile_cache.seek(
+                        record["offset"] + (iy0 - ly0) * row_bytes
+                    )
+                    payload = tile_cache.read((iy1 - iy0) * row_bytes)
+                    patch_rows = np.frombuffer(payload, dtype=np.uint8).reshape(
+                        iy1 - iy0, native_w, 3
+                    )
+                    row, col = record["row"], record["col"]
+                    active_neighbors = {
+                        "left": (row, col - 1) in active_positions,
+                        "right": (row, col + 1) in active_positions,
+                        "top": (row - 1, col) in active_positions,
+                        "bottom": (row + 1, col) in active_positions,
+                    }
+                    weight = engine.blend_weight_map(
+                        native_w, native_h, overlap_px, active_neighbors
+                    )[iy0 - ly0 : iy1 - ly0]
+                    ax0, ax1 = lx0 - active_x0, lx1 - active_x0
+                    accumulator[iy0 - sy0 : iy1 - sy0, ax0:ax1] += (
+                        patch_rows.astype(np.float32) * weight[..., None]
+                    )
+                    denominator[iy0 - sy0 : iy1 - sy0, ax0:ax1] += weight
+                base_strip = np.asarray(
+                    merged_crop.crop((active_x0, sy0, active_x1, sy1)),
+                    dtype=np.float32,
+                ).copy()
+                valid = denominator > 1e-6
+                base_strip[valid] = (
+                    accumulator[valid] / denominator[valid, None]
+                ).clip(0, 255)
+                merged_crop.paste(
+                    Image.fromarray(
+                        np.rint(base_strip).astype(np.uint8), mode="RGB"
+                    ),
+                    (active_x0, sy0),
+                )
+                del accumulator, denominator, base_strip
+
         if has_mask_pixels:
             final_img = engine._paste_back_seamlessly(
                 full_rgb=final_img,
@@ -216,15 +246,7 @@ def run_full_resolution_edit(
             f"Crop {crop_w}x{crop_h}px @ ({x0},{y0}) -> "
             f"{crop_processed} tuile(s) {tile_side}px"
         )
-        del (
-            accumulator,
-            denominator,
-            merged_arr,
-            base_active,
-            merged_crop,
-            source_crop,
-            mask_crop,
-        )
+        del merged_crop, source_crop, mask_crop
 
     if processed_tiles == 0:
         raise ValueError("Aucune tuile active n'a pu être construite pour cette retouche.")

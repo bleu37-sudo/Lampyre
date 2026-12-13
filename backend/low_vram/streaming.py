@@ -93,6 +93,7 @@ class CudaBlockStreamer:
         torch_module: Any,
         prefetch_blocks: int = 1,
         pin_budget_bytes: int = 0,
+        record_stream: bool = True,
         cancel_check: Callable[[], None] | None = None,
     ):
         self.blocks = tuple(blocks)
@@ -100,10 +101,14 @@ class CudaBlockStreamer:
         self.cancel_check = cancel_check
         self.prefetch_blocks = max(0, min(8, int(prefetch_blocks)))
         self.pin_budget_bytes = max(0, int(pin_budget_bytes))
+        self.record_stream = bool(record_stream)
         self.pinned_bytes = 0
         self.transfer_stream = torch_module.cuda.Stream()
         self.ready_events: dict[int, Any] = {}
         self.release_events: dict[int, Any] = {}
+        self._host_params: dict[int, list[tuple[Any, Any]]] = {}
+        self._host_buffers: dict[int, list[tuple[Any, Any]]] = {}
+        self._device_tensors: dict[int, list[Any]] = {}
         self.handles: list[Any] = []
         self.loaded: set[int] = set()
         self.closed = False
@@ -114,18 +119,53 @@ class CudaBlockStreamer:
 
     def _wait_ready(self, index: int) -> None:
         event = self.ready_events.get(index)
-        if event is not None:
+        if event is None:
+            return
+        if hasattr(self.torch.cuda, "current_stream"):
+            compute_stream = self.torch.cuda.current_stream()
+            compute_stream.wait_event(event)
+            if self.record_stream:
+                for tensor in self._device_tensors.get(index, ()):
+                    if hasattr(tensor, "record_stream"):
+                        tensor.record_stream(compute_stream)
+        else:
             event.wait()
-            self.loaded.add(index)
+        self.loaded.add(index)
 
     def _start_transfer(self, index: int) -> None:
         if index in self.ready_events or index < 0 or index >= len(self.blocks):
             return
+        host_params = self._host_params.get(index)
+        host_buffers = self._host_buffers.get(index)
         with self.torch.cuda.stream(self.transfer_stream):
-            self.blocks[index].to("cuda", non_blocking=True)
+            if host_params is not None or host_buffers is not None:
+                device_tensors: list[Any] = []
+                for parameter, host_tensor in host_params or ():
+                    gpu_tensor = host_tensor.to("cuda", non_blocking=True)
+                    parameter.data = gpu_tensor
+                    device_tensors.append(gpu_tensor)
+                for buffer, host_tensor in host_buffers or ():
+                    gpu_tensor = host_tensor.to("cuda", non_blocking=True)
+                    buffer.data = gpu_tensor
+                    device_tensors.append(gpu_tensor)
+                self._device_tensors[index] = device_tensors
+            else:
+                self.blocks[index].to("cuda", non_blocking=True)
             event = self.torch.cuda.Event()
             event.record()
         self.ready_events[index] = event
+
+    def _restore_host_block(self, index: int) -> None:
+        host_params = self._host_params.get(index)
+        host_buffers = self._host_buffers.get(index)
+        if host_params is not None or host_buffers is not None:
+            for parameter, host_tensor in host_params or ():
+                parameter.data = host_tensor
+            for buffer, host_tensor in host_buffers or ():
+                buffer.data = host_tensor
+            self._device_tensors.pop(index, None)
+        else:
+            self.blocks[index].to("cpu", non_blocking=True)
 
     def _prefetch_after(self, index: int) -> None:
         for offset in range(1, self.prefetch_blocks + 1):
@@ -146,14 +186,19 @@ class CudaBlockStreamer:
             self._check_cancelled()
             if index not in self.loaded:
                 return None
-            forward_done = self.torch.cuda.Event()
-            forward_done.record()
-            with self.torch.cuda.stream(self.transfer_stream):
-                self.transfer_stream.wait_event(forward_done)
-                self.blocks[index].to("cpu", non_blocking=True)
-                released = self.torch.cuda.Event()
-                released.record()
-            self.release_events[index] = released
+            if index in self._host_params or index in self._host_buffers:
+                # Les poids d'inférence sont en lecture seule : restaurer les références
+                # CPU épinglées évite tout transfert PCIe GPU->CPU et toute réallocation RAM.
+                self._restore_host_block(index)
+            else:
+                forward_done = self.torch.cuda.Event()
+                forward_done.record()
+                with self.torch.cuda.stream(self.transfer_stream):
+                    self.transfer_stream.wait_event(forward_done)
+                    self.blocks[index].to("cpu", non_blocking=True)
+                    released = self.torch.cuda.Event()
+                    released.record()
+                self.release_events[index] = released
             self.loaded.discard(index)
             self.ready_events.pop(index, None)
             return None
@@ -162,12 +207,39 @@ class CudaBlockStreamer:
 
     def install(self) -> "CudaBlockStreamer":
         self._pin_host_weights()
+        self._capture_host_weights()
         for index, block in enumerate(self.blocks):
             self.handles.append(
                 block.register_forward_pre_hook(self._pre_hook(index))
             )
             self.handles.append(block.register_forward_hook(self._post_hook(index)))
         return self
+
+    def _capture_host_weights(self) -> None:
+        for index, block in enumerate(self.blocks):
+            try:
+                parameters = tuple(block.parameters())
+                buffers = tuple(block.buffers())
+            except (AttributeError, TypeError):
+                continue
+            if not parameters and not buffers:
+                continue
+            host_params: list[tuple[Any, Any]] = []
+            for parameter in parameters:
+                tensor = parameter.data
+                if getattr(getattr(tensor, "device", None), "type", "cpu") != "cpu":
+                    tensor = tensor.to("cpu")
+                    parameter.data = tensor
+                host_params.append((parameter, tensor))
+            host_buffers: list[tuple[Any, Any]] = []
+            for buffer in buffers:
+                tensor = buffer.data
+                if getattr(getattr(tensor, "device", None), "type", "cpu") != "cpu":
+                    tensor = tensor.to("cpu")
+                    buffer.data = tensor
+                host_buffers.append((buffer, tensor))
+            self._host_params[index] = host_params
+            self._host_buffers[index] = host_buffers
 
     def _pin_host_weights(self) -> None:
         if self.pin_budget_bytes <= 0:
@@ -200,9 +272,10 @@ class CudaBlockStreamer:
         for event in tuple(self.release_events.values()):
             event.wait()
         for index in range(len(self.blocks)):
-            self.blocks[index].to("cpu")
+            self._restore_host_block(index)
         self.ready_events.clear()
         self.release_events.clear()
+        self._device_tensors.clear()
         self.loaded.clear()
 
     def close(self) -> None:

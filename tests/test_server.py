@@ -120,6 +120,7 @@ class ServerEndpointTests(unittest.TestCase):
             "history.js",
             "versions.js",
             "settings.js",
+            "processing.js",
         ):
             self.assertEqual(self.client.get(f"/{module}").status_code, 200)
         self.assertEqual(self.client.get("/app.js").status_code, 200)

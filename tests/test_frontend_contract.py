@@ -14,6 +14,7 @@ SCRIPT_MODULES = [
     "history.js",
     "versions.js",
     "settings.js",
+    "processing.js",
     "app.js",
 ]
 STYLES = ROOT / "frontend" / "styles.css"

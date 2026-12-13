@@ -31,11 +31,17 @@ def attach_layer_offload(
     def guarded_forward(*args, **kwargs):
         try:
             for parameter, tensor in parameters:
+                is_pinned = getattr(tensor, "is_pinned", None)
                 parameter.data = tensor.to(
-                    cuda_device, non_blocking=True
+                    cuda_device,
+                    non_blocking=bool(is_pinned()) if callable(is_pinned) else False,
                 )
             for buffer, tensor in buffers:
-                buffer.data = tensor.to(cuda_device, non_blocking=True)
+                is_pinned = getattr(tensor, "is_pinned", None)
+                buffer.data = tensor.to(
+                    cuda_device,
+                    non_blocking=bool(is_pinned()) if callable(is_pinned) else False,
+                )
             return original_forward(*args, **kwargs)
         finally:
             restore()

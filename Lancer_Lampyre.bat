@@ -4,6 +4,18 @@ setlocal EnableDelayedExpansion
 chcp 65001 >nul
 title Lampyre - Retouche photo par IA locale
 
+rem Execute depuis une copie temporaire pour proteger Lancer_Lampyre.bat pendant une mise a jour.
+if not "%LAMPYRE_BATCH_ACTIVE_COPY%"=="1" (
+    set "LAMPYRE_APP_DIR=%~dp0"
+    set "ACTIVE_BATCH=%TEMP%\Lancer_Lampyre.active.bat"
+    copy /y "%~f0" "!ACTIVE_BATCH!" >nul 2>&1
+    if exist "!ACTIVE_BATCH!" (
+        set "LAMPYRE_BATCH_ACTIVE_COPY=1"
+        call "!ACTIVE_BATCH!" %*
+        exit /b !ERRORLEVEL!
+    )
+)
+
 rem L'environnement peut etre force par l'interface de mise a jour ; sinon le dossier
 rem du fichier .bat est utilise comme racine de l'application.
 rem LAMPYRE_APP_DIR est une variable d'environnement externe facultative.
@@ -57,10 +69,22 @@ if not exist "%DATA_DIR%" mkdir "%DATA_DIR%" 2>nul
 call :show_header
 echo  [1/4] Verification de votre carte graphique...
 
-rem La detection passe par le pilote Windows expose dans CIM. Elle ne depend
-rem d'aucun outil externe ni de l'installation ulterieure de CUDA.
-for /f "delims=" %%G in ('powershell -NoProfile -Command "(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'NVIDIA|GeForce|RTX|Quadro|Tesla' } | Select-Object -ExpandProperty Name) -join '; '" 2^>nul') do (
-    set "GPU_NAME=%%G"
+rem Detection directe via nvidia-smi (rapide, sans demarrer Python ni PyTorch).
+where nvidia-smi >nul 2>&1
+if %ERRORLEVEL% EQU 0 (
+    for /f "delims=" %%G in ('nvidia-smi --query-gpu=name --format=csv^,noheader 2^>nul') do (
+        if not defined GPU_NAME set "GPU_NAME=%%G"
+    )
+    for /f "tokens=1 delims=." %%C in ('nvidia-smi --query-gpu=compute_cap --format=csv^,noheader 2^>nul') do (
+        if %%C GEq 10 set "CUDA_INDEX=cu128"
+    )
+)
+
+rem Repli via CIM Windows uniquement si nvidia-smi n'a rien renvoye.
+if not defined GPU_NAME (
+    for /f "delims=" %%G in ('powershell -NoProfile -Command "(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'NVIDIA|GeForce|RTX|Quadro|Tesla' } | Select-Object -ExpandProperty Name) -join '; '" 2^>nul') do (
+        set "GPU_NAME=%%G"
+    )
 )
 
 if not defined GPU_NAME (
@@ -74,19 +98,6 @@ rem Les RTX 50/Blackwell utilisent les paquets CUDA 12.8 ; les autres GPU
 rem NVIDIA conservent CUDA 12.4.
 echo(!GPU_NAME! | findstr /I /C:"RTX 50" /C:"RTX50" /C:"Blackwell" /C:"B100" /C:"B200" /C:"GB200" >nul
 if !ERRORLEVEL! EQU 0 set "CUDA_INDEX=cu128"
-
-rem Un runtime deja installe permet d'affiner la detection par la capacite CUDA.
-rem Ce controle est ignore au premier lancement, quand PyTorch n'est pas encore present.
-if exist "%PY_EXE%" (
-    for /f "delims=" %%G in ('"%PY_EXE%" -c "import torch; print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else '')" 2^>nul') do (
-        if not defined GPU_NAME set "GPU_NAME=%%G"
-    )
-    echo(!GPU_NAME! | findstr /I /C:"RTX 50" /C:"RTX50" /C:"Blackwell" /C:"B100" /C:"B200" /C:"GB200" >nul
-    if !ERRORLEVEL! EQU 0 set "CUDA_INDEX=cu128"
-    for /f "tokens=1 delims=." %%C in ('"%PY_EXE%" -c "import torch; print(torch.cuda.get_device_capability(0)[0] if torch.cuda.is_available() else 0)" 2^>nul') do (
-        if %%C GEq 10 set "CUDA_INDEX=cu128"
-    )
-)
 
 if "%CUDA_INDEX%"=="cu128" (
     set "TORCH_VERSION=2.7.1"
@@ -296,6 +307,7 @@ rem APP_EXIT memorise le code renvoye par l'application Python.
 set "APP_EXIT=%ERRORLEVEL%"
 rem Le code 3 est emis lorsqu'une mise a jour a demande un redemarrage propre.
 if %APP_EXIT% EQU 3 (
+    set "LAMPYRE_BATCH_ACTIVE_COPY="
     call "%APP_DIR%\Lancer_Lampyre.bat"
     set "EXIT_CODE=!ERRORLEVEL!"
     goto :finish

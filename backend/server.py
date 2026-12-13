@@ -50,6 +50,7 @@ FRONTEND_JS_FILES = {
         "history.js",
         "versions.js",
         "settings.js",
+        "processing.js",
         "app.js",
     )
 }
@@ -328,11 +329,35 @@ async def local_security(request: Request, call_next):
         except ValueError:
             return JSONResponse(status_code=400, content={"detail": "Content-Length invalide."})
 
-        body = await request.body()
-        if len(body) > MAX_REQUEST_BYTES:
-            return JSONResponse(status_code=413, content={"detail": "Corps de requête trop volumineux."})
+        content_type = (request.headers.get("content-type") or "").lower()
+        if content_type.startswith("multipart/form-data"):
+            # Évite await request.body() sur les uploads multipart (jusqu'à 512 Mo en double en RAM) :
+            # la taille est contrôlée en amont par Content-Length et en streaming par _read_upload.
+            received_bytes = 0
+            original_receive = request._receive
 
-    response = await call_next(request)
+            async def limited_receive():
+                nonlocal received_bytes
+                message = await original_receive()
+                chunk = message.get("body") or b""
+                received_bytes += len(chunk)
+                if received_bytes > MAX_REQUEST_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="Corps de requête trop volumineux.",
+                    )
+                return message
+
+            request._receive = limited_receive
+        elif not content_length:
+            body = await request.body()
+            if len(body) > MAX_REQUEST_BYTES:
+                return JSONResponse(status_code=413, content={"detail": "Corps de requête trop volumineux."})
+
+    try:
+        response = await call_next(request)
+    except HTTPException as exc:
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
     if not request.cookies.get(SESSION_COOKIE):
         response.set_cookie(
             SESSION_COOKIE,
@@ -349,14 +374,7 @@ def _decode_image_data(data_url: str, label: str) -> Image.Image:
     try:
         encoded = data_url.split(",", 1)[1] if "," in data_url else data_url
         raw = base64.b64decode(encoded, validate=True)
-        with Image.open(io.BytesIO(raw)) as opened:
-            width, height = opened.size
-            if width <= 0 or height <= 0 or width * height > MAX_IMAGE_PIXELS:
-                raise ValueError(
-                    f"{label} trop grande ({width}×{height} ; maximum {MAX_IMAGE_PIXELS} pixels)."
-                )
-            opened.load()
-            return opened.copy()
+        return _decode_image_bytes(raw, label)
     except (binascii.Error, UnidentifiedImageError, OSError, ValueError) as exc:
         if isinstance(exc, ValueError) and str(exc).startswith(f"{label} trop grande"):
             raise
@@ -366,19 +384,23 @@ def _decode_image_data(data_url: str, label: str) -> Image.Image:
 def _decode_image_bytes(raw: bytes, label: str) -> Image.Image:
     if len(raw) > MAX_REQUEST_BYTES:
         raise ValueError(f"{label} trop volumineuse.")
+    stream = io.BytesIO(raw)
     try:
-        with Image.open(io.BytesIO(raw)) as opened:
-            width, height = opened.size
-            if width <= 0 or height <= 0 or width * height > MAX_IMAGE_PIXELS:
-                raise ValueError(
-                    f"{label} trop grande ({width}×{height} ; maximum {MAX_IMAGE_PIXELS} pixels)."
-                )
-            opened.load()
-            return opened.copy()
+        opened = Image.open(stream)
+        width, height = opened.size
+        if width <= 0 or height <= 0 or width * height > MAX_IMAGE_PIXELS:
+            opened.close()
+            raise ValueError(
+                f"{label} trop grande ({width}×{height} ; maximum {MAX_IMAGE_PIXELS} pixels)."
+            )
+        opened.load()
+        return opened
     except (UnidentifiedImageError, OSError, ValueError) as exc:
         if isinstance(exc, ValueError) and str(exc).startswith(f"{label} trop grande"):
             raise
         raise ValueError(f"{label} invalide ou illisible.") from exc
+    finally:
+        stream.close()
 
 
 async def _read_upload(upload: UploadFile, label: str) -> Image.Image:
@@ -710,7 +732,7 @@ def _edit_decoded_images(
         for key in ("icc_profile", "exif", "dpi")
         if key in output_img.info
     }
-    output_img.save(buffer, format="PNG", **png_metadata)
+    output_img.save(buffer, format="PNG", compress_level=1, **png_metadata)
     result_b64 = (
         "data:image/png;base64,"
         + base64.b64encode(buffer.getvalue()).decode("utf-8")

@@ -605,14 +605,27 @@ class FiboTurboEngine:
                         low_cpu_mem_usage=True,
                     )
 
-                # 3. VAE FLUX.2 (~310 Mo) maintenu sur CUDA pour des encodages/décodages instantanés.
+                # 3. VAE FLUX.2 (~310 Mo en BF16, ~620 Mo en FP32) : déchargé sur CPU en profil 6 Go
+                # pour libérer ~620 Mo de VRAM dédiée pendant Qwen3-VL et le DiT ; résident sur CUDA dès 8 Go.
                 if getattr(self.pipe, "vae", None) is not None:
-                    self.pipe.vae.to(cuda_dev)
+                    if profile == "6gb":
+                        apply_group_offloading(
+                            self.pipe.vae,
+                            onload_device=cuda_dev,
+                            offload_device=cpu_dev,
+                            offload_type="leaf_level",
+                            non_blocking=True,
+                            use_stream=False,
+                            low_cpu_mem_usage=True,
+                        )
+                    else:
+                        self.pipe.vae.to(cuda_dev)
 
                 self.offload_mode = f"async_stream_offload ({profile})"
+                vae_note = "VAE déchargé" if profile == "6gb" else "VAE sur CUDA"
                 notify(
                     f"[GPU {profile.upper()}] Streaming asynchrone CUDA activé "
-                    f"(text_encoder=couches, transformer=stream async, VAE sur CUDA)."
+                    f"(text_encoder=couches, transformer=stream async, {vae_note})."
                 )
                 return
             except Exception as err_grp:
