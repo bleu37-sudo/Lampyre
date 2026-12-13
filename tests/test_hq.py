@@ -283,6 +283,84 @@ class HQGridTests(unittest.TestCase):
         selected = np.asarray(masks.selection)
         self.assertTrue(np.all(selected == 255))
 
+    def test_change_mask_captures_thin_hr_fringe_without_bleeding_untouched_details(self):
+        from PIL import ImageDraw
+
+        rng = np.random.default_rng(7)
+        width, height = 512, 512
+        background = np.clip(
+            180 + rng.normal(0, 5.0, (height, width, 3)), 0, 255
+        ).astype(np.uint8)
+        original = Image.fromarray(background, mode="RGB")
+        draw = ImageDraw.Draw(original)
+        # Untouched sharp detail well above the edit
+        for i in range(8):
+            draw.line(
+                [(150 + i * 16, 110), (168 + i * 16, 90)],
+                fill=(55, 55, 55),
+                width=2,
+            )
+        # Main edited region + thin 1-2px eyelash tips extending 40px outward
+        draw.ellipse([(180, 240), (300, 290)], fill=(65, 60, 55))
+        tip_lines = [
+            [(292, 256), (320, 232), (342, 218)],
+            [(296, 264), (328, 244), (350, 232)],
+        ]
+        for pts in tip_lines:
+            draw.line(pts, fill=(50, 50, 50), width=2)
+            draw.line([pts[1], pts[2]], fill=(95, 95, 95), width=1)
+
+        edited_clean = original.copy()
+        edited_clean.paste(
+            Image.fromarray(background[205:305, 170:365], mode="RGB"),
+            (170, 205),
+        )
+        ImageDraw.Draw(edited_clean).ellipse(
+            [(180, 250), (300, 290)], fill=(205, 198, 190)
+        )
+
+        # Simulate ~3.3x downscale + upscale of the VHR global pass
+        work_size = (155, 155)
+        reference = original.resize(
+            work_size, Image.Resampling.LANCZOS
+        ).resize((width, height), Image.Resampling.LANCZOS)
+        edited_hr = edited_clean.resize(
+            work_size, Image.Resampling.LANCZOS
+        ).resize((width, height), Image.Resampling.LANCZOS)
+
+        masks = compute_change_masks(
+            original,
+            edited_hr,
+            comparison_reference=reference,
+            diff_threshold=24.0,
+            dilation_px=16,
+            feather_px=20,
+        )
+        alpha = np.asarray(masks.alpha)
+        tip_mask = Image.new("L", (width, height), 0)
+        for pts in tip_lines:
+            ImageDraw.Draw(tip_mask).line([pts[1], pts[2]], fill=255, width=2)
+        tips = np.asarray(tip_mask) > 0
+        self.assertGreater(masks.stats["fringe_pixels"], 0)
+        self.assertGreaterEqual(int(alpha[tips].min()), 250)
+        self.assertEqual(int(alpha[85:115, 145:295].max()), 0)
+
+    def test_change_mask_feathering_preserves_full_opacity_on_thin_changed_line(self):
+        original = Image.new("RGB", (200, 200), (180, 180, 180))
+        edited = original.copy()
+        edited.paste((60, 60, 60), (99, 60, 101, 140))
+        masks = compute_change_masks(
+            original,
+            edited,
+            diff_threshold=24.0,
+            dilation_px=16,
+            feather_px=20,
+        )
+        alpha = np.asarray(masks.alpha)
+        self.assertGreaterEqual(int(alpha[100, 100]), 250)
+        self.assertTrue(np.any((alpha > 0) & (alpha < 255)))
+        self.assertEqual(int(alpha[100, 10]), 0)
+
 
 class HQEditingTests(unittest.TestCase):
     def setUp(self):
