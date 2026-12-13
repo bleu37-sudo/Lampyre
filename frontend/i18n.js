@@ -182,7 +182,10 @@
       ["Prompts enregistrés", "Saved prompts"],
       ["Historique des prompts", "Prompt history"],
       ["Enregistrer le prompt", "Save prompt"],
-      ["Nombre d'images de référence envoyées à Fibo", "Number of reference images sent to Fibo"],
+      ["Nombre de rendus", "Render count"],
+      ["Réduire le nombre de rendus", "Decrease render count"],
+      ["Augmenter le nombre de rendus", "Increase render count"],
+      ["Nombre de rendus à générer avec des graines différentes", "Number of renders to generate with different seeds"],
     ]);
     const localizedStaticNodes = [];
     const localizedStaticAttributes = [];

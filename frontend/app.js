@@ -27,7 +27,7 @@
     let restoreGeneration = 0;
     let versionSelectionGeneration = 0;
     let panning = false;
-    let referenceCount = 1;
+    let renderCount = 1;
     let panStartX = 0;
     let panStartY = 0;
     let panStartScrollLeft = 0;
@@ -607,6 +607,7 @@
 
     function updateActionButtons() {
       document.getElementById("applyBtn").disabled = isProcessing || !(modelReady && imageLoaded);
+      updateRenderCountControls();
       document.getElementById("promptHelperBtn").disabled = isProcessing || !(modelReady && imageLoaded);
       document.getElementById("clearMaskBtn").disabled = isProcessing || !imageLoaded;
       document.getElementById("importMaskBtn").disabled = isProcessing || !imageLoaded;
@@ -1463,10 +1464,6 @@
         element.setAttribute(attribute, language === "en" ? englishText.get(original) : original);
       });
       document.title = tr("Lampyre — AI Photo Editor", "Lampyre — Retouche Photo IA");
-      document.getElementById("referenceCountBtn").textContent = tr(
-        `References x${referenceCount}`,
-        `Références x${referenceCount}`
-      );
       if (renderVersionsPanel && versions.length > 0) renderVersionsPanel();
       renderPromptHistory();
       try {

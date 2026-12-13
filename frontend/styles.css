@@ -830,6 +830,32 @@
       font-size: 0.8rem;
     }
 
+    .render-count-control {
+      display: inline-flex;
+      align-items: center;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface-2);
+    }
+    .render-count-control button {
+      min-width: 34px;
+      height: 30px;
+      justify-content: center;
+      padding: 4px 9px;
+      border: none;
+      border-radius: 0;
+      font-size: 1rem;
+    }
+    .render-count-control output {
+      min-width: 28px;
+      padding: 0 7px;
+      color: var(--text);
+      text-align: center;
+      font-size: 0.82rem;
+      font-weight: 700;
+    }
+
     #promptHelperBtn {
       flex: 0 0 auto;
       white-space: nowrap;

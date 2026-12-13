@@ -613,10 +613,12 @@
       <button class="secondary" id="savePromptBtn" type="button" data-action="savePromptPreset" title="Enregistrer le prompt" aria-label="Enregistrer le prompt">+</button>
     </div>
 
-    <button class="secondary" id="referenceCountBtn" type="button" data-action="cycleReferenceCount" title="Nombre d'images de référence envoyées à Fibo">
-      Références x1
-    </button>
     <button id="applyBtn" data-action="runEdit" disabled>Appliquer</button>
+    <div class="render-count-control" role="group" aria-label="Nombre de rendus">
+      <button class="secondary" id="renderCountDecreaseBtn" type="button" data-action="updateRenderCount" data-args="[-1]" aria-label="Réduire le nombre de rendus" disabled>−</button>
+      <output id="renderCountLabel" title="Nombre de rendus à générer avec des graines différentes">1</output>
+      <button class="secondary" id="renderCountIncreaseBtn" type="button" data-action="updateRenderCount" data-args="[1]" aria-label="Augmenter le nombre de rendus">+</button>
+    </div>
   </div>
 
   <script src="/i18n.js" defer></script>

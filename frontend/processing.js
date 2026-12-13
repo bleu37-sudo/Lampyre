@@ -27,7 +27,7 @@
       }
 
       const editControls = document.querySelectorAll(
-        ".mask-toolbar button, .mask-toolbar input, #applyBtn, #promptHelperBtn"
+        ".mask-toolbar button, .mask-toolbar input, #applyBtn, #promptHelperBtn, #renderCountDecreaseBtn, #renderCountIncreaseBtn"
       );
       editControls.forEach((el) => {
         if (isProcessing) {
@@ -64,11 +64,27 @@
       });
     }
 
-    function cycleReferenceCount() {
-      referenceCount = referenceCount >= 4 ? 1 : referenceCount + 1;
-      document.getElementById("referenceCountBtn").textContent = tr(
-        `References x${referenceCount}`,
-        `Références x${referenceCount}`
+    function updateRenderCountControls() {
+      document.getElementById("renderCountLabel").textContent = String(renderCount);
+      document.getElementById("renderCountDecreaseBtn").disabled = isProcessing || renderCount <= 1;
+      document.getElementById("renderCountIncreaseBtn").disabled = isProcessing || renderCount >= 4;
+    }
+
+    function updateRenderCount(delta) {
+      if (isProcessing) return;
+      renderCount = Math.max(1, Math.min(4, renderCount + Number(delta)));
+      updateRenderCountControls();
+    }
+
+    function createRenderSeeds(count, configuredSeed) {
+      const maximumSeed = 2147483647;
+      const initialSeed = configuredSeed == null || !Number.isFinite(configuredSeed)
+        ? crypto.getRandomValues(new Uint32Array(1))[0]
+        : Math.trunc(configuredSeed);
+      const normalizedSeed = ((initialSeed % (maximumSeed + 1)) + maximumSeed + 1) % (maximumSeed + 1);
+      return Array.from(
+        { length: count },
+        (_, index) => (normalizedSeed + index) % (maximumSeed + 1)
       );
     }
 
@@ -120,72 +136,101 @@
       const applyBtn = document.getElementById("applyBtn");
       applyBtn.textContent = tr("Processing...", "Traitement...");
       editCancellationRequested = false;
+      let completedRenders = 0;
       document.getElementById("procLog").textContent = tr("Preparing the crop and starting GPU inference...", "Préparation du crop et lancement de l'inférence GPU...");
       document.getElementById("cancelHQBtn").style.display = "inline-flex";
       setProcessingState(true, tr("AI edit in progress (FIBO 2.0)...", "Retouche IA en cours (FIBO 2.0)..."));
 
       try {
-        const payload = {
-          prompt: promptText,
-          steps: s.steps,
-          seed: s.seed,
-          reference_count: referenceCount,
-          settings: s,
-          resolution_policy: "native",
-        };
+        const seeds = createRenderSeeds(renderCount, s.seed);
+        for (let index = 0; index < seeds.length; index += 1) {
+          if (editCancellationRequested) break;
 
-        const data = await sendImageApi("/api/edit", imageBlob, maskBlob, payload);
+          const renderSeed = seeds[index];
+          const progressText = renderCount > 1
+            ? tr(
+              `Processing render ${index + 1}/${renderCount}...`,
+              `Rendu ${index + 1}/${renderCount} en cours...`
+            )
+            : tr("Processing...", "Traitement...");
+          applyBtn.textContent = progressText;
+          setProcessingState(true, progressText);
 
-        if (data && !(data instanceof Blob) && data.telemetry) renderTelemetry(data.telemetry);
-        if (compareActive) toggleCompare(false);
+          const payload = {
+            prompt: promptText,
+            steps: s.steps,
+            seed: renderSeed,
+            reference_count: 1,
+            settings: { ...s, seed: renderSeed },
+            resolution_policy: "native",
+          };
 
-        const resultBlob = data instanceof Blob
-          ? data
-          : data.result_b64
-            ? dataUrlToBlob(data.result_b64)
-            : data.result instanceof Blob
-              ? data.result
-              : null;
-        if (!resultBlob || !resultBlob.type.startsWith("image/")) {
-          throw new Error(tr("The server did not return a valid PNG image.", "Le serveur n'a pas renvoyé une image PNG valide."));
+          const data = await sendImageApi("/api/edit", imageBlob, maskBlob, payload);
+
+          if (data && !(data instanceof Blob) && data.telemetry) renderTelemetry(data.telemetry);
+          if (compareActive) toggleCompare(false);
+
+          const resultBlob = data instanceof Blob
+            ? data
+            : data.result_b64
+              ? dataUrlToBlob(data.result_b64)
+              : data.result instanceof Blob
+                ? data.result
+                : null;
+          if (!resultBlob || !resultBlob.type.startsWith("image/")) {
+            throw new Error(tr("The server did not return a valid PNG image.", "Le serveur n'a pas renvoyé une image PNG valide."));
+          }
+          const resultUrl = URL.createObjectURL(resultBlob);
+          try {
+            const outImg = await loadImage(resultUrl);
+            imgCtx.clearRect(0, 0, imgCanvas.width, imgCanvas.height);
+            imgCtx.drawImage(outImg, 0, 0, imgCanvas.width, imgCanvas.height);
+            maskCtx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
+          } finally {
+            URL.revokeObjectURL(resultUrl);
+          }
+
+          const newId = `v${nextVersionNum}`;
+          const newLabel = `Version ${nextVersionNum}`;
+          nextVersionNum += 1;
+
+          const newVersion = createVersionObject({
+            id: newId,
+            label: newLabel,
+            prompt: promptText || tr("AI erase / fill", "Effacement / remplissage IA"),
+            createdAt: new Date().toLocaleTimeString(language === "en" ? "en-US" : "fr-FR", { hour: "2-digit", minute: "2-digit" }),
+            durationMs: data.telemetry ? data.telemetry.last_inference_ms : null,
+            region: data.telemetry ? data.telemetry.last_edit_region : null,
+          }, resultBlob);
+          versions.push(newVersion);
+          activeVersionId = newId;
+          completedRenders += 1;
+          pruneVersionBudget();
+          await pushHistory();
+          renderVersionsPanel();
         }
-        const resultUrl = URL.createObjectURL(resultBlob);
-        try {
-          const outImg = await loadImage(resultUrl);
-          imgCtx.clearRect(0, 0, imgCanvas.width, imgCanvas.height);
-          imgCtx.drawImage(outImg, 0, 0, imgCanvas.width, imgCanvas.height);
-          maskCtx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
-        } finally {
-          URL.revokeObjectURL(resultUrl);
+
+        if (completedRenders > 0 && !editCancellationRequested) {
+          const message = completedRenders === 1
+            ? tr("1 render created with seed ", "1 rendu créé avec la graine ") + seeds[0]
+            : tr(
+              `${completedRenders} renders created with different seeds.`,
+              `${completedRenders} rendus créés avec des graines différentes.`
+            );
+          showToast(message, "ok");
+          playCompletionSound(s.completion_sound);
+        } else if (editCancellationRequested) {
+          showToast(tr(
+            `Render batch stopped after ${completedRenders} result(s).`,
+            `Série de rendus arrêtée après ${completedRenders} résultat(s).`
+          ), "info");
         }
-
-        const newId = `v${nextVersionNum}`;
-        const newLabel = `Version ${nextVersionNum}`;
-        nextVersionNum += 1;
-
-        const newVersion = createVersionObject({
-          id: newId,
-          label: newLabel,
-          prompt: promptText || tr("AI erase / fill", "Effacement / remplissage IA"),
-          createdAt: new Date().toLocaleTimeString(language === "en" ? "en-US" : "fr-FR", { hour: "2-digit", minute: "2-digit" }),
-          durationMs: data.telemetry ? data.telemetry.last_inference_ms : null,
-          region: data.telemetry ? data.telemetry.last_edit_region : null,
-        }, resultBlob);
-        versions.push(newVersion);
-        activeVersionId = newId;
-        pruneVersionBudget();
-        await pushHistory();
-
-        renderVersionsPanel();
-        const durTxt = newVersion.durationMs ? tr(
-          ` in ${(newVersion.durationMs / 1000).toFixed(1)} s`,
-          ` en ${(newVersion.durationMs / 1000).toFixed(1)} s`
-        ) : "";
-        showToast(tr(`${newLabel} created${durTxt}!`, `${newLabel} créée${durTxt} !`), "ok");
-        playCompletionSound(s.completion_sound);
       } catch (err) {
         if (editCancellationRequested) {
-          showToast(tr("Render stopped.", "Rendu arrêté."), "info");
+          showToast(tr(
+            `Render batch stopped after ${completedRenders} result(s).`,
+            `Série de rendus arrêtée après ${completedRenders} résultat(s).`
+          ), "info");
         } else {
           showToast(tr("Error: ", "Erreur : ") + err.message, "err");
         }
