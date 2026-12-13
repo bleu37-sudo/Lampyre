@@ -1,5 +1,8 @@
 import unittest
 
+from PIL import Image
+
+from backend.tiling import active_tiles, build_grid
 from backend.low_vram.tiling_adapter import apply_vae_tiling, decide_vae_tiling
 
 
@@ -61,6 +64,16 @@ class VaeTilingAdapterTests(unittest.TestCase):
             256, 256, profile=0, free_vram_mb=2048
         )
         self.assertTrue(decision.enabled)
+
+    def test_selective_tiles_respect_minimum_mask_coverage(self):
+        mask = Image.new("L", (1024, 512), 0)
+        mask.paste(255, (500, 10, 502, 40))
+        mask.paste(255, (520, 10, 600, 310))
+        grid = build_grid((0, 0, 1024, 512), 512, 96)
+        self.assertEqual(len(active_tiles(grid, mask, True, 0.0)), 2)
+        selected = active_tiles(grid, mask, True, 0.01)
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0]["box"], (416, 0, 928, 512))
 
 
 if __name__ == "__main__":

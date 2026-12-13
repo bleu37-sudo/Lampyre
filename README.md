@@ -35,6 +35,31 @@ résolution en tuiles chevauchantes. Le traitement par tuiles préserve les
 dimensions, mais ne constitue pas une attention globale et peut donc limiter
 la cohérence sémantique sur de grandes distances.
 
+Le mode **Très haute résolution (Global → Tuiles)** exécute une passe unique
+cadrée sur la zone masquée (ou sur toute l'image sans masque), agrandit cette
+retouche à la résolution native du masque, détecte uniquement les zones
+réellement modifiées dans le masque peint, puis restaure des détails fins à la
+résolution originale par tuiles HR chevauchantes. La dilatation et le fondu
+peuvent étendre légèrement la sélection autour du masque peint. Il conserve
+l'image originale HR hors de la sélection et fusionne les sorties HR par
+bandes de 256 px avec un cache temporaire, afin de ne pas allouer un accumulateur
+float32 plein cadre. La demande n'est envoyée qu'à la passe initiale ; chaque
+tuile HR reçoit le contexte net de l'original autour de la zone retouchée et
+transfère ses détails haute fréquence par séparation fréquentielle (basses
+fréquences ancrées à la passe initiale), afin de ne pas redessiner le sujet tout
+en restituant des détails aussi fins que l'image originale. En cas de
+mémoire GPU insuffisante pour toutes les tailles de tuile, le repli conserve la
+passe globale sans relancer la retouche. Le mode est sélectionnable dans **Réglages & VRAM > Mode
+d'édition grande image** ou activable automatiquement au seuil de 16 MP.
+
+Valeurs avancées par défaut :
+
+- passe globale : 1024 px max sur le plus grand côté, alignée sur 16 px et
+  plafonnée par le profil modèle ;
+- différence : seuil 24, dilatation 16 px, lissage 20 px ;
+- sélection HR : au moins 1 % de couverture par tuile ;
+- tuiles HR : taille automatique selon la VRAM, chevauchement 96 px.
+
 Les changements qui affectent le placement exigent **Appliquer & recharger le
 modèle**. Les budgets, profils, phases, blocs DiT et décisions mémoire sont
 exposés dans le panneau de télémétrie et dans `/api/status`.

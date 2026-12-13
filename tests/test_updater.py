@@ -44,6 +44,9 @@ def complete_release_files(root: Path, marker: str = "new"):
         "settings.js",
     ):
         (root / "frontend" / module).write_text("// marker", encoding="utf-8")
+    sound = root / "frontend" / "lampyre_fin_traitement.wav"
+    sound.parent.mkdir(parents=True, exist_ok=True)
+    sound.write_bytes(f"sound-{marker}".encode())
     (root / "Lancer_Lampyre.bat").write_text(f"@echo off\r\nrem {marker}\r\n", encoding="utf-8")
     (root / "VERSION").write_text("9.9.9", encoding="utf-8")
 
@@ -65,7 +68,7 @@ class UpdaterTests(unittest.TestCase):
         self.app.mkdir()
         complete_release_files(self.app, "old")
         (self.app / "VERSION").write_text("1.0.0", encoding="utf-8")
-        (self.app / "data").mkdir()
+        (self.app / "data").mkdir(exist_ok=True)
         self.updater = Updater(str(self.app))
 
     def tearDown(self):
@@ -258,6 +261,10 @@ class UpdaterTests(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertFalse(obsolete.exists())
         self.assertTrue(private.exists())
+        self.assertEqual(
+            (self.app / "frontend" / "lampyre_fin_traitement.wav").read_bytes(),
+            b"sound-new",
+        )
         self.assertEqual((self.app / "VERSION").read_text(encoding="utf-8"), "9.9.9")
         recorded = json.loads(manifest.read_text(encoding="utf-8"))["files"]
         self.assertNotIn("backend/obsolete.py", recorded)

@@ -65,18 +65,19 @@ def active_tiles(
     tiles: list[dict],
     mask: Image.Image,
     has_mask_pixels: bool,
+    minimum_coverage: float = 0.0,
 ) -> list[dict]:
     if not has_mask_pixels:
         return list(tiles)
     mask_array = np.asarray(mask.convert("L"), dtype=np.uint8)
-    return [
-        tile
-        for tile in tiles
-        if np.any(
-            mask_array[tile["box"][1] : tile["box"][3], tile["box"][0] : tile["box"][2]]
-            > 127
-        )
-    ]
+    threshold = max(0.0, min(1.0, float(minimum_coverage)))
+    result = []
+    for tile in tiles:
+        x0, y0, x1, y1 = tile["box"]
+        selected = mask_array[y0:y1, x0:x1] > 127
+        if selected.any() and float(selected.mean()) >= threshold:
+            result.append(tile)
+    return result
 
 
 def blend_weight_map(

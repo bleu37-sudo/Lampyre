@@ -105,14 +105,21 @@ class FrontendContractTests(unittest.TestCase):
         self.assertIn("const useAlpha = transparentPixels > 0 && opaquePixels > 0;", self.script)
         self.assertIn("#maskCanvas.lasso-mode { cursor: crosshair; }", self.styles)
 
-    def test_resolution_decision_happens_during_every_image_import(self):
+    def test_rectangle_mask_selection_tool_is_exposed_and_draws_a_rectangle(self):
+        self.assertIn('id="rectangleBtn"', self.html)
+        self.assertIn('data-args=\'["rectangle"]\'', self.html)
+        self.assertIn('mode === "rectangle"', self.script)
+        self.assertIn("updateSelectionRectangle()", self.script)
+        self.assertIn("maskCtx.fillRect(left, top, width, height)", self.script)
+
+    def test_resolution_selection_happens_during_large_image_import(self):
         handle_file = self.script.index("async function handleFile(file)")
         workspace_commit = self.script.index("versions = [", handle_file)
         helper = self.script.index("async function prepareImportedImageResolution")
         estimate = self.script.index(
             '"/api/edit/estimate-resolution-metadata"', helper
         )
-        decision = self.script.index("askResolutionMode(estimate)", helper)
+        decision = self.script.index("await askImageResolution", helper)
         helper_call = self.script.index("prepareImportedImageResolution(", handle_file)
         self.assertLess(helper_call, workspace_commit)
         self.assertLess(estimate, decision)
@@ -127,6 +134,9 @@ class FrontendContractTests(unittest.TestCase):
         self.assertIn("documentSourceSize", self.script)
         self.assertIn("documentWorkSize", self.script)
         self.assertIn("documentResolutionPolicy", self.script)
+        self.assertIn("image.width * image.height > 1_000_000", self.script)
+        self.assertIn('id="resolutionSlider"', self.html)
+        self.assertIn("resolutionDimensionsForPixels", self.script)
 
     def test_low_vram_settings_and_telemetry_are_fully_exposed(self):
         for setting_id in (
@@ -155,10 +165,46 @@ class FrontendContractTests(unittest.TestCase):
         self.assertIn("low_vram_enabled", self.script)
         self.assertIn("working_vram_mb", self.script)
 
-    def test_resolution_modal_recommends_tiles_for_partial_edits(self):
-        self.assertIn("Réduire la résolution ?", self.source)
-        self.assertIn("Si vous ne retouchez qu’une partie de l’image", self.source)
-        self.assertIn("traite uniquement les zones utiles", self.source)
+    def test_completion_sound_is_configurable_and_played_after_success(self):
+        self.assertIn('id="optCompletionSound"', self.html)
+        self.assertIn("completion_sound", self.script)
+        self.assertIn('new Audio("/lampyre_fin_traitement.wav")', self.script)
+        self.assertIn("playCompletionSound(s.completion_sound)", self.script)
+        success = self.script.index("playCompletionSound(s.completion_sound)")
+        failure = self.script.index("} catch (err) {", success)
+        self.assertLess(success, failure)
+
+    def test_global_then_hr_edit_controls_are_exposed_without_inline_logic(self):
+        for setting_id in (
+            "optEditMode",
+            "optHRAuto",
+            "optHRAutoThreshold",
+            "optHRGlobalSide",
+            "optHRDiffThreshold",
+            "optHRDilation",
+            "optHRFeather",
+            "optHRTileCoverage",
+        ):
+            self.assertIn(f'id="{setting_id}"', self.html)
+        for value in ("standard", "tiles", "global_then_hr_tiles"):
+            self.assertIn(f'value="{value}"', self.html)
+        for setting in (
+            "hr_auto_enabled",
+            "hr_global_max_side",
+            "hr_diff_threshold",
+            "hr_dilation_px",
+            "hr_feather_px",
+            "hr_tile_min_coverage",
+        ):
+            self.assertIn(setting, self.script)
+
+    def test_resolution_modal_uses_a_slider_and_explains_compute_time(self):
+        self.assertIn("Choisir la résolution de l’image", self.source)
+        self.assertIn('id="resolutionSlider"', self.source)
+        self.assertIn("1 Mp", self.source)
+        self.assertIn("La résolution affecte le temps de calcul", self.source)
+        self.assertIn("sauf si vous ne travaillez que sur une partie de l’image", self.source)
+        self.assertNotIn('data-action="chooseResolutionMode"', self.source)
 
 
 if __name__ == "__main__":

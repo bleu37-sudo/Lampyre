@@ -5,7 +5,7 @@ import time
 import torch
 from PIL import Image
 
-from backend.config import DEFAULT_SETTINGS
+from backend.config import DEFAULT_SETTINGS, resolve_edit_mode
 
 logger = logging.getLogger("LampyreEditing")
 VAE_TILING_THRESHOLD = 512
@@ -83,7 +83,112 @@ def edit_image(
             "matching surrounding textures, lighting, and perspective."
         )
 
-    if bool(merged_settings.get("hq_mode", False)):
+    edit_mode = engine._resolve_request_edit_mode(
+        merged_settings,
+        width=orig_w,
+        height=orig_h,
+        adaptive_max_side=adaptive_max_side,
+        crop_boxes=crop_boxes,
+    )
+    if (
+        edit_mode == "global_then_hr_tiles"
+        and resolve_edit_mode(
+            merged_settings, width=orig_w, height=orig_h
+        ) == "standard"
+    ):
+        engine.emit_log(
+            "[HAUTE RÉSOLUTION AUTO] Zone à traiter supérieure à la limite "
+            "du modèle : passe globale puis restauration HR pour éviter "
+            "la réduction des détails"
+        )
+    if edit_mode == "global_then_hr_tiles":
+        live_free_mb = plan["live_free_vram_mb"]
+        hq = engine._resolve_hq_settings(
+            merged_settings,
+            model_max_side=max_side,
+            free_vram_mb=live_free_mb,
+            total_vram_mb=plan.get("total_vram_mb", 0.0),
+            direct_cuda=engine.offload_mode == "cuda_direct",
+        )
+        requested_tile_side = hq["tile_side"]
+        candidate_sides = engine._hq_retry_sides(requested_tile_side)
+        engine.emit_log(
+            "[VHR DÉMARRAGE] Décision globale basse résolution, "
+            f"puis restauration sélective HR en tuiles {requested_tile_side}px."
+        )
+        if engine.device == "cuda" and torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+        try:
+            final_img, region_summaries, vhr_stats = (
+                engine.run_global_then_hr_edit(
+                    full_rgb=full_rgb,
+                    mask_full_l=mask_full_l,
+                    prompt=effective_prompt,
+                    steps=eff_steps,
+                    guidance_scale=eff_cfg,
+                    seed=eff_seed,
+                    reference_count=reference_count,
+                    tile_sides=candidate_sides,
+                    overlap_px=hq["overlap_px"],
+                    global_max_side=min(
+                        max_side,
+                        int(merged_settings["hr_global_max_side"]),
+                    ),
+                    diff_threshold=float(
+                        merged_settings["hr_diff_threshold"]
+                    ),
+                    dilation_px=int(merged_settings["hr_dilation_px"]),
+                    mask_feather_px=int(
+                        merged_settings["hr_feather_px"]
+                    ),
+                    tile_min_coverage=float(
+                        merged_settings["hr_tile_min_coverage"]
+                    ),
+                    has_mask_pixels=has_mask_pixels,
+                    fallback_to_current=hq["fallback_to_current"],
+                )
+            )
+        except InterruptedError:
+            engine.last_hq_stats = {
+                "enabled": True,
+                "mode": "global_then_hr_tiles",
+                "cancelled": True,
+            }
+            engine.flush_vram("annulation VHR")
+            raise
+        if final_img.size != (orig_w, orig_h):
+            raise RuntimeError(
+                f"Sortie VHR inattendue {final_img.size}, attendu {(orig_w, orig_h)}"
+            )
+        if engine.device == "cuda" and torch.cuda.is_available():
+            try:
+                engine.last_peak_vram_mb = round(
+                    torch.cuda.max_memory_allocated() / (1024 ** 2), 1
+                )
+            except Exception as exc:
+                logger.debug("Pic VRAM VHR non mesurable: %s", exc)
+        engine.last_edit_region = " + ".join(region_summaries)
+        engine.last_hq_stats = {
+            **vhr_stats,
+            "requested_tile_side": requested_tile_side,
+            "output_size": [orig_w, orig_h],
+        }
+        engine.last_inference_ms = round(
+            (time.perf_counter() - t0) * 1000.0, 1
+        )
+        engine.emit_log(
+            f"[VHR OK] {orig_w}x{orig_h} | "
+            f"{vhr_stats.get('active_tiles', 0)} tuile(s) active(s) | "
+            f"{engine.last_inference_ms / 1000.0:.1f}s"
+        )
+        engine.flush_vram("fin inférence VHR")
+        if merged_settings.get("auto_unload_idle"):
+            engine.unload_model()
+        output = engine._restore_alpha(final_img, original_alpha)
+        output.info = dict(image.info)
+        return output
+
+    if edit_mode == "tiles":
         live_free_mb = plan["live_free_vram_mb"]
         hq = engine._resolve_hq_settings(
             merged_settings,
@@ -204,6 +309,7 @@ def edit_image(
             f"pic OOM observé={observed_oom_peak_mb or 'N/A'} Mo)."
         )
         fallback_settings = dict(merged_settings)
+        fallback_settings["edit_mode"] = "standard"
         fallback_settings["hq_mode"] = False
         fallback_img = engine.edit_image(
             image=image,
@@ -244,9 +350,25 @@ def edit_image(
             work_mask = mask_full_l
             region_label = f"Image complète {orig_w}x{orig_h}px"
 
-        target_w, target_h = engine._fit_target_dimensions(work_img.width, work_img.height, max_side=adaptive_max_side)
-        img_in = work_img.resize((target_w, target_h), Image.Resampling.LANCZOS)
-        mask_in = work_mask.resize((target_w, target_h), Image.Resampling.NEAREST)
+        native_w, native_h = work_img.size
+        padded_input = max(native_w, native_h) <= adaptive_max_side
+        if padded_input:
+            target_w, target_h = engine._tile_gpu_dimensions(
+                native_w, native_h, adaptive_max_side
+            )
+            img_in, mask_in = engine._pad_tile_for_gpu(
+                work_img, work_mask, target_w, target_h
+            )
+        else:
+            target_w, target_h = engine._fit_target_dimensions(
+                native_w, native_h, max_side=adaptive_max_side
+            )
+            img_in = work_img.resize(
+                (target_w, target_h), Image.Resampling.LANCZOS
+            )
+            mask_in = work_mask.resize(
+                (target_w, target_h), Image.Resampling.NEAREST
+            )
 
         # Optimisation adaptative VAE + vision Qwen3-VL selon la taille du crop envoyé à FIBO
         max_dim = max(target_w, target_h)
@@ -295,6 +417,12 @@ def edit_image(
             reference_count=reference_count,
         )
         engine._check_cancelled()
+        if padded_input:
+            if raw_out.size != (target_w, target_h):
+                raw_out = raw_out.resize(
+                    (target_w, target_h), Image.Resampling.LANCZOS
+                )
+            raw_out = raw_out.crop((0, 0, native_w, native_h))
 
         if has_mask_pixels:
             final_img = engine._paste_back_seamlessly(

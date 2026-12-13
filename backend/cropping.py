@@ -204,7 +204,7 @@ def paste_back_seamlessly(
         ImageFilter.GaussianBlur(radius=max(1, int(feather_px)))
     )
     alpha_array = np.asarray(alpha, dtype=np.float32)[..., None] / 255.0
-    merged = (
+    merged = np.rint(
         np.asarray(patch, dtype=np.float32) * alpha_array
         + np.asarray(base, dtype=np.float32) * (1.0 - alpha_array)
     ).clip(0, 255).astype(np.uint8)

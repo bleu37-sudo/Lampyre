@@ -67,6 +67,29 @@ def aligned_resize_dimensions(
     return resized_width, resized_height
 
 
+def aligned_resize_dimensions_by_side(
+    width: int,
+    height: int,
+    max_side: int,
+    *,
+    alignment: int = PIXEL_ALIGNMENT,
+) -> tuple[int, int]:
+    width, height = _positive_dimensions(width, height)
+    max_side = max(alignment, int(max_side))
+    if max(width, height) <= max_side and width % alignment == 0 and height % alignment == 0:
+        return width, height
+    scale = min(1.0, max_side / float(max(width, height)))
+    target_width = max(alignment, int(round(width * scale / alignment)) * alignment)
+    target_height = max(alignment, int(round(height * scale / alignment)) * alignment)
+    original_aligned_width = max(alignment, (width // alignment) * alignment)
+    original_aligned_height = max(alignment, (height // alignment) * alignment)
+    while target_width > max_side or target_width > original_aligned_width:
+        target_width = max(alignment, target_width - alignment)
+    while target_height > max_side or target_height > original_aligned_height:
+        target_height = max(alignment, target_height - alignment)
+    return target_width, target_height
+
+
 def resolve_resolution_policy(
     settings: dict[str, Any] | None,
     explicit_policy: str = "auto",
@@ -88,6 +111,24 @@ def build_resolution_estimate(
 ) -> dict[str, Any]:
     width, height = _positive_dimensions(width, height)
     settings = settings if isinstance(settings, dict) else {}
+    configured_mode = str(settings.get("edit_mode", "standard")).strip().lower()
+    if (
+        "edit_mode" not in settings
+        and
+        configured_mode == "standard"
+        and bool(settings.get("hq_mode", False))
+    ):
+        configured_mode = "tiles"
+    try:
+        auto_threshold_mp = float(settings.get("hr_auto_threshold_mp", 16.0))
+    except (TypeError, ValueError):
+        auto_threshold_mp = 16.0
+    if (
+        configured_mode == "standard"
+        and bool(settings.get("hr_auto_enabled", False))
+        and width * height >= max(0.1, auto_threshold_mp) * 1_000_000.0
+    ):
+        configured_mode = "global_then_hr_tiles"
     try:
         native_work_mp = float(settings.get("native_work_mp", 1.0))
     except (TypeError, ValueError):
@@ -97,7 +138,13 @@ def build_resolution_estimate(
     native_pixels = native_work_mp * 1024.0 ** 2
     input_megapixels = width * height / 1_000_000.0
     exceeded = width * height > native_pixels
-    policy = resolve_resolution_policy(settings, explicit_policy)
+    requested_policy = resolve_resolution_policy(settings, explicit_policy)
+    policy = (
+        "tiles"
+        if requested_policy == "ask"
+        and configured_mode in ("tiles", "global_then_hr_tiles")
+        else requested_policy
+    )
     return {
         "native_work_mp": native_work_mp,
         "input_megapixels": round(input_megapixels, 4),
@@ -106,5 +153,6 @@ def build_resolution_estimate(
         "resize_policy": f"{PIXEL_ALIGNMENT}-aligned",
         "tile_policy_available": True,
         "resolution_policy": policy,
+        "edit_mode": configured_mode,
         "resolution_decision_required": exceeded and policy == "ask",
     }

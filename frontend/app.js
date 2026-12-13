@@ -20,6 +20,8 @@
     let currentFileBaseName = "Lampyre";
     let zoomScale = 0; // 0 = ajusté à l'écran
     let lassoPoints = [];
+    let rectangleStart = null;
+    let rectangleEnd = null;
     let fitScale = 1;
     let importGeneration = 0;
     let restoreGeneration = 0;
@@ -111,7 +113,7 @@
       if (!activeDialog || event.key !== "Escape") return;
       event.preventDefault();
       if (activeDialog.id === "promptHelperModal") closePromptHelper();
-      else if (activeDialog.id === "resolutionModal") chooseResolutionMode("cancel");
+      else if (activeDialog.id === "resolutionModal") chooseImageResolution(false);
       else closeDialog(activeDialog);
     });
 
@@ -143,6 +145,9 @@
       if (isProcessing) {
         drawing = false;
         brushCursor.style.display = "none";
+        document.getElementById("selectionRectangle").style.display = "none";
+        rectangleStart = null;
+        rectangleEnd = null;
         procStartMs = Date.now();
         document.getElementById("procTimer").textContent = "00:00";
         clearInterval(procTimerInterval);
@@ -212,10 +217,15 @@
       document.getElementById("brushBtn").classList.toggle("active", mode === "brush");
       document.getElementById("eraserBtn").classList.toggle("active", mode === "eraser");
       document.getElementById("lassoBtn").classList.toggle("active", mode === "lasso");
+      document.getElementById("rectangleBtn").classList.toggle("active", mode === "rectangle");
       brushCursor.classList.toggle("eraser", mode === "eraser");
       maskCanvas.classList.toggle("lasso-mode", mode === "lasso");
+      maskCanvas.classList.toggle("rectangle-mode", mode === "rectangle");
       brushCursor.style.display = "none";
       lassoPoints = [];
+      rectangleStart = null;
+      rectangleEnd = null;
+      document.getElementById("selectionRectangle").style.display = "none";
     }
 
     function getFitScale() {
@@ -375,6 +385,7 @@
         if (e.key.toLowerCase() === "b") setMode("brush");
         else if (e.key.toLowerCase() === "e") setMode("eraser");
         else if (e.key.toLowerCase() === "l") setMode("lasso");
+        else if (e.key.toLowerCase() === "r") setMode("rectangle");
         else if (e.key === "[") {
           brushSizeInput.value = String(
             Math.max(Number(brushSizeInput.min), Number(brushSizeInput.value) - 8)
@@ -723,6 +734,8 @@
       document.getElementById("compareToggleBtn").classList.remove("active");
       maskCanvas.classList.remove("compare-mode");
       maskCanvas.classList.toggle("lasso-mode", mode === "lasso");
+      maskCanvas.classList.toggle("rectangle-mode", mode === "rectangle");
+      document.getElementById("selectionRectangle").style.display = "none";
       document.getElementById("promptInput").value = "";
       document.getElementById("workspace").style.display = "none";
       document.getElementById("zoomBar").style.display = "none";
@@ -911,8 +924,22 @@
       };
     }
 
+    function updateSelectionRectangle() {
+      if (!rectangleStart || !rectangleEnd) return;
+      const selection = document.getElementById("selectionRectangle");
+      const left = Math.min(rectangleStart.x, rectangleEnd.x);
+      const top = Math.min(rectangleStart.y, rectangleEnd.y);
+      const width = Math.abs(rectangleEnd.x - rectangleStart.x);
+      const height = Math.abs(rectangleEnd.y - rectangleStart.y);
+      selection.style.left = `${(left / maskCanvas.width) * 100}%`;
+      selection.style.top = `${(top / maskCanvas.height) * 100}%`;
+      selection.style.width = `${(width / maskCanvas.width) * 100}%`;
+      selection.style.height = `${(height / maskCanvas.height) * 100}%`;
+      selection.style.display = "block";
+    }
+
     maskCanvas.addEventListener("mouseenter", (e) => {
-      if (!imageLoaded || compareActive || isProcessing || mode === "lasso") return;
+      if (!imageLoaded || compareActive || isProcessing || mode === "lasso" || mode === "rectangle") return;
       updateBrushCursorSize();
       brushCursor.style.display = "block";
       brushCursor.style.left = `${e.clientX}px`;
@@ -933,6 +960,13 @@
         brushCursor.style.display = "none";
         return;
       }
+      if (mode === "rectangle") {
+        rectangleStart = pt;
+        rectangleEnd = pt;
+        brushCursor.style.display = "none";
+        updateSelectionRectangle();
+        return;
+      }
       maskCtx.save();
       maskCtx.globalCompositeOperation = mode === "eraser" ? "destination-out" : "source-over";
       maskCtx.lineWidth = Number(brushSizeInput.value);
@@ -947,7 +981,14 @@
     });
 
     maskCanvas.addEventListener("mousemove", (e) => {
-      if (imageLoaded && !compareActive && !isProcessing && !panning && mode !== "lasso") {
+      if (
+        imageLoaded &&
+        !compareActive &&
+        !isProcessing &&
+        !panning &&
+        mode !== "lasso" &&
+        mode !== "rectangle"
+      ) {
         brushCursor.style.display = "block";
         brushCursor.style.left = `${e.clientX}px`;
         brushCursor.style.top = `${e.clientY}px`;
@@ -956,6 +997,11 @@
       const pt = getCanvasCoords(e);
       if (mode === "lasso") {
         lassoPoints.push(pt);
+        return;
+      }
+      if (mode === "rectangle") {
+        rectangleEnd = pt;
+        updateSelectionRectangle();
         return;
       }
       maskCtx.save();
@@ -991,7 +1037,23 @@
           maskCtx.fill();
           maskCtx.restore();
         }
+        if (mode === "rectangle" && rectangleStart && rectangleEnd) {
+          const left = Math.min(rectangleStart.x, rectangleEnd.x);
+          const top = Math.min(rectangleStart.y, rectangleEnd.y);
+          const width = Math.abs(rectangleEnd.x - rectangleStart.x);
+          const height = Math.abs(rectangleEnd.y - rectangleStart.y);
+          if (width > 0 && height > 0) {
+            maskCtx.save();
+            maskCtx.globalCompositeOperation = "source-over";
+            maskCtx.fillStyle = "#ff3b30";
+            maskCtx.fillRect(left, top, width, height);
+            maskCtx.restore();
+          }
+        }
         lassoPoints = [];
+        rectangleStart = null;
+        rectangleEnd = null;
+        document.getElementById("selectionRectangle").style.display = "none";
         maskCtx.beginPath();
         pushHistory();
       }
@@ -1152,34 +1214,6 @@
       );
     }
 
-    function askResolutionMode(estimate) {
-      if (resolutionDecisionResolve) resolutionDecisionResolve("cancel");
-      const formatSize = (size) => `${size[0]} × ${size[1]} px`;
-      const formatRegions = (key) =>
-        (estimate.regions || []).map((region) => formatSize(region[key])).join(" • ");
-      document.getElementById("resolutionOriginal").textContent =
-        formatSize(estimate.original_size || [0, 0]);
-      document.getElementById("resolutionNative").textContent =
-        formatRegions("native_size") || formatSize(estimate.resize_proposal || [0, 0]);
-      document.getElementById("resolutionProcessing").textContent =
-        formatRegions("processing_size") || formatSize(estimate.resize_proposal || [0, 0]);
-      document.getElementById("resolutionOutput").textContent =
-        formatSize(estimate.output_size || estimate.resize_proposal || [0, 0]);
-      const modal = document.getElementById("resolutionModal");
-      modal.classList.add("open");
-      openDialog(modal);
-      return new Promise((resolve) => {
-        resolutionDecisionResolve = resolve;
-      });
-    }
-
-    function chooseResolutionMode(choice) {
-      const resolve = resolutionDecisionResolve;
-      resolutionDecisionResolve = null;
-      closeDialog(document.getElementById("resolutionModal"));
-      if (resolve) resolve(choice);
-    }
-
     async function runEdit() {
       if (!modelReady || !imageLoaded || isProcessing || resolutionCheckPending) return;
       resolutionCheckPending = true;
@@ -1214,30 +1248,6 @@
           canvasToBlob(imgCanvas),
           canvasToBlob(createBinaryMaskCanvas()),
         ]);
-        if (documentResolutionPolicy === "tiles") {
-          s.hq_mode = true;
-        }
-        if (!s.hq_mode && documentResolutionPolicy === "native") {
-          const estimate = await sendImageApi(
-            "/api/edit/estimate-resolution",
-            imageBlob,
-            maskBlob,
-            { settings: s }
-          );
-          if (estimate.needs_confirmation) {
-            const choice = await askResolutionMode(estimate);
-            if (choice === "cancel") {
-              resolutionCheckPending = false;
-              setProcessingState(false);
-              return;
-            }
-            if (choice === "hq") {
-              s.hq_mode = true;
-              document.getElementById("optFullResolution").checked = true;
-              showToast(tr("Tile mode enabled for this edit.", "Mode Tuiles activé pour cette retouche."), "info");
-            }
-          }
-        }
       } catch (estimateError) {
         resolutionCheckPending = false;
         setProcessingState(false);
@@ -1263,9 +1273,7 @@
           seed: s.seed,
           reference_count: referenceCount,
           settings: s,
-          resolution_policy: documentResolutionPolicy === "native"
-            ? "auto"
-            : documentResolutionPolicy,
+          resolution_policy: "native",
         };
 
         const data = await sendImageApi("/api/edit", imageBlob, maskBlob, payload);
@@ -1316,6 +1324,7 @@
           ` en ${(newVersion.durationMs / 1000).toFixed(1)} s`
         ) : "";
         showToast(tr(`${newLabel} created${durTxt}!`, `${newLabel} créée${durTxt} !`), "ok");
+        playCompletionSound(s.completion_sound);
       } catch (err) {
         if (editCancellationRequested) {
           showToast(tr("Render stopped.", "Rendu arrêté."), "info");
@@ -1728,6 +1737,7 @@
     document.getElementById("compareSlider").addEventListener("input", (event) => {
       updateCompare(event.target.value);
     });
+    document.getElementById("resolutionSlider").addEventListener("input", updateResolutionSelection);
 
     initialiseSessionToken();
     readPromptHistory();

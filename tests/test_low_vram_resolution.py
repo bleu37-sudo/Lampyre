@@ -70,6 +70,44 @@ class ResolutionEstimateTests(unittest.TestCase):
         self.assertEqual(estimate["resolution_policy"], "tiles")
         self.assertFalse(estimate["resolution_decision_required"])
 
+    def test_explicit_native_policy_preserves_selected_resolution(self):
+        estimate = build_resolution_estimate(
+            6000,
+            4000,
+            {"native_work_mp": 1.0, "resolution_policy": "ask"},
+            explicit_policy="native",
+        )
+        self.assertEqual(estimate["resolution_policy"], "native")
+        self.assertFalse(estimate["resolution_decision_required"])
+
+    def test_global_hr_mode_preserves_large_native_resolution_without_prompting(self):
+        estimate = build_resolution_estimate(
+            6000,
+            4000,
+            {
+                "edit_mode": "global_then_hr_tiles",
+                "resolution_policy": "ask",
+            },
+        )
+        self.assertEqual(estimate["edit_mode"], "global_then_hr_tiles")
+        self.assertEqual(estimate["resolution_policy"], "tiles")
+        self.assertFalse(estimate["resolution_decision_required"])
+
+    def test_global_hr_mode_can_activate_automatically_above_threshold(self):
+        estimate = build_resolution_estimate(
+            4000,
+            3000,
+            {
+                "edit_mode": "standard",
+                "hr_auto_enabled": True,
+                "hr_auto_threshold_mp": 10.0,
+                "resolution_policy": "ask",
+            },
+        )
+        self.assertEqual(estimate["edit_mode"], "global_then_hr_tiles")
+        self.assertEqual(estimate["resolution_policy"], "tiles")
+        self.assertFalse(estimate["resolution_decision_required"])
+
 
 if __name__ == "__main__":
     unittest.main()

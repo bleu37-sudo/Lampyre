@@ -108,6 +108,9 @@ class ServerEndpointTests(unittest.TestCase):
     def test_status_advertises_and_serves_split_frontend_multipart(self):
         status = self.client.get("/api/status")
         self.assertTrue(status.json()["capabilities"]["multipart_images"])
+        self.assertIn(
+            "global_then_hr_tiles", status.json()["capabilities"]["edit_modes"]
+        )
         self.assertEqual(self.client.get("/styles.css").status_code, 200)
         for module in (
             "i18n.js",
@@ -120,6 +123,9 @@ class ServerEndpointTests(unittest.TestCase):
         ):
             self.assertEqual(self.client.get(f"/{module}").status_code, 200)
         self.assertEqual(self.client.get("/app.js").status_code, 200)
+        sound = self.client.get("/lampyre_fin_traitement.wav")
+        self.assertEqual(sound.status_code, 200)
+        self.assertEqual(sound.headers["content-type"], "audio/wav")
 
         with patch.object(
             server.engine,
@@ -136,6 +142,38 @@ class ServerEndpointTests(unittest.TestCase):
             )
         self.assertEqual(response.status_code, 200)
         self.assertIn("result_b64", response.json())
+
+    def test_edit_api_forwards_global_hr_settings(self):
+        request = self.edit_payload()
+        request["settings"] = {
+            "edit_mode": "global_then_hr_tiles",
+            "hr_global_max_side": 896,
+            "hr_diff_threshold": 19,
+            "hr_tile_min_coverage": 0.025,
+        }
+        with patch.object(
+            server.engine,
+            "edit_image",
+            return_value=Image.new("RGB", (2, 2), (4, 5, 6)),
+        ) as edit:
+            response = self.client.post("/api/edit", json=request)
+        self.assertEqual(response.status_code, 200)
+        forwarded = edit.call_args.kwargs["settings"]
+        self.assertEqual(forwarded["edit_mode"], "global_then_hr_tiles")
+        self.assertEqual(forwarded["hr_global_max_side"], 896)
+        self.assertEqual(forwarded["hr_diff_threshold"], 19)
+        self.assertEqual(forwarded["hr_tile_min_coverage"], 0.025)
+
+    def test_edit_response_preserves_available_png_metadata(self):
+        output = Image.new("RGB", (2, 2), (4, 5, 6))
+        output.info["dpi"] = (300.0, 300.0)
+        with patch.object(server.engine, "edit_image", return_value=output):
+            response = self.client.post("/api/edit", json=self.edit_payload())
+        self.assertEqual(response.status_code, 200)
+        encoded = response.json()["result_b64"].split(",", 1)[1]
+        with Image.open(io.BytesIO(base64.b64decode(encoded))) as saved:
+            self.assertAlmostEqual(saved.info["dpi"][0], 299.9994, places=3)
+            self.assertEqual(saved.size, output.size)
 
     def test_invalid_images_and_engine_value_errors_return_400(self):
         bad = self.edit_payload()

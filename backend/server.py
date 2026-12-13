@@ -37,6 +37,9 @@ BUNDLE_DIR = os.environ.get(
 FRONTEND_HTML = os.path.join(BUNDLE_DIR, "frontend", "index.html")
 FRONTEND_LOGO = os.path.join(BUNDLE_DIR, "frontend", "logo.png")
 FRONTEND_CSS = os.path.join(BUNDLE_DIR, "frontend", "styles.css")
+COMPLETION_SOUND = os.path.join(
+    BUNDLE_DIR, "frontend", "lampyre_fin_traitement.wav"
+)
 FRONTEND_JS_FILES = {
     name: os.path.join(BUNDLE_DIR, "frontend", name)
     for name in (
@@ -447,6 +450,15 @@ def serve_styles():
     )
 
 
+@app.get("/lampyre_fin_traitement.wav")
+def serve_completion_sound():
+    return FileResponse(
+        COMPLETION_SOUND,
+        media_type="audio/wav",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
 @app.get("/{script_name}")
 def serve_script(script_name: str):
     script_path = FRONTEND_JS_FILES.get(script_name)
@@ -474,7 +486,11 @@ def get_status():
             "logs": recent_logs,
             "update": updater.status(),
             "session_token": SESSION_TOKEN,
-            "capabilities": {"multipart_images": True},
+            "capabilities": {
+                "multipart_images": True,
+                "edit_modes": ["standard", "tiles", "global_then_hr_tiles"],
+                "auto_global_hr": True,
+            },
             "image_transport": "multipart",
         },
         headers={
@@ -689,7 +705,12 @@ def _edit_decoded_images(
         if not inference_lock_acquired:
             _inference_lock.release()
     buffer = io.BytesIO()
-    output_img.save(buffer, format="PNG")
+    png_metadata = {
+        key: output_img.info[key]
+        for key in ("icc_profile", "exif", "dpi")
+        if key in output_img.info
+    }
+    output_img.save(buffer, format="PNG", **png_metadata)
     result_b64 = (
         "data:image/png;base64,"
         + base64.b64encode(buffer.getvalue()).decode("utf-8")

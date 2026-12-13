@@ -2,7 +2,7 @@ from typing import Any
 
 
 LOW_VRAM_PROFILES = tuple(str(index) for index in range(6)) + ("auto",)
-RESOLUTION_POLICIES = ("ask", "resize", "tiles")
+RESOLUTION_POLICIES = ("ask", "native", "resize", "tiles")
 PINNING_MODES = ("off", "dynamic", "partial", "full")
 QUANTIZATION_MODES = ("none", "auto", "qint8")
 

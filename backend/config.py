@@ -25,6 +25,7 @@ CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 DEFAULT_SETTINGS: dict[str, Any] = {
     "vram_profile": "auto",
     "prompt_encoder": "qwen3-vl",
+    "edit_mode": "standard",
     "max_edit_side": 0,
     "crop_padding": 64,
     "feather_px": 12,
@@ -32,11 +33,19 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "guidance_scale": 1.0,
     "seed": None,
     "auto_unload_idle": False,
+    "completion_sound": True,
     "hq_mode": False,
     "hq_tile_side": 0,
     "hq_overlap_px": 96,
     "hq_tile_batch_size": 1,
     "hq_fallback_to_current": True,
+    "hr_auto_enabled": False,
+    "hr_auto_threshold_mp": 16.0,
+    "hr_global_max_side": 1024,
+    "hr_diff_threshold": 24.0,
+    "hr_dilation_px": 16,
+    "hr_feather_px": 20,
+    "hr_tile_min_coverage": 0.01,
     **LOW_VRAM_DEFAULTS,
 }
 
@@ -48,6 +57,19 @@ LEGACY_HQ_SETTINGS = {
     "lowvram_fallback_to_current": "hq_fallback_to_current",
 }
 HQ_OVERLAP_CHOICES = (64, 96, 128)
+EDIT_MODES = ("standard", "tiles", "global_then_hr_tiles")
+HR_SETTING_ALIASES = {
+    "auto_hr_enabled": "hr_auto_enabled",
+    "auto_hr_threshold_mp": "hr_auto_threshold_mp",
+    "global_edit_max_side": "hr_global_max_side",
+    "global_max_side": "hr_global_max_side",
+    "diff_threshold": "hr_diff_threshold",
+    "diff_dilation_px": "hr_dilation_px",
+    "dilation_radius": "hr_dilation_px",
+    "diff_feather_px": "hr_feather_px",
+    "feathering": "hr_feather_px",
+    "tile_min_coverage": "hr_tile_min_coverage",
+}
 
 _config_lock = threading.RLock()
 _cached_config: dict[str, Any] | None = None
@@ -96,6 +118,10 @@ def normalize_settings(settings: dict | None) -> dict[str, Any]:
         if new_key not in source and legacy_key in source:
             source[new_key] = source[legacy_key]
         source.pop(legacy_key, None)
+    for alias, canonical in HR_SETTING_ALIASES.items():
+        if canonical not in source and alias in source:
+            source[canonical] = source[alias]
+        source.pop(alias, None)
 
     normalized: dict[str, Any] = {}
     if "vram_profile" in source:
@@ -108,6 +134,22 @@ def normalize_settings(settings: dict | None) -> dict[str, Any]:
         normalized["prompt_encoder"] = (
             value if value in ("qwen3-vl", "molmo2-4b", "molmo2-8b") else "qwen3-vl"
         )
+    if "edit_mode" in source:
+        value = str(source["edit_mode"]).strip().lower()
+        aliases = {
+            "tiled": "tiles",
+            "tile": "tiles",
+            "global_hr_tiles": "global_then_hr_tiles",
+            "vhr": "global_then_hr_tiles",
+        }
+        value = aliases.get(value, value)
+        normalized["edit_mode"] = (
+            value if value in EDIT_MODES else DEFAULT_SETTINGS["edit_mode"]
+        )
+    elif "hq_mode" in source and _boolean(
+        source["hq_mode"], "hq_mode"
+    ):
+        normalized["edit_mode"] = "tiles"
     for key, minimum, maximum in (
         ("max_edit_side", 0, 4096),
         ("crop_padding", 0, 512),
@@ -115,6 +157,9 @@ def normalize_settings(settings: dict | None) -> dict[str, Any]:
         ("steps", 2, 12),
         ("hq_tile_side", 0, 4096),
         ("hq_tile_batch_size", 1, 8),
+        ("hr_global_max_side", 512, 2048),
+        ("hr_dilation_px", 0, 64),
+        ("hr_feather_px", 0, 64),
     ):
         if key in source:
             normalized[key] = _number(
@@ -139,6 +184,19 @@ def normalize_settings(settings: dict | None) -> dict[str, Any]:
             maximum=20.0,
             integer=False,
         )
+    for key, minimum, maximum in (
+        ("hr_auto_threshold_mp", 0.1, 64.0),
+        ("hr_diff_threshold", 0.0, 255.0),
+        ("hr_tile_min_coverage", 0.0, 1.0),
+    ):
+        if key in source:
+            normalized[key] = _number(
+                source[key],
+                key,
+                minimum=minimum,
+                maximum=maximum,
+                integer=False,
+            )
     if "seed" in source:
         seed = source["seed"]
         if seed is None or seed == "":
@@ -153,13 +211,32 @@ def normalize_settings(settings: dict | None) -> dict[str, Any]:
             )
     for key in (
         "auto_unload_idle",
+        "completion_sound",
         "hq_mode",
         "hq_fallback_to_current",
+        "hr_auto_enabled",
     ):
         if key in source:
             normalized[key] = _boolean(source[key], key)
     normalized.update(normalize_low_vram_settings(source))
     return normalized
+
+
+def resolve_edit_mode(
+    settings: dict[str, Any] | None,
+    *,
+    width: int,
+    height: int,
+) -> str:
+    values = {**DEFAULT_SETTINGS, **normalize_settings(settings)}
+    mode = str(values["edit_mode"])
+    if (
+        mode == "standard"
+        and bool(values.get("hr_auto_enabled"))
+        and width * height >= float(values["hr_auto_threshold_mp"]) * 1_000_000.0
+    ):
+        mode = "global_then_hr_tiles"
+    return mode
 
 
 def _default_config() -> dict[str, Any]:

@@ -36,6 +36,100 @@ function dataUrlToBlob(dataUrl) {
       });
     }
 
+    const completionSoundAudio = new Audio("/lampyre_fin_traitement.wav");
+    completionSoundAudio.preload = "auto";
+
+    function playCompletionSound(enabled) {
+      if (!enabled) return;
+      completionSoundAudio.currentTime = 0;
+      const playback = completionSoundAudio.play();
+      if (playback && typeof playback.catch === "function") {
+        playback.catch((error) => {
+          console.error("Impossible de jouer le son de fin de rendu :", error);
+          showToast(
+            tr("Unable to play the render completion sound.", "Impossible de jouer le son de fin de rendu."),
+            "err"
+          );
+        });
+      }
+    }
+
+    function resolutionDimensionsForPixels(sourceSize, targetPixels) {
+      const [sourceWidth, sourceHeight] = sourceSize;
+      const sourcePixels = sourceWidth * sourceHeight;
+      if (targetPixels >= sourcePixels) return sourceSize;
+      const scale = Math.sqrt(targetPixels / sourcePixels);
+      let width = Math.max(1, Math.round(sourceWidth * scale));
+      let height = Math.max(1, Math.round(sourceHeight * scale));
+      if (width * height < targetPixels) {
+        if (sourceWidth >= sourceHeight) {
+          width = Math.min(sourceWidth, Math.ceil(targetPixels / height));
+        } else {
+          height = Math.min(sourceHeight, Math.ceil(targetPixels / width));
+        }
+        if (width * height < targetPixels) {
+          width = Math.min(sourceWidth, Math.ceil(targetPixels / height));
+          height = Math.min(sourceHeight, Math.ceil(targetPixels / width));
+        }
+      }
+      return [width, height];
+    }
+
+    function formatMegapixels(pixels) {
+      const megapixels = pixels / 1_000_000;
+      return `${megapixels < 10 ? megapixels.toFixed(1) : megapixels.toFixed(0)} Mp`;
+    }
+
+    function updateResolutionSelection() {
+      const slider = document.getElementById("resolutionSlider");
+      const sourceSize = slider.dataset.sourceSize
+        ? JSON.parse(slider.dataset.sourceSize)
+        : [1, 1];
+      const targetPixels = Number(slider.value);
+      const [width, height] = resolutionDimensionsForPixels(
+        sourceSize, targetPixels
+      );
+      document.getElementById("resolutionSelected").textContent =
+        `${width} × ${height} px`;
+      document.getElementById("resolutionSelectedMp").textContent =
+        formatMegapixels(width * height);
+    }
+
+    function askImageResolution(estimate, sourceSize) {
+      if (resolutionDecisionResolve) resolutionDecisionResolve(null);
+      const slider = document.getElementById("resolutionSlider");
+      const sourcePixels = sourceSize[0] * sourceSize[1];
+      slider.min = "1000000";
+      slider.max = String(sourcePixels);
+      slider.value = String(sourcePixels);
+      slider.dataset.sourceSize = JSON.stringify(sourceSize);
+      document.getElementById("resolutionOriginal").textContent =
+        `${estimate.original_size[0]} × ${estimate.original_size[1]} px`;
+      document.getElementById("resolutionOriginalMp").textContent =
+        formatMegapixels(sourcePixels);
+      updateResolutionSelection();
+      const modal = document.getElementById("resolutionModal");
+      modal.classList.add("open");
+      openDialog(modal);
+      return new Promise((resolve) => {
+        resolutionDecisionResolve = resolve;
+      });
+    }
+
+    function chooseImageResolution(confirmed) {
+      const resolve = resolutionDecisionResolve;
+      resolutionDecisionResolve = null;
+      const slider = document.getElementById("resolutionSlider");
+      const sourceSize = slider.dataset.sourceSize
+        ? JSON.parse(slider.dataset.sourceSize)
+        : null;
+      const choice = confirmed && sourceSize
+        ? resolutionDimensionsForPixels(sourceSize, Number(slider.value))
+        : null;
+      closeDialog(document.getElementById("resolutionModal"));
+      if (resolve) resolve(choice);
+    }
+
     async function prepareImportedImageResolution(image, settings) {
       const estimate = await api("/api/edit/estimate-resolution-metadata", {
         method: "POST",
@@ -45,20 +139,15 @@ function dataUrlToBlob(dataUrl) {
           settings,
         },
       });
-      let policy = estimate.resolution_policy || "ask";
-      if (estimate.resolution_decision_required) {
-        policy = await askResolutionMode(estimate);
-        if (policy === "cancel") return null;
-        if (policy === "reduce") policy = "resize";
-        if (policy === "hq") policy = "tiles";
-      }
-      const workSize = estimate.native_limit_exceeded && policy === "resize"
-        ? estimate.resize_proposal
-        : [image.width, image.height];
+      const sourceSize = [image.width, image.height];
+      const workSize = image.width * image.height > 1_000_000
+        ? await askImageResolution(estimate, sourceSize)
+        : sourceSize;
+      if (!workSize) return null;
       return {
         estimate,
-        policy: estimate.native_limit_exceeded ? policy : "native",
-        sourceSize: [image.width, image.height],
+        policy: "native",
+        sourceSize,
         workSize,
       };
     }

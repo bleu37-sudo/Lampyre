@@ -18,13 +18,16 @@ from backend.config import (
     HQ_OVERLAP_CHOICES,
     load_config,
     normalize_settings,
+    resolve_edit_mode,
     save_config,
 )
 from backend import (
-    assistant, cropping, editing, hardware, offload, tiling, tiling_edit
+    assistant, cropping, editing, hardware, offload, tiling, tiling_edit,
+    tiling_selective,
 )
 from backend.low_vram.exceptions import ResolutionPolicyRequiredError
 from backend.low_vram.resolution import (
+    aligned_resize_dimensions_by_side,
     build_resolution_estimate,
     resolve_resolution_policy,
 )
@@ -842,6 +845,47 @@ class FiboTurboEngine:
         th = max(64, (h // 16) * 16)
         return tw, th
 
+    def _resolve_request_edit_mode(
+        self,
+        settings: dict,
+        *,
+        width: int,
+        height: int,
+        adaptive_max_side: int,
+        crop_boxes: list[tuple[int, int, int, int]],
+    ) -> str:
+        edit_mode = resolve_edit_mode(settings, width=width, height=height)
+        if (
+            edit_mode == "standard"
+            and any(
+                max(x1 - x0, y1 - y0) > adaptive_max_side
+                for x0, y0, x1, y1 in crop_boxes
+            )
+        ):
+            return "global_then_hr_tiles"
+        return edit_mode
+
+    def _resolve_adaptive_max_side(
+        self,
+        settings: dict,
+        total_vram_mb: float,
+        free_vram_mb: float,
+    ) -> tuple[str, int, int]:
+        profile = self._resolve_vram_profile(settings, total_vram_mb)
+        max_side = self._resolve_max_edit_side(settings, profile)
+        adaptive_max_side = max_side
+        user_forced_side = int(settings["max_edit_side"])
+        if (
+            user_forced_side < 256
+            and self.device == "cuda"
+            and free_vram_mb > 0
+        ):
+            if free_vram_mb < VRAM_6GB_FALLBACK_MB:
+                adaptive_max_side = min(adaptive_max_side, MIN_MODEL_SIDE)
+            elif free_vram_mb < VRAM_8GB_FALLBACK_MB:
+                adaptive_max_side = min(adaptive_max_side, 640)
+        return profile, max_side, adaptive_max_side
+
     def _resolve_processing_plan(
         self,
         image: Image.Image,
@@ -872,15 +916,11 @@ class FiboTurboEngine:
         crop_padding = int(merged_settings["crop_padding"])
         feather_px = int(merged_settings["feather_px"])
         total_vram, live_free_mb = self._query_vram_mb()
-        profile = self._resolve_vram_profile(merged_settings, total_vram)
-        max_side = self._resolve_max_edit_side(merged_settings, profile)
-        user_forced_side = int(merged_settings["max_edit_side"])
-        adaptive_max_side = max_side
-        if user_forced_side < 256 and self.device == "cuda" and live_free_mb > 0:
-            if live_free_mb < VRAM_6GB_FALLBACK_MB:
-                adaptive_max_side = min(adaptive_max_side, MIN_MODEL_SIDE)
-            elif live_free_mb < VRAM_8GB_FALLBACK_MB:
-                adaptive_max_side = min(adaptive_max_side, 640)
+        profile, max_side, adaptive_max_side = (
+            self._resolve_adaptive_max_side(
+                merged_settings, total_vram, live_free_mb
+            )
+        )
         crop_boxes, is_cropped = self._compute_smart_crop_boxes(
             orig_w=orig_w,
             orig_h=orig_h,
@@ -936,9 +976,15 @@ class FiboTurboEngine:
         return tiling.build_grid(crop_box, tile_side, overlap_px)
 
     def get_active_tiles(
-        self, tiles: list[dict], mask_full_l: Image.Image, has_mask_pixels: bool
+        self,
+        tiles: list[dict],
+        mask_full_l: Image.Image,
+        has_mask_pixels: bool,
+        minimum_coverage: float = 0.0,
     ) -> list[dict]:
-        return tiling.active_tiles(tiles, mask_full_l, has_mask_pixels)
+        return tiling.active_tiles(
+            tiles, mask_full_l, has_mask_pixels, minimum_coverage
+        )
 
     @staticmethod
     def blend_weight_map(
@@ -975,6 +1021,45 @@ class FiboTurboEngine:
             self, full_rgb, mask_full_l, crop_boxes, is_cropped, prompt, steps,
             guidance_scale, seed, reference_count, tile_side, overlap_px,
             has_mask_pixels, feather_px,
+        )
+
+    def run_global_then_hr_edit(
+        self,
+        full_rgb: Image.Image,
+        mask_full_l: Image.Image,
+        prompt: str,
+        steps: int,
+        guidance_scale: float,
+        seed: int | None,
+        reference_count: int,
+        tile_sides: list[int],
+        overlap_px: int,
+        global_max_side: int,
+        diff_threshold: float,
+        dilation_px: int,
+        mask_feather_px: int,
+        tile_min_coverage: float,
+        has_mask_pixels: bool,
+        fallback_to_current: bool,
+    ) -> tuple[Image.Image, list[str], dict]:
+        return tiling_selective.run_global_then_hr_edit(
+            self,
+            full_rgb=full_rgb,
+            mask_full_l=mask_full_l,
+            prompt=prompt,
+            steps=steps,
+            guidance_scale=guidance_scale,
+            seed=seed,
+            reference_count=reference_count,
+            tile_sides=tile_sides,
+            overlap_px=overlap_px,
+            global_max_side=global_max_side,
+            diff_threshold=diff_threshold,
+            dilation_px=dilation_px,
+            mask_feather_px=mask_feather_px,
+            tile_min_coverage=tile_min_coverage,
+            has_mask_pixels=has_mask_pixels,
+            fallback_to_current=fallback_to_current,
         )
 
     def _extract_output_image(self, out) -> Image.Image:
@@ -1153,18 +1238,40 @@ class FiboTurboEngine:
                 "position": [x0, y0],
                 "reduced": reduced,
             })
-        native_resolution = build_resolution_estimate(
-            orig_w, orig_h, merged_settings
+        edit_mode = self._resolve_request_edit_mode(
+            merged_settings,
+            width=orig_w,
+            height=orig_h,
+            adaptive_max_side=adaptive_max_side,
+            crop_boxes=plan["crop_boxes"],
         )
+        effective_settings = dict(merged_settings)
+        effective_settings["edit_mode"] = edit_mode
         return {
-            "hq_mode": bool(merged_settings.get("hq_mode", False)),
+            "edit_mode": edit_mode,
+            "hq_mode": edit_mode == "tiles",
+            "vhr_mode": edit_mode == "global_then_hr_tiles",
             "needs_confirmation": needs_confirmation
-            and not bool(merged_settings.get("hq_mode", False)),
+            and edit_mode == "standard",
             "original_size": [orig_w, orig_h],
             "output_size": [orig_w, orig_h],
             "max_processing_side": adaptive_max_side,
+            "global_processing_size": list(
+                aligned_resize_dimensions_by_side(
+                    orig_w,
+                    orig_h,
+                    min(
+                        plan["max_side"],
+                        int(merged_settings["hr_global_max_side"]),
+                    ),
+                )
+            )
+            if edit_mode == "global_then_hr_tiles"
+            else None,
             "regions": regions,
-            **native_resolution,
+            **build_resolution_estimate(
+                orig_w, orig_h, effective_settings
+            ),
         }
 
     def prepare_edit_resolution(
@@ -1179,10 +1286,34 @@ class FiboTurboEngine:
             **normalize_settings(load_config().get("settings") or {}),
             **normalize_settings(settings),
         }
+        mask_l = mask.convert("L").resize(image.size, Image.Resampling.NEAREST)
+        has_mask_pixels = bool(
+            np.any(np.asarray(mask_l, dtype=np.uint8) > 127)
+        )
+        total_vram_mb, free_vram_mb = self._query_vram_mb()
+        _, _, adaptive_max_side = self._resolve_adaptive_max_side(
+            merged_settings, total_vram_mb, free_vram_mb
+        )
+        crop_boxes, _ = self._compute_smart_crop_boxes(
+            orig_w=image.width,
+            orig_h=image.height,
+            mask_l=mask_l,
+            has_mask_pixels=has_mask_pixels,
+            padding=int(merged_settings["crop_padding"]),
+            feather_px=int(merged_settings["feather_px"]),
+        )
+        edit_mode = self._resolve_request_edit_mode(
+            merged_settings,
+            width=image.width,
+            height=image.height,
+            adaptive_max_side=adaptive_max_side,
+            crop_boxes=crop_boxes,
+        )
+        merged_settings["edit_mode"] = edit_mode
         effective_policy = resolution_policy
         if (
             str(resolution_policy or "auto").strip().lower() == "auto"
-            and bool(merged_settings.get("hq_mode"))
+            and edit_mode in ("tiles", "global_then_hr_tiles")
         ):
             effective_policy = "tiles"
         estimate = build_resolution_estimate(
@@ -1203,7 +1334,10 @@ class FiboTurboEngine:
             )
             estimate["applied_size"] = [width, height]
         elif policy == "tiles":
-            merged_settings["hq_mode"] = True
+            if edit_mode == "standard":
+                edit_mode = "tiles"
+            merged_settings["edit_mode"] = edit_mode
+            merged_settings["hq_mode"] = edit_mode == "tiles"
             estimate["applied_size"] = [image.width, image.height]
         else:
             estimate["applied_size"] = [image.width, image.height]

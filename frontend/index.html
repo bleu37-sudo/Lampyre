@@ -86,19 +86,24 @@
 
   <div id="resolutionModal" aria-modal="true" role="dialog" aria-labelledby="resolutionModalTitle">
     <div class="update-card">
-      <h3 id="resolutionModalTitle">Réduire la résolution ?</h3>
-      <p>Cette image dépasse le seuil de travail natif. Choisissez comment Lampyre doit la préparer avant la retouche.</p>
+      <h3 id="resolutionModalTitle">Choisir la résolution de l’image</h3>
       <div class="resolution-summary">
         <div class="resolution-summary-row"><span class="kv-label">Image originale</span><strong id="resolutionOriginal">--</strong></div>
-        <div class="resolution-summary-row"><span class="kv-label">Zones natives</span><strong id="resolutionNative">--</strong></div>
-        <div class="resolution-summary-row"><span class="kv-label">Résolution envoyée en mode normal</span><strong id="resolutionProcessing">--</strong></div>
-        <div class="resolution-summary-row"><span class="kv-label">Résolution finale conservée</span><strong id="resolutionOutput">--</strong></div>
+        <div class="resolution-summary-row"><span class="kv-label">Résolution choisie</span><strong id="resolutionSelected">--</strong></div>
       </div>
-      <p style="color:var(--warn);">Si vous ne retouchez qu’une partie de l’image, préférez le mode Tuiles : il conserve la résolution originale et traite uniquement les zones utiles, mais prend davantage de temps.</p>
+      <div class="resolution-slider-block">
+        <label for="resolutionSlider">Résolution de travail</label>
+        <input type="range" id="resolutionSlider" min="1000000" max="1000000" step="1" value="1000000" />
+        <div class="resolution-slider-labels">
+          <span>1 Mp</span>
+          <strong id="resolutionSelectedMp">1 Mp</strong>
+          <span id="resolutionOriginalMp">1 Mp</span>
+        </div>
+      </div>
+      <p class="resolution-note">La résolution affecte le temps de calcul : plus elle est élevée, plus le traitement prend de temps, sauf si vous ne travaillez que sur une partie de l’image.</p>
       <div class="resolution-actions">
-        <button class="secondary" data-action="chooseResolutionMode" data-args='["cancel"]'>Annuler</button>
-        <button class="secondary" data-action="chooseResolutionMode" data-args='["reduce"]'>Réduire la résolution<br /><small>plus rapide</small></button>
-        <button data-action="chooseResolutionMode" data-args='["hq"]'>Mode Tuiles : garder la résolution originale<br /><small>plus lent</small></button>
+        <button class="secondary" data-action="chooseImageResolution" data-args='[false]'>Annuler</button>
+        <button data-action="chooseImageResolution" data-args='[true]'>Charger l’image</button>
       </div>
     </div>
   </div>
@@ -196,6 +201,7 @@
         <div class="canvas-stage" id="canvasStage">
           <canvas id="imageCanvas"></canvas>
           <canvas id="maskCanvas"></canvas>
+          <div class="selection-rectangle" id="selectionRectangle" aria-hidden="true"></div>
           <div class="compare-overlay" id="compareOverlay">
             <img id="compareBeforeImg" alt="Avant" />
             <div class="compare-after-wrap" id="compareAfterWrap">
@@ -235,15 +241,11 @@
             </svg>
             <span>Lasso</span>
           </button>
-          <button class="secondary icon-btn" id="undoBtn" data-action="undo" disabled title="Annuler (Ctrl+Z)" aria-label="Annuler">
+          <button class="secondary tool-btn" id="rectangleBtn" data-action="setMode" data-args='["rectangle"]' title="Sélectionner une zone rectangulaire (R)" aria-label="Sélection rectangulaire">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M9 14 4 9l5-5" /><path d="M4 9h10a6 6 0 0 1 0 12h-2" />
+              <rect x="4" y="6" width="16" height="12" stroke-dasharray="3 2" rx="1" />
             </svg>
-          </button>
-          <button class="secondary icon-btn" id="redoBtn" data-action="redo" disabled title="Rétablir (Ctrl+Y)" aria-label="Rétablir">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="m15 14 5-5-5-5" /><path d="M20 9H10a6 6 0 0 0 0 12h2" />
-            </svg>
+            <span>Rectangle</span>
           </button>
         </div>
         <div class="mask-tools-row mask-actions-row">
@@ -252,6 +254,16 @@
               <circle cx="8" cy="6" r="1.4" /><circle cx="16" cy="6" r="1.4" />
               <circle cx="8" cy="12" r="1.4" /><circle cx="16" cy="12" r="1.4" />
               <circle cx="8" cy="18" r="1.4" /><circle cx="16" cy="18" r="1.4" />
+            </svg>
+          </button>
+          <button class="secondary icon-btn" id="undoBtn" data-action="undo" disabled title="Annuler (Ctrl+Z)" aria-label="Annuler">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M9 14 4 9l5-5" /><path d="M4 9h10a6 6 0 0 1 0 12h-2" />
+            </svg>
+          </button>
+          <button class="secondary icon-btn" id="redoBtn" data-action="redo" disabled title="Rétablir (Ctrl+Y)" aria-label="Rétablir">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m15 14 5-5-5-5" /><path d="M20 9H10a6 6 0 0 0 0 12h2" />
             </svg>
           </button>
           <button class="secondary icon-btn" id="clearMaskBtn" data-action="clearMask" disabled title="Effacer tout le masque" aria-label="Effacer tout le masque">
@@ -419,10 +431,48 @@
           </select>
         </div>
 
+        <div class="field-group">
+          <label for="optEditMode">Mode d'édition grande image</label>
+          <select id="optEditMode">
+            <option value="standard">Standard — crop unique rapide</option>
+            <option value="tiles">Tuiles classiques — résolution originale</option>
+            <option value="global_then_hr_tiles">Très haute résolution — décision globale puis tuiles HR sélectives</option>
+          </select>
+        </div>
+
         <label class="checkbox-row">
-          <input type="checkbox" id="optFullResolution" />
-          <span>Mode Tuiles — résolution originale, traitement en tuiles GPU et plus long</span>
+          <input type="checkbox" id="optHRAuto" />
+          <span>Activer automatiquement le mode Très haute résolution au-delà d'un seuil</span>
         </label>
+
+        <div class="field-group">
+          <label for="optHRAutoThreshold">Seuil automatique Très haute résolution (mégapixels)</label>
+          <input type="number" id="optHRAutoThreshold" min="0.1" max="64" step="0.5" value="16" />
+        </div>
+
+        <details>
+          <summary>Options avancées Très haute résolution</summary>
+          <div class="field-group">
+            <label for="optHRGlobalSide">Résolution max de la passe globale (px)</label>
+            <input type="number" id="optHRGlobalSide" min="512" max="2048" step="16" value="1024" />
+          </div>
+          <div class="field-group">
+            <label for="optHRDiffThreshold">Seuil de différence (0–255)</label>
+            <input type="number" id="optHRDiffThreshold" min="0" max="255" step="1" value="24" />
+          </div>
+          <div class="field-group">
+            <label for="optHRDilation">Dilatation du masque (px)</label>
+            <input type="number" id="optHRDilation" min="0" max="64" step="1" value="16" />
+          </div>
+          <div class="field-group">
+            <label for="optHRFeather">Lissage du masque final (px)</label>
+            <input type="number" id="optHRFeather" min="0" max="64" step="1" value="20" />
+          </div>
+          <div class="field-group">
+            <label for="optHRTileCoverage">Couverture minimale pour activer une tuile (%)</label>
+            <input type="number" id="optHRTileCoverage" min="0" max="100" step="0.1" value="1" />
+          </div>
+        </details>
 
         <div class="field-group">
           <label for="optHQTileSide">Taille des tuiles</label>
@@ -524,6 +574,11 @@
         <label class="checkbox-row">
           <input type="checkbox" id="optAutoUnload" />
           <span>Décharger le modèle après chaque retouche (économie VRAM maximale)</span>
+        </label>
+
+        <label class="checkbox-row">
+          <input type="checkbox" id="optCompletionSound" checked />
+          <span>Jouer un bip lorsque le rendu est terminé</span>
         </label>
 
         <div class="drawer-actions">

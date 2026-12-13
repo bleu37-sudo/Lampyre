@@ -6,16 +6,25 @@ function applySettingsToForm(s) {
       document.getElementById("optResolutionPolicy").value = s.resolution_policy || "ask";
       document.getElementById("optImageLoadTilePolicy").value = s.image_load_tile_policy || "ask";
       document.getElementById("optMaxSide").value = String(s.max_edit_side == null ? 0 : s.max_edit_side);
-      document.getElementById("optFullResolution").checked = Boolean(s.hq_mode);
+      document.getElementById("optEditMode").value =
+        s.edit_mode || (s.hq_mode ? "tiles" : "standard");
       document.getElementById("optHQTileSide").value = String(s.hq_tile_side == null ? 0 : s.hq_tile_side);
       document.getElementById("optHQOverlap").value = String(s.hq_overlap_px == null ? 96 : s.hq_overlap_px);
       document.getElementById("optHQFallback").checked = s.hq_fallback_to_current !== false;
+      document.getElementById("optHRAuto").checked = Boolean(s.hr_auto_enabled);
+      document.getElementById("optHRAutoThreshold").value = s.hr_auto_threshold_mp == null ? 16 : s.hr_auto_threshold_mp;
+      document.getElementById("optHRGlobalSide").value = s.hr_global_max_side == null ? 1024 : s.hr_global_max_side;
+      document.getElementById("optHRDiffThreshold").value = s.hr_diff_threshold == null ? 24 : s.hr_diff_threshold;
+      document.getElementById("optHRDilation").value = s.hr_dilation_px == null ? 16 : s.hr_dilation_px;
+      document.getElementById("optHRFeather").value = s.hr_feather_px == null ? 20 : s.hr_feather_px;
+      document.getElementById("optHRTileCoverage").value = Math.round((s.hr_tile_min_coverage == null ? 0.01 : s.hr_tile_min_coverage) * 1000) / 10;
       document.getElementById("optCropPadding").value = s.crop_padding == null ? 64 : s.crop_padding;
       document.getElementById("optFeather").value = s.feather_px == null ? 12 : s.feather_px;
       document.getElementById("optSteps").value = s.steps == null ? 4 : s.steps;
       document.getElementById("optCfg").value = s.guidance_scale == null ? 1.0 : s.guidance_scale;
       document.getElementById("optSeed").value = s.seed == null ? "" : s.seed;
       document.getElementById("optAutoUnload").checked = Boolean(s.auto_unload_idle);
+      document.getElementById("optCompletionSound").checked = s.completion_sound !== false;
       document.getElementById("optLowVramEnabled").checked = Boolean(s.low_vram_enabled);
       document.getElementById("optLowVramProfile").value = s.low_vram_profile || "auto";
       document.getElementById("optWorkingVram").value = s.working_vram_mb == null ? 1536 : s.working_vram_mb;
@@ -32,6 +41,7 @@ function applySettingsToForm(s) {
 
     function readSettingsFromForm() {
       const seedRaw = document.getElementById("optSeed").value.trim();
+      const editMode = document.getElementById("optEditMode").value;
       return {
         prompt_encoder: document.getElementById("optPromptEncoder").value,
         vram_profile: document.getElementById("optVramProfile").value,
@@ -39,17 +49,26 @@ function applySettingsToForm(s) {
         resolution_policy: document.getElementById("optResolutionPolicy").value,
         image_load_tile_policy: document.getElementById("optImageLoadTilePolicy").value,
         max_edit_side: Number(document.getElementById("optMaxSide").value || 0),
-        hq_mode: document.getElementById("optFullResolution").checked,
+        edit_mode: editMode,
+        hq_mode: editMode === "tiles",
         hq_tile_side: Number(document.getElementById("optHQTileSide").value || 0),
         hq_overlap_px: Number(document.getElementById("optHQOverlap").value || 96),
         hq_tile_batch_size: 1,
         hq_fallback_to_current: document.getElementById("optHQFallback").checked,
+        hr_auto_enabled: document.getElementById("optHRAuto").checked,
+        hr_auto_threshold_mp: Number(document.getElementById("optHRAutoThreshold").value || 16),
+        hr_global_max_side: Number(document.getElementById("optHRGlobalSide").value || 1024),
+        hr_diff_threshold: Number(document.getElementById("optHRDiffThreshold").value || 24),
+        hr_dilation_px: Number(document.getElementById("optHRDilation").value || 0),
+        hr_feather_px: Number(document.getElementById("optHRFeather").value || 0),
+        hr_tile_min_coverage: Number(document.getElementById("optHRTileCoverage").value || 0) / 100,
         crop_padding: Number(document.getElementById("optCropPadding").value || 64),
         feather_px: Number(document.getElementById("optFeather").value || 12),
         steps: Number(document.getElementById("optSteps").value || 4),
         guidance_scale: Number(document.getElementById("optCfg").value || 1.0),
         seed: seedRaw === "" ? null : Number(seedRaw),
         auto_unload_idle: document.getElementById("optAutoUnload").checked,
+        completion_sound: document.getElementById("optCompletionSound").checked,
         low_vram_enabled: document.getElementById("optLowVramEnabled").checked,
         low_vram_profile: document.getElementById("optLowVramProfile").value,
         low_vram_profile_override: "auto",

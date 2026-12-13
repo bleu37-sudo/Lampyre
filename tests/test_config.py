@@ -20,6 +20,7 @@ class SettingsValidationTests(unittest.TestCase):
                 "prompt_encoder": "unknown",
                 "vram_profile": "ultra",
                 "hq_mode": "not-a-boolean",
+                "completion_sound": "not-a-boolean",
             }
         )
         self.assertEqual(normalized["crop_padding"], DEFAULT_SETTINGS["crop_padding"])
@@ -33,20 +34,48 @@ class SettingsValidationTests(unittest.TestCase):
         self.assertEqual(normalized["prompt_encoder"], "qwen3-vl")
         self.assertEqual(normalized["vram_profile"], "auto")
         self.assertEqual(normalized["hq_mode"], DEFAULT_SETTINGS["hq_mode"])
+        self.assertEqual(
+            normalized["completion_sound"], DEFAULT_SETTINGS["completion_sound"]
+        )
 
     def test_boolean_and_integer_strings_are_normalized(self):
         normalized = normalize_settings(
             {
                 "hq_mode": "true",
                 "auto_unload_idle": "0",
+                "completion_sound": "off",
                 "steps": "6",
                 "seed": "123",
             }
         )
         self.assertTrue(normalized["hq_mode"])
         self.assertFalse(normalized["auto_unload_idle"])
+        self.assertFalse(normalized["completion_sound"])
         self.assertEqual(normalized["steps"], 6)
         self.assertEqual(normalized["seed"], 123)
+
+    def test_global_hr_mode_and_advanced_values_are_normalized(self):
+        normalized = normalize_settings(
+            {
+                "edit_mode": "global_hr_tiles",
+                "hr_auto_enabled": "yes",
+                "hr_auto_threshold_mp": "12.5",
+                "hr_global_max_side": "1536",
+                "hr_diff_threshold": "21",
+                "hr_dilation_px": "12",
+                "hr_feather_px": "18",
+                "hr_tile_min_coverage": "0.04",
+            }
+        )
+        self.assertEqual(normalized["edit_mode"], "global_then_hr_tiles")
+        self.assertTrue(normalized["hr_auto_enabled"])
+        self.assertEqual(normalized["hr_global_max_side"], 1536)
+        self.assertEqual(normalized["hr_tile_min_coverage"], 0.04)
+
+    def test_legacy_hq_boolean_selects_tile_mode(self):
+        normalized = normalize_settings({"hq_mode": True})
+        self.assertTrue(normalized["hq_mode"])
+        self.assertEqual(normalized["edit_mode"], "tiles")
 
 
 class ConfigPersistenceTests(unittest.TestCase):

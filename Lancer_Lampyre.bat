@@ -57,13 +57,10 @@ if not exist "%DATA_DIR%" mkdir "%DATA_DIR%" 2>nul
 call :show_header
 echo  [1/4] Verification de votre carte graphique...
 
-rem nvidia-smi est la source principale du nom du GPU lorsque le pilote NVIDIA est actif.
-rem %%G represente ici une ligne du nom de GPU renvoyee par nvidia-smi.
-for /f "skip=1 delims=" %%G in ('nvidia-smi --query-gpu=name --format=csv 2^>nul') do (
-    if not defined GPU_NAME set "GPU_NAME=%%G"
-)
-if not defined GPU_NAME (
-    echo  [ERREUR] nvidia-smi n'a pas retourne de carte NVIDIA.
+rem La detection passe par le pilote Windows expose dans CIM. Elle ne depend
+rem d'aucun outil externe ni de l'installation ulterieure de CUDA.
+for /f "delims=" %%G in ('powershell -NoProfile -Command "(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'NVIDIA|GeForce|RTX|Quadro|Tesla' } | Select-Object -ExpandProperty Name) -join '; '" 2^>nul') do (
+    set "GPU_NAME=%%G"
 )
 
 if not defined GPU_NAME (
@@ -77,6 +74,19 @@ rem Les RTX 50/Blackwell utilisent les paquets CUDA 12.8 ; les autres GPU
 rem NVIDIA conservent CUDA 12.4.
 echo(!GPU_NAME! | findstr /I /C:"RTX 50" /C:"RTX50" /C:"Blackwell" /C:"B100" /C:"B200" /C:"GB200" >nul
 if !ERRORLEVEL! EQU 0 set "CUDA_INDEX=cu128"
+
+rem Un runtime deja installe permet d'affiner la detection par la capacite CUDA.
+rem Ce controle est ignore au premier lancement, quand PyTorch n'est pas encore present.
+if exist "%PY_EXE%" (
+    for /f "delims=" %%G in ('"%PY_EXE%" -c "import torch; print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else '')" 2^>nul') do (
+        if not defined GPU_NAME set "GPU_NAME=%%G"
+    )
+    echo(!GPU_NAME! | findstr /I /C:"RTX 50" /C:"RTX50" /C:"Blackwell" /C:"B100" /C:"B200" /C:"GB200" >nul
+    if !ERRORLEVEL! EQU 0 set "CUDA_INDEX=cu128"
+    for /f "tokens=1 delims=." %%C in ('"%PY_EXE%" -c "import torch; print(torch.cuda.get_device_capability(0)[0] if torch.cuda.is_available() else 0)" 2^>nul') do (
+        if %%C GEq 10 set "CUDA_INDEX=cu128"
+    )
+)
 
 if "%CUDA_INDEX%"=="cu128" (
     set "TORCH_VERSION=2.7.1"

@@ -412,6 +412,7 @@ class Updater:
             package_root / "frontend" / "versions.js",
             package_root / "frontend" / "settings.js",
             package_root / "frontend" / "app.js",
+            package_root / "frontend" / "lampyre_fin_traitement.wav",
             package_root / "Lancer_Lampyre.bat",
         ]
         missing = [str(path.relative_to(package_root)) for path in required if not path.exists()]

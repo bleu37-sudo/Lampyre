@@ -43,6 +43,18 @@ PHASES = {
         frozenset(),
         frozenset(),
     ),
+    "global_edit_step": PhaseDefinition(
+        "global_edit_step",
+        frozenset({"processor", "text_encoder", "vae", "transformer"}),
+        frozenset(),
+        frozenset(),
+    ),
+    "change_mask": PhaseDefinition(
+        "change_mask", frozenset(), frozenset(), frozenset({"transformer", "vae"})
+    ),
+    "hr_composite": PhaseDefinition(
+        "hr_composite", frozenset(), frozenset(), frozenset()
+    ),
     "release": PhaseDefinition(
         "release", frozenset(), frozenset(), frozenset()
     ),

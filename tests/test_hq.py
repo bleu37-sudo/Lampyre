@@ -3,9 +3,14 @@ from unittest.mock import patch
 
 import numpy as np
 import torch
-from PIL import Image
+from PIL import Image, ImageFilter
 
+from backend.change_mask import ChangeMasks, compute_change_masks
 from backend.engine import DEFAULT_SETTINGS, FiboTurboEngine, normalize_settings
+from backend.tiling_selective import (
+    _merge_fine_details,
+    run_selective_hr_tiles,
+)
 
 
 class HQGridTests(unittest.TestCase):
@@ -219,6 +224,65 @@ class HQGridTests(unittest.TestCase):
                     self.assertGreater(x1, x0)
                     self.assertGreater(y1, y0)
 
+    def test_change_mask_ignores_global_colour_shift_and_keeps_local_edit(self):
+        original = Image.new("RGB", (256, 192), (40, 80, 120))
+        edited_array = np.asarray(original).astype(np.int16)
+        edited_array += np.array([2, 3, -2], dtype=np.int16)
+        edited_array[60:115, 90:150] = (220, 30, 40)
+        edited = Image.fromarray(
+            np.clip(edited_array, 0, 255).astype(np.uint8), mode="RGB"
+        )
+
+        masks = compute_change_masks(
+            original,
+            edited,
+            diff_threshold=20,
+            dilation_px=8,
+            feather_px=6,
+        )
+        selected = np.asarray(masks.selection) > 0
+        alpha = np.asarray(masks.alpha)
+        self.assertTrue(selected[70, 100])
+        self.assertFalse(selected[20, 20])
+        self.assertGreaterEqual(masks.stats["selection_bbox"][0], 80)
+        self.assertLessEqual(masks.stats["selection_bbox"][2], 160)
+        self.assertTrue(np.any((alpha > 0) & (alpha < 255)))
+
+    def test_change_mask_is_empty_for_resampling_only_difference(self):
+        original = Image.new("RGB", (512, 384), (30, 40, 50))
+        masks = compute_change_masks(
+            original, original.copy(), diff_threshold=12, dilation_px=16
+        )
+        self.assertIsNone(masks.raw.getbbox())
+        self.assertIsNone(masks.selection.getbbox())
+
+    def test_change_mask_limit_precedes_dilation_and_feathering(self):
+        original = Image.new("RGB", (64, 64), (20, 30, 40))
+        edited = Image.new("RGB", original.size, (100, 110, 120))
+        limit = Image.new("L", original.size, 0)
+        limit.paste(255, (20, 20, 30, 30))
+        masks = compute_change_masks(
+            original, edited, selection_limit=limit, dilation_px=3, feather_px=2
+        )
+        self.assertEqual(masks.raw.getbbox(), (20, 20, 30, 30))
+        self.assertEqual(masks.stats["changed_pixels"], 100)
+        self.assertEqual(masks.selection.getpixel((18, 25)), 255)
+        self.assertGreater(masks.alpha.getpixel((16, 25)), 0)
+        self.assertEqual(masks.alpha.getpixel((0, 0)), 0)
+        with self.assertRaises(ValueError):
+            compute_change_masks(
+                original, edited, selection_limit=Image.new("L", (1, 1))
+            )
+
+    def test_change_mask_keeps_real_global_colour_change(self):
+        original = Image.new("RGB", (128, 96), (30, 40, 50))
+        edited = Image.new("RGB", original.size, (80, 90, 100))
+        masks = compute_change_masks(
+            original, edited, diff_threshold=24, dilation_px=0, feather_px=0
+        )
+        selected = np.asarray(masks.selection)
+        self.assertTrue(np.all(selected == 255))
+
 
 class HQEditingTests(unittest.TestCase):
     def setUp(self):
@@ -278,6 +342,132 @@ class HQEditingTests(unittest.TestCase):
             gpu_w, gpu_h = tile["gpu_size"]
             self.assertGreaterEqual(gpu_w, x1 - x0)
             self.assertGreaterEqual(gpu_h, y1 - y0)
+
+    def test_unmasked_large_edit_automatically_preserves_native_quality(self):
+        image = Image.new("RGB", (1536, 1024), (20, 30, 40))
+        mask = Image.new("L", image.size, 0)
+        calls = []
+        estimate = self.engine.estimate_processing_resolution(
+            image=image,
+            mask=mask,
+            settings={
+                "edit_mode": "standard",
+                "max_edit_side": 768,
+                "hq_tile_side": 512,
+            },
+        )
+        self.assertEqual(estimate["edit_mode"], "global_then_hr_tiles")
+        self.assertTrue(estimate["vhr_mode"])
+        self.assertFalse(estimate["resolution_decision_required"])
+
+        def fake_pipeline(**kwargs):
+            calls.append(kwargs)
+            result = kwargs["img_rgb"].copy()
+            if len(calls) == 1:
+                width, height = result.size
+                result.paste(
+                    (210, 90, 60),
+                    (width // 3, height // 3, width * 2 // 3, height * 2 // 3),
+                )
+            return result
+
+        self.engine._call_pipeline_adaptively = fake_pipeline
+        result = self.engine.edit_image(
+            image=image,
+            mask=mask,
+            prompt="changer la couleur centrale",
+            settings={
+                "edit_mode": "standard",
+                "max_edit_side": 768,
+                "hq_tile_side": 512,
+                "hq_overlap_px": 64,
+                "auto_unload_idle": False,
+            },
+        )
+
+        self.assertGreater(len(calls), 1)
+        self.assertEqual(self.engine.last_hq_stats["mode"], "global_then_hr_tiles")
+        self.assertTrue(self.engine.last_hq_stats["enabled"])
+        self.assertEqual(result.size, image.size)
+        self.assertEqual(result.getpixel((10, 10)), image.getpixel((10, 10)))
+        self.assertNotEqual(
+            result.getpixel((image.width // 2, image.height // 2)),
+            image.getpixel((image.width // 2, image.height // 2)),
+        )
+
+    def test_large_masked_edit_restores_native_details_automatically(self):
+        width, height = 1536, 1024
+        y, x = np.indices((height, width))
+        detail = np.stack(
+            (
+                (x * 17 + y * 11) % 256,
+                (x * 7 + y * 23) % 256,
+                (x * 31 + y * 5) % 256,
+            ),
+            axis=-1,
+        ).astype(np.uint8)
+        image = Image.fromarray(detail, mode="RGB")
+        mask = Image.new("L", image.size, 0)
+        mask.paste(255, (160, 128, 1376, 896))
+        settings = {
+            "edit_mode": "standard",
+            "max_edit_side": 768,
+            "hq_tile_side": 512,
+            "hq_overlap_px": 64,
+            "auto_unload_idle": False,
+        }
+
+        estimate = self.engine.estimate_processing_resolution(
+            image=image,
+            mask=mask,
+            settings=settings,
+        )
+        self.assertEqual(estimate["edit_mode"], "global_then_hr_tiles")
+        self.assertFalse(estimate["needs_confirmation"])
+
+        calls = []
+
+        def fake_pipeline(**kwargs):
+            calls.append(kwargs)
+            result = kwargs["img_rgb"].copy()
+            if len(calls) == 1:
+                result = Image.eval(
+                    result, lambda value: min(255, value // 2 + 48)
+                )
+            return result
+
+        self.engine._call_pipeline_adaptively = fake_pipeline
+        result = self.engine.edit_image(
+            image=image,
+            mask=mask,
+            prompt="changer les tons de la zone",
+            settings=settings,
+        )
+
+        self.assertGreater(len(calls), 1)
+        self.assertEqual(result.size, image.size)
+        self.assertEqual(
+            self.engine.last_hq_stats["mode"], "global_then_hr_tiles"
+        )
+        result_array = np.asarray(result)
+        original_array = np.asarray(image)
+        mask_array = np.asarray(mask) > 127
+        self.assertTrue(np.any(result_array[mask_array] != original_array[mask_array]))
+        self.assertGreater(
+            np.abs(
+                result_array[500:700, 400:600].astype(np.int16)
+                - np.asarray(
+                    image.crop((400, 500, 600, 700)), dtype=np.int16
+                )
+            ).mean(),
+            5,
+        )
+        self.assertTrue(
+            np.array_equal(
+                result_array[20:40, 20:40],
+                original_array[20:40, 20:40],
+            )
+        )
 
     def test_hq_blends_mask_boundary_using_configured_feather(self):
         image = Image.new("RGB", (512, 384), (10, 20, 30))
@@ -368,7 +558,7 @@ class HQEditingTests(unittest.TestCase):
         self.assertEqual(result.size, (width, height))
         np.testing.assert_array_equal(np.asarray(result), detail)
 
-    def test_normal_resolution_estimate_reports_original_processing_and_output(self):
+    def test_large_masked_estimate_reports_hr_restoration_and_output(self):
         image = Image.new("RGB", (3840, 2160), (10, 20, 30))
         mask = Image.new("L", image.size, 0)
         mask.paste(255, (100, 100, 3740, 2060))
@@ -381,7 +571,9 @@ class HQEditingTests(unittest.TestCase):
             },
         )
 
-        self.assertTrue(estimate["needs_confirmation"])
+        self.assertEqual(estimate["edit_mode"], "global_then_hr_tiles")
+        self.assertTrue(estimate["vhr_mode"])
+        self.assertFalse(estimate["needs_confirmation"])
         self.assertEqual(estimate["original_size"], [3840, 2160])
         self.assertEqual(estimate["output_size"], [3840, 2160])
         self.assertTrue(any(region["reduced"] for region in estimate["regions"]))
@@ -492,6 +684,25 @@ class HQEditingTests(unittest.TestCase):
         )
         self.assertFalse(estimate["needs_confirmation"])
 
+    def test_global_hr_estimate_reports_capped_global_pass_size(self):
+        image = Image.new("RGB", (3840, 2160), (10, 20, 30))
+        mask = Image.new("L", image.size, 255)
+        estimate = self.engine.estimate_processing_resolution(
+            image=image,
+            mask=mask,
+            settings={
+                "edit_mode": "global_then_hr_tiles",
+                "max_edit_side": 768,
+                "hr_global_max_side": 1536,
+            },
+        )
+        self.assertTrue(estimate["vhr_mode"])
+        self.assertFalse(estimate["needs_confirmation"])
+        self.assertLessEqual(
+            max(estimate["global_processing_size"]), 768
+        )
+        self.assertEqual(estimate["resolution_policy"], "tiles")
+
     def test_normal_resolution_without_reduction_does_not_ask(self):
         image = Image.new("RGB", (640, 400), (10, 20, 30))
         mask = Image.new("L", image.size, 255)
@@ -532,6 +743,44 @@ class HQEditingTests(unittest.TestCase):
         self.assertEqual(result.size, image.size)
         self.assertEqual(len(called), 1)
         self.assertIsNone(self.engine.last_hq_stats)
+
+    def test_standard_masked_edit_preserves_native_pixels_without_downscaling(self):
+        y, x = np.indices((203, 307))
+        detail = np.stack(
+            (
+                (x * 17 + y * 11) % 256,
+                (x * 7 + y * 23) % 256,
+                (x * 31 + y * 5) % 256,
+            ),
+            axis=-1,
+        ).astype(np.uint8)
+        image = Image.fromarray(detail, mode="RGB")
+        mask = Image.new("L", image.size, 0)
+        mask.paste(255, (40, 30, 267, 173))
+        calls = []
+
+        def identity_pipeline(**kwargs):
+            calls.append(kwargs)
+            return kwargs["img_rgb"].copy()
+
+        self.engine._call_pipeline_adaptively = identity_pipeline
+        result = self.engine.edit_image(
+            image=image,
+            mask=mask,
+            prompt="conserver chaque détail",
+            settings={
+                "edit_mode": "standard",
+                "max_edit_side": 768,
+                "auto_unload_idle": False,
+            },
+        )
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["width"] % 16, 0)
+        self.assertEqual(calls[0]["height"] % 16, 0)
+        self.assertGreaterEqual(calls[0]["width"], image.width)
+        self.assertGreaterEqual(calls[0]["height"], image.height)
+        np.testing.assert_array_equal(np.asarray(result), detail)
 
     def test_hq_can_use_configured_1280_model_limit(self):
         image = Image.new("RGB", (1500, 900), (10, 20, 30))
@@ -655,6 +904,404 @@ class HQEditingTests(unittest.TestCase):
 
         self.assertEqual(len(calls), 1)
         self.assertTrue(pipeline.interrupt)
+
+    def test_global_hr_edit_runs_one_global_pass_then_only_active_tiles(self):
+        image = Image.new("RGB", (900, 700), (10, 20, 30))
+        mask = Image.new("L", image.size, 0)
+        mask.paste(255, (100, 100, 270, 270))
+        calls = []
+
+        def fake_pipeline(**kwargs):
+            calls.append(kwargs)
+            output = kwargs["img_rgb"].copy()
+            array = np.asarray(output).copy()
+            if len(calls) == 1:
+                x0 = int(array.shape[1] * 0.15)
+                x1 = int(array.shape[1] * 0.27)
+                y0 = int(array.shape[0] * 0.15)
+                y1 = int(array.shape[0] * 0.27)
+                array[y0:y1, x0:x1] = (190, 160, 40)
+                return Image.fromarray(array, mode="RGB")
+            array[:, :] = (200, 170, 50)
+            return Image.fromarray(array, mode="RGB")
+
+        self.engine._call_pipeline_adaptively = fake_pipeline
+        result = self.engine.edit_image(
+            image=image,
+            mask=mask,
+            prompt="changer une zone",
+            seed=7,
+            settings={
+                "edit_mode": "global_then_hr_tiles",
+                "max_edit_side": 768,
+                "hr_global_max_side": 768,
+                "hq_tile_side": 512,
+                "hq_overlap_px": 96,
+                "hr_diff_threshold": 30,
+                "hr_dilation_px": 12,
+                "hr_feather_px": 10,
+                "hr_tile_min_coverage": 0.002,
+                "auto_unload_idle": False,
+            },
+        )
+
+        stats = self.engine.last_hq_stats
+        self.assertEqual(result.size, image.size)
+        self.assertEqual(stats["mode"], "global_then_hr_tiles")
+        self.assertGreaterEqual(stats["active_tiles"], 1)
+        self.assertLess(stats["active_tiles"], stats["grid_tiles"])
+        self.assertEqual(len(calls), stats["active_tiles"] + 1)
+        np.testing.assert_array_equal(
+            np.asarray(result)[10, 10],
+            np.asarray(image)[10, 10],
+        )
+
+    def test_partial_mask_limits_hr_tiles_even_with_global_output_drift(self):
+        image = Image.new("RGB", (4096, 3072), (20, 30, 40))
+        mask = Image.new("L", image.size, 0)
+        mask.paste(255, (120, 120, 420, 420))
+        calls = []
+
+        def fake_pipeline(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                result = Image.new("RGB", kwargs["img_rgb"].size, (90, 100, 110))
+                result.paste((200, 80, 60), (30, 30, 105, 105))
+                return result
+            return kwargs["img_rgb"].copy()
+
+        self.engine._call_pipeline_adaptively = fake_pipeline
+        result = self.engine.edit_image(
+            image=image,
+            mask=mask,
+            prompt="modifier la zone",
+            settings={
+                "edit_mode": "global_then_hr_tiles",
+                "max_edit_side": 1024,
+                "hq_tile_side": 1024,
+                "hq_overlap_px": 96,
+                "hr_dilation_px": 16,
+                "hr_feather_px": 20,
+                "hr_tile_min_coverage": 0.01,
+            },
+        )
+        stats = self.engine.last_hq_stats
+        self.assertEqual(stats["grid_tiles"], 20)
+        self.assertEqual(stats["active_tiles"], 1)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result.getpixel((3000, 2000)), image.getpixel((3000, 2000)))
+        self.assertNotEqual(result.getpixel((200, 200)), image.getpixel((200, 200)))
+
+    def test_partial_mask_with_only_external_changes_skips_hr_tiles(self):
+        image = Image.new("RGB", (900, 700), (20, 30, 40))
+        mask = Image.new("L", image.size, 0)
+        mask.paste(255, (100, 100, 300, 300))
+        calls = []
+
+        def fake_pipeline(**kwargs):
+            calls.append(kwargs)
+            result = kwargs["img_rgb"].copy()
+            result.paste((220, 100, 80), (500, 300, 700, 500))
+            return result
+
+        self.engine._call_pipeline_adaptively = fake_pipeline
+        result = self.engine.edit_image(
+            image=image,
+            mask=mask,
+            prompt="modifier la zone",
+            settings={
+                "edit_mode": "global_then_hr_tiles",
+                "max_edit_side": 768,
+                "hq_tile_side": 512,
+            },
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(self.engine.last_hq_stats["empty_mask"])
+        np.testing.assert_array_equal(np.asarray(result), np.asarray(image))
+
+    def test_global_hr_without_painted_mask_detects_changes(self):
+        image = Image.new("RGB", (700, 500), (20, 30, 40))
+        mask = Image.new("L", image.size, 0)
+        calls = []
+
+        def fake_pipeline(**kwargs):
+            calls.append(kwargs)
+            result = kwargs["img_rgb"].copy()
+            if len(calls) == 1:
+                result.paste((200, 80, 60), (100, 100, 300, 300))
+            return result
+
+        self.engine._call_pipeline_adaptively = fake_pipeline
+        result = self.engine.edit_image(
+            image=image,
+            mask=mask,
+            prompt="modifier l'image",
+            settings={
+                "edit_mode": "global_then_hr_tiles",
+                "max_edit_side": 768,
+                "hq_tile_side": 512,
+            },
+        )
+        self.assertGreater(len(calls), 1)
+        self.assertFalse(self.engine.last_hq_stats["change_mask"]["limited_to_user_mask"])
+        self.assertNotEqual(result.getpixel((200, 200)), image.getpixel((200, 200)))
+
+    def test_global_hr_empty_change_mask_skips_all_hr_tiles(self):
+        image = Image.new("RGB", (700, 500), (12, 24, 36))
+        mask = Image.new("L", image.size, 255)
+        calls = []
+
+        def identity_pipeline(**kwargs):
+            calls.append(kwargs)
+            return kwargs["img_rgb"].copy()
+
+        self.engine._call_pipeline_adaptively = identity_pipeline
+        result = self.engine.edit_image(
+            image=image,
+            mask=mask,
+            prompt="ne rien changer",
+            settings={
+                "edit_mode": "global_then_hr_tiles",
+                "max_edit_side": 768,
+                "hr_global_max_side": 768,
+                "hq_tile_side": 512,
+                "auto_unload_idle": False,
+            },
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(self.engine.last_hq_stats["empty_mask"])
+        np.testing.assert_array_equal(np.asarray(result), np.asarray(image))
+
+    def test_selective_hr_composite_has_no_tile_boundary_seam(self):
+        width, height = 768, 512
+        y, x = np.indices((height, width))
+        original = Image.fromarray(
+            np.stack(
+                (x % 251, y % 251, (x + y) % 251), axis=-1
+            ).astype(np.uint8),
+            mode="RGB",
+        )
+        edited = original.copy()
+        edited_array = np.asarray(edited).copy()
+        edited_array[:, 330:620] = (
+            (edited_array[:, 330:620].astype(np.int16) + 45) % 256
+        ).astype(np.uint8)
+        edited = Image.fromarray(edited_array, mode="RGB")
+        masks = compute_change_masks(
+            original, edited, diff_threshold=20, dilation_px=0, feather_px=10
+        )
+        self.engine._call_pipeline_adaptively = (
+            lambda **kwargs: kwargs["img_rgb"].copy()
+        )
+
+        result, _regions, stats = run_selective_hr_tiles(
+            self.engine,
+            full_rgb=original,
+            guidance_hr=edited,
+            masks=ChangeMasks(
+                selection=masks.selection,
+                alpha=masks.alpha,
+                raw=masks.raw,
+                stats=masks.stats,
+            ),
+            steps=4,
+            guidance_scale=1.0,
+            seed=1,
+            reference_count=1,
+            tile_side=512,
+            overlap_px=96,
+            tile_min_coverage=0.0,
+        )
+        expected = Image.composite(edited, original, masks.alpha)
+        difference = np.abs(
+            np.asarray(result).astype(np.int16)
+            - np.asarray(expected).astype(np.int16)
+        )
+        self.assertGreaterEqual(stats["active_tiles"], 2)
+        self.assertLessEqual(int(difference.max()), 1)
+        self.assertLessEqual(float(difference[80:430, 410:520].mean()), 1.0)
+
+    def test_hr_details_are_anchored_and_never_repeat_edit_prompt(self):
+        image = Image.new("RGB", (1024, 512), (40, 50, 60))
+        mask = Image.new("L", image.size, 255)
+        calls = []
+
+        def fake_pipeline(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                output = kwargs["img_rgb"].copy()
+                output.paste((140, 150, 160), (150, 100, 650, 400))
+                return output
+            width, height = kwargs["img_rgb"].size
+            y, x = np.indices((height, width))
+            pixels = np.where((x + y) % 2, 210, 50).astype(np.uint8)
+            return Image.fromarray(np.stack((pixels,) * 3, axis=-1), "RGB")
+
+        self.engine._call_pipeline_adaptively = fake_pipeline
+        result = self.engine.edit_image(
+            image=image,
+            mask=mask,
+            prompt="replace the woman with a panda",
+            settings={
+                "edit_mode": "global_then_hr_tiles",
+                "max_edit_side": 768,
+                "hr_global_max_side": 768,
+                "hq_tile_side": 512,
+                "hq_overlap_px": 96,
+                "hr_diff_threshold": 24,
+                "hr_dilation_px": 0,
+                "hr_feather_px": 0,
+                "hr_tile_min_coverage": 0.0,
+                "auto_unload_idle": False,
+            },
+        )
+        self.assertGreater(len(calls), 2)
+        self.assertEqual(calls[0]["prompt"], "replace the woman with a panda")
+        for call in calls[1:]:
+            self.assertNotIn("panda", call["prompt"])
+            self.assertIsNone(call["mask_l"].getbbox())
+        global_input = calls[0]["img_rgb"].resize(image.size, Image.Resampling.LANCZOS)
+        global_output = calls[0]["img_rgb"].copy()
+        global_output.paste((140, 150, 160), (150, 100, 650, 400))
+        global_output = global_output.resize(image.size, Image.Resampling.LANCZOS)
+        masks = compute_change_masks(
+            image, global_output, comparison_reference=global_input,
+            diff_threshold=24, dilation_px=0, feather_px=0,
+        )
+        anchor = Image.composite(global_output, image, masks.alpha)
+        difference = np.abs(
+            np.asarray(result).astype(np.int16)
+            - np.asarray(anchor).astype(np.int16)
+        )
+        # Les détails haute fréquence sont préservés bien au-delà de l'ancien plafond ±12
+        self.assertGreater(int(difference.max()), 40)
+        # Les basses fréquences (teintes et composition) restent ancrées à la passe globale
+        result_low = np.asarray(
+            result.filter(ImageFilter.GaussianBlur(radius=12)), dtype=np.float32
+        )
+        anchor_low = np.asarray(
+            anchor.filter(ImageFilter.GaussianBlur(radius=12)), dtype=np.float32
+        )
+        self.assertLess(
+            float(np.abs(result_low[160:360, 260:780] - anchor_low[160:360, 260:780]).mean()),
+            4.0,
+        )
+
+    def test_merge_fine_details_preserves_crisp_details_and_blocks_large_hallucinations(self):
+        # Ancre floue (transition douce) + sortie HR nette (arête franche)
+        anchor_arr = np.full((128, 128, 3), 120, dtype=np.uint8)
+        anchor = Image.fromarray(anchor_arr, mode="RGB")
+        generated_arr = np.full((128, 128, 3), 120, dtype=np.uint8)
+        # Texture fine haute fréquence (rayures 2 px très contrastées)
+        generated_arr[:, 40:88:2] = 220
+        generated_arr[:, 41:88:2] = 20
+        generated = Image.fromarray(generated_arr, mode="RGB")
+
+        merged = _merge_fine_details(anchor, generated, radius=8.0)
+        merged_arr = np.asarray(merged, dtype=np.int16)
+        # Les détails fins sont transférés avec un vrai contraste (> 60 niveaux)
+        self.assertGreater(int(merged_arr[64, 60, 0] - merged_arr[64, 61, 0]), 60)
+
+        # Hallucination basse fréquence (grand bloc uniforme décalé de +110) rejetée
+        hallucinated = Image.new("RGB", (128, 128), (230, 230, 230))
+        merged_hallucinated = _merge_fine_details(anchor, hallucinated, radius=8.0)
+        np.testing.assert_array_equal(
+            np.asarray(merged_hallucinated),
+            np.asarray(anchor),
+        )
+
+    def test_partial_mask_global_pass_crops_and_upscales_to_mask_resolution(self):
+        width, height = 3072, 2048
+        y, x = np.indices((height, width))
+        # Image originale HR avec texture fine
+        base = np.stack(
+            ((x * 3) % 256, (y * 5) % 256, ((x + y) * 7) % 256), axis=-1
+        ).astype(np.uint8)
+        image = Image.fromarray(base, mode="RGB")
+        mask = Image.new("L", image.size, 0)
+        mask.paste(255, (900, 500, 2100, 1500))
+        calls = []
+
+        def fake_pipeline(**kwargs):
+            calls.append(kwargs)
+            work = kwargs["img_rgb"].copy()
+            if len(calls) == 1:
+                # Passe unique : remplace le centre du masque par une forme unie
+                w, h = work.size
+                work.paste((180, 140, 100), (w // 4, h // 4, 3 * w // 4, 3 * h // 4))
+                return work
+            # Passe tuile HR : synthétise des détails fins haute fréquence
+            arr = np.asarray(work, dtype=np.int16).copy()
+            th, tw = arr.shape[:2]
+            ty, tx = np.indices((th, tw))
+            fine = np.where((tx + ty) % 2 == 0, 55, -55)
+            arr = np.clip(arr + fine[..., None], 0, 255).astype(np.uint8)
+            return Image.fromarray(arr, mode="RGB")
+
+        self.engine._call_pipeline_adaptively = fake_pipeline
+        result = self.engine.edit_image(
+            image=image,
+            mask=mask,
+            prompt="ajouter un panda",
+            settings={
+                "edit_mode": "global_then_hr_tiles",
+                "max_edit_side": 768,
+                "hr_global_max_side": 768,
+                "hq_tile_side": 1024,
+                "hq_overlap_px": 96,
+                "hr_dilation_px": 8,
+                "hr_feather_px": 8,
+                "hr_tile_min_coverage": 0.01,
+                "auto_unload_idle": False,
+            },
+        )
+        stats = self.engine.last_hq_stats
+        # Passe 1 cadrée sur la zone masquée (pas sur toute l'image 3072x2048)
+        self.assertNotEqual(stats["global_crop_box"], [0, 0, width, height])
+        self.assertGreater(stats["global_scale_factor"], 1.5)
+        self.assertGreaterEqual(stats["active_tiles"], 1)
+        # Les détails fins haute fréquence des tuiles HR sont bien présents dans le masque
+        patch = np.asarray(result)[950:1050, 1450:1550, 0].astype(np.int16)
+        local_contrast = float(np.abs(np.diff(patch, axis=1)).mean())
+        self.assertGreater(local_contrast, 40.0)
+        # L'image originale HR hors du masque est strictement intacte
+        np.testing.assert_array_equal(
+            np.asarray(result)[50:150, 50:150],
+            np.asarray(image)[50:150, 50:150],
+        )
+
+    def test_hr_oom_fallback_does_not_repeat_global_edit(self):
+        image = Image.new("RGB", (900, 600), (20, 30, 40))
+        mask = Image.new("L", image.size, 255)
+        calls = []
+
+        def fake_pipeline(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                output = kwargs["img_rgb"].copy()
+                output.paste((180, 160, 140), (100, 100, 350, 300))
+                return output
+            raise RuntimeError("CUDA out of memory")
+
+        self.engine._call_pipeline_adaptively = fake_pipeline
+        result = self.engine.edit_image(
+            image=image,
+            mask=mask,
+            prompt="replace the woman with a panda",
+            settings={
+                "edit_mode": "global_then_hr_tiles",
+                "max_edit_side": 768,
+                "hq_tile_side": 640,
+                "hq_fallback_to_current": True,
+            },
+        )
+        self.assertEqual(result.size, image.size)
+        self.assertTrue(self.engine.last_hq_stats["fallback"])
+        self.assertEqual(self.engine.last_hq_stats["attempts"], [640, 512])
+        self.assertEqual(
+            sum("panda" in call["prompt"] for call in calls), 1
+        )
+        self.assertNotEqual(result.getpixel((200, 200)), image.getpixel((200, 200)))
 
 
 if __name__ == "__main__":
