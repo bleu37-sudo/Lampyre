@@ -26,6 +26,8 @@ from backend.engine import (
     load_config,
     save_config,
 )
+from backend.low_vram.exceptions import ResolutionPolicyRequiredError
+from backend.low_vram.resolution import build_resolution_estimate
 from backend.updater import Updater
 
 BUNDLE_DIR = os.environ.get(
@@ -55,8 +57,8 @@ HF_TOKENS_URL = "https://huggingface.co/settings/tokens"
 
 log_buffer = deque(maxlen=300)
 _log_lock = threading.Lock()
-MAX_REQUEST_BYTES = int(os.environ.get("LAMPYRE_MAX_REQUEST_BYTES", 96 * 1024 * 1024))
-MAX_IMAGE_PIXELS = int(os.environ.get("LAMPYRE_MAX_IMAGE_PIXELS", 40_000_000))
+MAX_REQUEST_BYTES = int(os.environ.get("LAMPYRE_MAX_REQUEST_BYTES", 512 * 1024 * 1024))
+MAX_IMAGE_PIXELS = int(os.environ.get("LAMPYRE_MAX_IMAGE_PIXELS", 64_000_000))
 SESSION_TOKEN = secrets.token_urlsafe(32)
 SESSION_COOKIE = "lampyre_session"
 Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
@@ -99,11 +101,18 @@ class EditRequest(BaseModel):
     seed: int | None = None
     reference_count: int = 1
     settings: dict | None = None
+    resolution_policy: str = "auto"
 
 
 class ResolutionEstimateRequest(BaseModel):
     image_b64: str
     mask_b64: str
+    settings: dict | None = None
+
+
+class ResolutionMetadataRequest(BaseModel):
+    width: int
+    height: int
     settings: dict | None = None
 
 
@@ -145,6 +154,32 @@ def _save_cached_config(cfg: dict):
     with _config_lock:
         save_config(cfg)
         _config_cache = copy.deepcopy(cfg)
+
+
+PLACEMENT_SETTINGS = {
+    "low_vram_enabled",
+    "low_vram_profile",
+    "low_vram_profile_override",
+    "vram_safety_coefficient",
+    "working_vram_mb",
+    "working_vram_percent",
+    "model_vram_budgets",
+    "pinned_memory",
+    "partial_pinning",
+    "smart_pinning",
+    "perc_reserved_mem_max",
+    "block_streaming",
+    "async_prefetch",
+    "prefetch_blocks",
+    "transfer_streams",
+    "record_stream",
+    "quantization_mode",
+    "transformer_quantization",
+    "extra_models_to_quantize",
+    "preserve_sensitive_layers",
+    "lock_dtype",
+    "convert_float_weights_to",
+}
 
 
 def _update_status(msg: str):
@@ -367,6 +402,17 @@ def _parse_form_json(value: str | None) -> dict | None:
     return parsed
 
 
+def _resolution_policy_http_error(exc: ResolutionPolicyRequiredError) -> HTTPException:
+    return HTTPException(
+        status_code=422,
+        detail={
+            "code": "RESOLUTION_POLICY_REQUIRED",
+            "message": "Choisissez une politique de résolution pour cette image.",
+            **exc.estimate,
+        },
+    )
+
+
 @app.get("/")
 def serve_index():
     return FileResponse(
@@ -474,11 +520,27 @@ def restart_after_update():
 @app.post("/api/settings")
 def update_settings(req: SettingsRequest):
     cfg = _get_cached_config()
+    current = {
+        **DEFAULT_SETTINGS,
+        **normalize_settings(cfg.get("settings") or {}),
+    }
     merged = {
         **DEFAULT_SETTINGS,
         **normalize_settings(cfg.get("settings") or {}),
         **normalize_settings(req.settings or {}),
     }
+    changed_placement = {
+        key for key in PLACEMENT_SETTINGS if current[key] != merged[key]
+    }
+    if changed_placement and not req.reload_model:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "MODEL_RELOAD_REQUIRED",
+                "message": "Ces réglages modifient le placement mémoire. Rechargez le modèle.",
+                "changed": sorted(changed_placement),
+            },
+        )
     reload_lock_acquired = False
     if req.reload_model and not _inference_lock.acquire(blocking=False):
         raise HTTPException(
@@ -574,6 +636,8 @@ def edit_image_endpoint(req: EditRequest):
         )
     except HTTPException:
         raise
+    except ResolutionPolicyRequiredError as resolution_exc:
+        raise _resolution_policy_http_error(resolution_exc) from resolution_exc
     except InterruptedError as cancel_exc:
         push_log(f"[API /edit ANNULATION] {cancel_exc}")
         raise HTTPException(status_code=409, detail=str(cancel_exc))
@@ -617,6 +681,7 @@ def _edit_decoded_images(
             seed=req.seed,
             reference_count=req.reference_count,
             settings=merged_settings,
+            resolution_policy=req.resolution_policy,
         )
         _set_status(state="ready")
     finally:
@@ -646,6 +711,7 @@ async def edit_image_multipart_endpoint(
     steps: str = Form(""),
     seed: str = Form(""),
     reference_count: str = Form("1"),
+    resolution_policy: str = Form("auto"),
     settings: str = Form(""),
 ):
     status = _status_snapshot()
@@ -668,6 +734,7 @@ async def edit_image_multipart_endpoint(
             seed=int(seed) if seed else None,
             reference_count=int(reference_count or "1"),
             settings=_parse_form_json(settings),
+            resolution_policy=resolution_policy,
         )
         return await run_in_threadpool(
             _edit_decoded_images,
@@ -676,6 +743,8 @@ async def edit_image_multipart_endpoint(
             request,
             True,
         )
+    except ResolutionPolicyRequiredError as exc:
+        raise _resolution_policy_http_error(exc) from exc
     except HTTPException:
         raise
     except (TypeError, ValueError) as exc:
@@ -715,6 +784,38 @@ def estimate_edit_resolution(req: ResolutionEstimateRequest):
             status_code=500,
             detail=f"{type(exc).__name__}: {exc}",
         )
+
+
+@app.post("/api/edit/estimate-resolution-metadata")
+def estimate_edit_resolution_metadata(req: ResolutionMetadataRequest):
+    try:
+        merged_settings = {
+            **DEFAULT_SETTINGS,
+            **normalize_settings(_get_cached_config().get("settings") or {}),
+            **normalize_settings(req.settings or {}),
+        }
+        if req.width <= 0 or req.height <= 0:
+            raise ValueError("Dimensions d'image invalides.")
+        if req.width * req.height > MAX_IMAGE_PIXELS:
+            raise ValueError(
+                f"Image trop grande ({req.width}×{req.height} ; "
+                f"maximum {MAX_IMAGE_PIXELS} pixels)."
+            )
+        estimate = build_resolution_estimate(
+            req.width,
+            req.height,
+            merged_settings,
+        )
+        return {
+            **estimate,
+            "original_size": [req.width, req.height],
+            "output_size": estimate["resize_proposal"]
+            if estimate["resolution_policy"] == "resize"
+            else [req.width, req.height],
+            "regions": [],
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/edit/estimate-resolution-multipart")

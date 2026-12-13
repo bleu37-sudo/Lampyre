@@ -12,6 +12,7 @@ from huggingface_hub.errors import GatedRepoError, HfHubHTTPError, RepositoryNot
 from PIL import Image
 
 from backend import server
+from backend.low_vram.exceptions import ResolutionPolicyRequiredError
 
 
 def image_b64(size=(2, 2), mode="RGB") -> str:
@@ -175,6 +176,26 @@ class ServerEndpointTests(unittest.TestCase):
             )
         self.assertEqual(response.status_code, 409)
 
+    def test_resolution_policy_required_is_a_structured_422(self):
+        estimate = {
+            "native_work_mp": 1.0,
+            "input_megapixels": 2.07,
+            "resize_proposal": [1360, 768],
+            "resolution_decision_required": True,
+        }
+        with patch.object(
+            server.engine,
+            "edit_image",
+            side_effect=ResolutionPolicyRequiredError(estimate),
+        ):
+            response = self.client.post("/api/edit", json=self.edit_payload())
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(
+            response.json()["detail"]["code"],
+            "RESOLUTION_POLICY_REQUIRED",
+        )
+        self.assertEqual(response.json()["detail"]["resize_proposal"], [1360, 768])
+
     def test_second_edit_returns_409_while_first_holds_gpu_lock(self):
         started = threading.Event()
         release = threading.Event()
@@ -269,6 +290,29 @@ class ServerEndpointTests(unittest.TestCase):
             response = self.client.post("/api/edit", json=self.edit_payload())
         self.assertEqual(response.status_code, 400)
         self.assertIn("trop grande", response.json()["detail"])
+
+    def test_large_image_resolution_metadata_does_not_upload_pixels(self):
+        response = self.client.post(
+            "/api/edit/estimate-resolution-metadata",
+            json={
+                "width": 8640,
+                "height": 5760,
+                "settings": {
+                    "native_work_mp": 1.0,
+                    "resolution_policy": "ask",
+                },
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        estimate = response.json()
+        self.assertTrue(estimate["resolution_decision_required"])
+        self.assertEqual(estimate["original_size"], [8640, 5760])
+        self.assertEqual(estimate["resize_proposal"][0] % 16, 0)
+        self.assertEqual(estimate["resize_proposal"][1] % 16, 0)
+
+    def test_large_image_defaults_cover_8k_and_local_uploads(self):
+        self.assertGreaterEqual(server.MAX_IMAGE_PIXELS, 64_000_000)
+        self.assertGreaterEqual(server.MAX_REQUEST_BYTES, 512 * 1024 * 1024)
 
     def test_status_uses_cached_config_between_saves(self):
         server._config_cache = None

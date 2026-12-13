@@ -18,6 +18,27 @@ Application locale de retouche d'image par masque propulsée par **`briaai/Fibo-
 - ~30 Go d'espace disque libre pour le modèle local
 - Compte [Hugging Face](https://huggingface.co/briaai/Fibo-2.0-edit-turbo) (conditions du modèle acceptées + jeton *Read*)
 
+## Mode Low-VRAM
+
+Le mode standard reste actif par défaut. Dans **Réglages & VRAM**, le
+gestionnaire Low-VRAM peut être activé séparément avec les profils 0 à 5 :
+
+- profil 0 : placement direct, sans streaming, pour une VRAM haute ;
+- profils 1 à 3 : offload groupé et budgets mémoire progressifs ;
+- profil 4 : profil recommandé pour 6 à 8 Go, avec streaming DiT et pinning
+  partiel ;
+- profil 5 : profil secours, préfetch minimal et repli synchrone.
+
+Une image au-delà du seuil de travail (1 MP natif par défaut) demande à l'import
+une décision explicite : réduction alignée sur 16 px ou conservation de la
+résolution en tuiles chevauchantes. Le traitement par tuiles préserve les
+dimensions, mais ne constitue pas une attention globale et peut donc limiter
+la cohérence sémantique sur de grandes distances.
+
+Les changements qui affectent le placement exigent **Appliquer & recharger le
+modèle**. Les budgets, profils, phases, blocs DiT et décisions mémoire sont
+exposés dans le panneau de télémétrie et dans `/api/status`.
+
 ## Installation et lancement
 1. Téléchargez ou clonez ce dépôt.
 2. Double-cliquez sur **`Lancer_Lampyre.bat`**. Si Windows demande une autorisation pour installer Microsoft Visual C++ Redistributable, acceptez-la.
@@ -47,6 +68,8 @@ Prérequis : Python 3.11.
 runtime\python.exe -m unittest discover -s tests -p "test_*.py"
 runtime\python.exe -m ruff check backend launcher.py tests
 runtime\python.exe -m pip check
+runtime\python.exe scripts\check_low_vram.py --cpu
+runtime\python.exe scripts\check_low_vram.py --cuda
 ```
 
 Les versions applicatives testées sont figées dans `constraints.txt`. Les

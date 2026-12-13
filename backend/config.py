@@ -5,6 +5,10 @@ import tempfile
 import threading
 from typing import Any
 
+from backend.low_vram.config import (
+    LOW_VRAM_DEFAULTS,
+    normalize_low_vram_settings,
+)
 
 logger = logging.getLogger("LampyreConfig")
 
@@ -33,6 +37,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "hq_overlap_px": 96,
     "hq_tile_batch_size": 1,
     "hq_fallback_to_current": True,
+    **LOW_VRAM_DEFAULTS,
 }
 
 LEGACY_HQ_SETTINGS = {
@@ -153,6 +158,7 @@ def normalize_settings(settings: dict | None) -> dict[str, Any]:
     ):
         if key in source:
             normalized[key] = _boolean(source[key], key)
+    normalized.update(normalize_low_vram_settings(source))
     return normalized
 
 

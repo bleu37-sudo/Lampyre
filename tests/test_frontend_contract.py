@@ -105,6 +105,61 @@ class FrontendContractTests(unittest.TestCase):
         self.assertIn("const useAlpha = transparentPixels > 0 && opaquePixels > 0;", self.script)
         self.assertIn("#maskCanvas.lasso-mode { cursor: crosshair; }", self.styles)
 
+    def test_resolution_decision_happens_during_every_image_import(self):
+        handle_file = self.script.index("async function handleFile(file)")
+        workspace_commit = self.script.index("versions = [", handle_file)
+        helper = self.script.index("async function prepareImportedImageResolution")
+        estimate = self.script.index(
+            '"/api/edit/estimate-resolution-metadata"', helper
+        )
+        decision = self.script.index("askResolutionMode(estimate)", helper)
+        helper_call = self.script.index("prepareImportedImageResolution(", handle_file)
+        self.assertLess(helper_call, workspace_commit)
+        self.assertLess(estimate, decision)
+        self.assertNotIn("canvasToBlob(probeCanvas)", self.script[helper:decision])
+        self.assertNotIn("sendImageApi(", self.script[helper:decision])
+        for setting_id in (
+            "optNativeWorkMp",
+            "optResolutionPolicy",
+            "optImageLoadTilePolicy",
+        ):
+            self.assertIn(f'id="{setting_id}"', self.html)
+        self.assertIn("documentSourceSize", self.script)
+        self.assertIn("documentWorkSize", self.script)
+        self.assertIn("documentResolutionPolicy", self.script)
+
+    def test_low_vram_settings_and_telemetry_are_fully_exposed(self):
+        for setting_id in (
+            "optLowVramEnabled",
+            "optLowVramProfile",
+            "optWorkingVram",
+            "optVramCoefficient",
+            "optPinnedMemory",
+            "optPinnedPercent",
+            "optQuantization",
+            "optPrefetchBlocks",
+            "optBlockStreaming",
+            "optAsyncPrefetch",
+            "optPreserveSensitive",
+            "optRecordStream",
+        ):
+            self.assertIn(f'id="{setting_id}"', self.html)
+        for telemetry_id in (
+            "telLowVram",
+            "telLowVramBudget",
+            "telLowVramWeights",
+            "telLowVramStreaming",
+            "telLowVramPhase",
+        ):
+            self.assertIn(f'id="{telemetry_id}"', self.html)
+        self.assertIn("low_vram_enabled", self.script)
+        self.assertIn("working_vram_mb", self.script)
+
+    def test_resolution_modal_recommends_tiles_for_partial_edits(self):
+        self.assertIn("Réduire la résolution ?", self.source)
+        self.assertIn("Si vous ne retouchez qu’une partie de l’image", self.source)
+        self.assertIn("traite uniquement les zones utiles", self.source)
+
 
 if __name__ == "__main__":
     unittest.main()

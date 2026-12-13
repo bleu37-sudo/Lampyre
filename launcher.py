@@ -110,6 +110,11 @@ os.environ["LAMPYRE_BUNDLE_DIR"] = APP_ROOT
 if APP_ROOT not in sys.path:
     sys.path.insert(0, APP_ROOT)
 
+from backend.config import load_config
+from backend.low_vram.bootstrap import bootstrap_low_vram
+
+bootstrap_low_vram(load_config().get("settings") or {})
+
 import uvicorn
 from backend.server import app, updater
 

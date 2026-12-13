@@ -117,6 +117,27 @@ class HQGridTests(unittest.TestCase):
         self.assertTrue(capped["auto"])
         self.assertEqual(capped["tile_side"], 768)
 
+    def test_direct_high_vram_model_uses_1024_even_when_cache_leaves_little_free(self):
+        resolved = self.engine._resolve_hq_settings(
+            {"hq_tile_side": 0},
+            model_max_side=1024,
+            free_vram_mb=2594,
+            total_vram_mb=32607,
+            direct_cuda=True,
+        )
+        self.assertEqual(resolved["tile_side"], 1024)
+        self.assertEqual(resolved["selection_basis"], "high-vram-direct")
+
+    def test_low_free_vram_remains_conservative_for_offloaded_model(self):
+        resolved = self.engine._resolve_hq_settings(
+            {"hq_tile_side": 0},
+            model_max_side=1280,
+            free_vram_mb=2594,
+            total_vram_mb=32607,
+            direct_cuda=False,
+        )
+        self.assertEqual(resolved["tile_side"], 512)
+
     def test_manual_tile_is_capped_by_model_configuration(self):
         resolved = self.engine._resolve_hq_settings(
             {"hq_tile_side": 1280},

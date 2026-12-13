@@ -23,6 +23,13 @@ from backend.config import (
 from backend import (
     assistant, cropping, editing, hardware, offload, tiling, tiling_edit
 )
+from backend.low_vram.exceptions import ResolutionPolicyRequiredError
+from backend.low_vram.resolution import (
+    build_resolution_estimate,
+    resolve_resolution_policy,
+)
+from backend.low_vram.manager import LowVRAMManager
+from backend.low_vram.dtypes import select_load_dtype
 try:
     from diffusers.hooks import apply_group_offloading
 except Exception:
@@ -71,6 +78,8 @@ class FiboTurboEngine:
         self.molmo_processor = None
         self.molmo_model_id = None
         self._custom_hooks = []
+        self.low_vram_manager = None
+        self._loaded_low_vram_signature = None
         self._operation_lock = threading.RLock()
         self.loaded_dtype = None
         self.offload_mode = "none"
@@ -78,6 +87,7 @@ class FiboTurboEngine:
         self.last_peak_vram_mb = None
         self.last_edit_region = None
         self.last_hq_stats = None
+        self._last_vae_tiling_decision = None
         self._cancel_event = threading.Event()
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.gpu_name = self._resolve_gpu_name()
@@ -129,7 +139,11 @@ class FiboTurboEngine:
         profile = self._resolve_vram_profile(settings, total_now)
         max_side = self._resolve_max_edit_side(settings, profile)
         hq_settings = self._resolve_hq_settings(
-            settings, max_side, free_now
+            settings,
+            max_side,
+            free_now,
+            total_vram_mb=total_now,
+            direct_cuda=self.offload_mode == "cuda_direct",
         )
 
         components = []
@@ -187,6 +201,11 @@ class FiboTurboEngine:
             "last_edit_region": self.last_edit_region,
             "last_hq_stats": self.last_hq_stats,
             "components": components,
+            "low_vram": (
+                self.low_vram_manager.status()
+                if self.low_vram_manager is not None
+                else {"enabled": False}
+            ),
         }
 
     def request_cancel(self) -> bool:
@@ -205,7 +224,14 @@ class FiboTurboEngine:
         self._operation_lock.release()
 
     @staticmethod
-    def _resolve_hq_settings(settings: dict, model_max_side: int, free_vram_mb: float = 0.0) -> dict:
+    def _resolve_hq_settings(
+        settings: dict,
+        model_max_side: int,
+        free_vram_mb: float = 0.0,
+        *,
+        total_vram_mb: float = 0.0,
+        direct_cuda: bool = False,
+    ) -> dict:
         settings = normalize_settings(settings)
         model_max_side = max(
             MIN_MODEL_SIDE,
@@ -222,7 +248,10 @@ class FiboTurboEngine:
         auto = tile_side <= 0
         if auto:
             tile_side = FiboTurboEngine._auto_hq_tile_side(
-                free_vram_mb, model_max_side
+                free_vram_mb,
+                model_max_side,
+                total_vram_mb=total_vram_mb,
+                direct_cuda=direct_cuda,
             )
         else:
             tile_side = max(
@@ -241,14 +270,27 @@ class FiboTurboEngine:
             ),
             "tile_batch_size": 1,
             "fallback_to_current": bool(settings.get("hq_fallback_to_current", True)),
+            "selection_basis": (
+                "high-vram-direct"
+                if auto and direct_cuda and total_vram_mb >= 23000
+                else "free-vram"
+            ),
         }
 
     @staticmethod
-    def _auto_hq_tile_side(free_vram_mb: float, model_max_side: int) -> int:
+    def _auto_hq_tile_side(
+        free_vram_mb: float,
+        model_max_side: int,
+        *,
+        total_vram_mb: float = 0.0,
+        direct_cuda: bool = False,
+    ) -> int:
         model_max_side = max(
             MIN_MODEL_SIDE,
             (int(model_max_side) // PIXEL_ALIGNMENT) * PIXEL_ALIGNMENT,
         )
+        if direct_cuda and total_vram_mb >= 23000:
+            return min(1024, model_max_side)
         if free_vram_mb <= 0:
             return min(768, model_max_side)
         thresholds = (
@@ -317,6 +359,9 @@ class FiboTurboEngine:
 
     @serialized_operation
     def unload_model(self):
+        if self.low_vram_manager is not None:
+            self.low_vram_manager.close()
+            self.low_vram_manager = None
         self._remove_custom_hooks()
         if getattr(self, "molmo_model", None) is not None:
             self.molmo_model = None
@@ -326,6 +371,7 @@ class FiboTurboEngine:
             self.pipe = None
             self.loaded_dtype = None
             self.offload_mode = "none"
+            self._loaded_low_vram_signature = None
             self.flush_vram("déchargement modèle")
 
     def resolve_token(self, explicit_token: str = "") -> str | None:
@@ -622,9 +668,10 @@ class FiboTurboEngine:
 
     def _call_from_pretrained_with_kwargs(self, pipe_cls, source_id: str, dtype, token: str | None, local_only: bool):
         kwargs = {
-            "dtype": dtype,
             "local_files_only": local_only,
         }
+        if dtype is not None:
+            kwargs["dtype"] = dtype
         if token and not local_only:
             kwargs["token"] = token
 
@@ -682,10 +729,28 @@ class FiboTurboEngine:
             raise RuntimeError(cuda_error)
         total_vram, free_vram = self._query_vram_mb()
         profile = self._resolve_vram_profile(cfg_settings, total_vram)
-        dtype = self._select_cuda_dtype(profile)
+        if cfg_settings.get("low_vram_enabled") and self.device == "cuda":
+            dtype = select_load_dtype(
+                torch,
+                cfg_settings,
+                device=self.device,
+                bf16_supported=bool(self._get_cuda_arch_info().get("bf16_supported")),
+            )
+        else:
+            dtype = self._select_cuda_dtype(profile)
+        low_vram_signature = (
+            bool(cfg_settings.get("low_vram_enabled", False)),
+            str(cfg_settings.get("low_vram_profile", "auto")),
+            str(cfg_settings.get("low_vram_profile_override", "auto")),
+            str(cfg_settings.get("quantization_mode", "none")),
+            str(cfg_settings.get("transformer_quantization", "none")),
+        )
 
         if self.pipe is not None:
-            if self.loaded_dtype == dtype:
+            if (
+                self.loaded_dtype == dtype
+                and self._loaded_low_vram_signature == low_vram_signature
+            ):
                 notify("[MOTEUR] Modèle déjà chargé en mémoire avec la précision optimale.")
                 return
             notify(f"[MOTEUR] Rechargement du modèle ({self.loaded_dtype} -> {dtype})...")
@@ -711,6 +776,20 @@ class FiboTurboEngine:
         token = self.resolve_token(hf_token)
         notify(f"[CHARGEMENT] Instanciation du pipeline diffusers ({dtype})...")
 
+        manager = None
+        if cfg_settings.get("low_vram_enabled"):
+            manager = LowVRAMManager(
+                cfg_settings,
+                torch_module=torch,
+                total_vram_mb=total_vram,
+                free_vram_mb=free_vram,
+                bf16_supported=bool(cuda_arch.get("bf16_supported")),
+                checkpoint_dir=MODELS_DIR,
+                offloader=apply_group_offloading,
+                cancel_check=self._check_cancelled,
+                log_callback=notify,
+            ).prepare()
+
         self.pipe = self._load_pipeline_with_fallback(
             source_id=MODELS_DIR if local_ready else MODEL_ID,
             dtype=dtype,
@@ -719,7 +798,14 @@ class FiboTurboEngine:
             notify=notify,
         )
         self.loaded_dtype = getattr(getattr(self.pipe, "dtype", None), "__name__", None) or dtype
-        self._apply_memory_optimizations(profile=profile, notify=notify)
+        if manager is not None:
+            self._upcast_vae_for_fp16()
+            manager.attach(self.pipe).apply_load_strategy()
+            self.low_vram_manager = manager
+            self.offload_mode = manager.strategy
+        else:
+            self._apply_memory_optimizations(profile=profile, notify=notify)
+        self._loaded_low_vram_signature = low_vram_signature
         self.flush_vram("après chargement")
         notify(f"[PRÊT] Moteur FIBO 2.0 Edit Turbo opérationnel (profil {profile.upper()}, {self.loaded_dtype}).")
 
@@ -817,6 +903,7 @@ class FiboTurboEngine:
             "max_side": max_side,
             "adaptive_max_side": adaptive_max_side,
             "live_free_vram_mb": live_free_mb,
+            "total_vram_mb": total_vram,
         }
 
     @staticmethod
@@ -999,32 +1086,43 @@ class FiboTurboEngine:
 
         with torch.inference_mode():
             self._check_cancelled()
-            try:
-                out = self.pipe(**kwargs)
-            except TypeError as exc:
-                retry_kwargs = dict(kwargs)
-                changed = False
-                if "image" in retry_kwargs and isinstance(retry_kwargs["image"], Image.Image) and "list" in str(exc).lower():
-                    retry_kwargs["image"] = [retry_kwargs["image"]]
-                    changed = True
-                for opt_key in ("width", "height", "fonts"):
-                    if opt_key in retry_kwargs and opt_key in str(exc):
-                        retry_kwargs.pop(opt_key, None)
+            def invoke_pipeline():
+                try:
+                    return self.pipe(**kwargs)
+                except TypeError as exc:
+                    retry_kwargs = dict(kwargs)
+                    changed = False
+                    if (
+                        "image" in retry_kwargs
+                        and isinstance(retry_kwargs["image"], Image.Image)
+                        and "list" in str(exc).lower()
+                    ):
+                        retry_kwargs["image"] = [retry_kwargs["image"]]
                         changed = True
-                if not changed:
-                    raise
-                out = self.pipe(**retry_kwargs)
+                    for opt_key in ("width", "height", "fonts"):
+                        if opt_key in retry_kwargs and opt_key in str(exc):
+                            retry_kwargs.pop(opt_key, None)
+                            changed = True
+                    if not changed:
+                        raise
+                    return self.pipe(**retry_kwargs)
+
+            if self.low_vram_manager is not None:
+                out = self.low_vram_manager.run_pipeline_call(invoke_pipeline)
+            else:
+                out = invoke_pipeline()
             self._check_cancelled()
 
         return self._extract_output_image(out)
 
     @serialized_operation
     def edit_image(
-        self, image: Image.Image, mask: Image.Image, prompt: str = "", steps: int | None = None, seed: int | None = None, reference_count: int = 1, settings: dict | None = None
+        self, image: Image.Image, mask: Image.Image, prompt: str = "", steps: int | None = None, seed: int | None = None, reference_count: int = 1, settings: dict | None = None, resolution_policy: str = "auto"
     ) -> Image.Image:
         try:
             return editing.edit_image(
-                self, image, mask, prompt, steps, seed, reference_count, settings
+                self, image, mask, prompt, steps, seed, reference_count, settings,
+                resolution_policy,
             )
         finally:
             self._cancel_event.clear()
@@ -1055,6 +1153,9 @@ class FiboTurboEngine:
                 "position": [x0, y0],
                 "reduced": reduced,
             })
+        native_resolution = build_resolution_estimate(
+            orig_w, orig_h, merged_settings
+        )
         return {
             "hq_mode": bool(merged_settings.get("hq_mode", False)),
             "needs_confirmation": needs_confirmation
@@ -1063,7 +1164,53 @@ class FiboTurboEngine:
             "output_size": [orig_w, orig_h],
             "max_processing_side": adaptive_max_side,
             "regions": regions,
+            **native_resolution,
         }
+
+    def prepare_edit_resolution(
+        self,
+        image: Image.Image,
+        mask: Image.Image,
+        settings: dict | None,
+        resolution_policy: str = "auto",
+    ) -> tuple[Image.Image, Image.Image, dict, dict]:
+        merged_settings = {
+            **DEFAULT_SETTINGS,
+            **normalize_settings(load_config().get("settings") or {}),
+            **normalize_settings(settings),
+        }
+        effective_policy = resolution_policy
+        if (
+            str(resolution_policy or "auto").strip().lower() == "auto"
+            and bool(merged_settings.get("hq_mode"))
+        ):
+            effective_policy = "tiles"
+        estimate = build_resolution_estimate(
+            image.width,
+            image.height,
+            merged_settings,
+            explicit_policy=effective_policy,
+        )
+        if estimate["resolution_decision_required"]:
+            raise ResolutionPolicyRequiredError(estimate)
+
+        policy = resolve_resolution_policy(merged_settings, effective_policy)
+        if estimate["native_limit_exceeded"] and policy == "resize":
+            width, height = estimate["resize_proposal"]
+            image = image.resize((width, height), Image.Resampling.LANCZOS)
+            mask = mask.convert("L").resize(
+                (width, height), Image.Resampling.NEAREST
+            )
+            estimate["applied_size"] = [width, height]
+        elif policy == "tiles":
+            merged_settings["hq_mode"] = True
+            estimate["applied_size"] = [image.width, image.height]
+        else:
+            estimate["applied_size"] = [image.width, image.height]
+        estimate["applied_policy"] = (
+            policy if estimate["native_limit_exceeded"] else "native"
+        )
+        return image, mask, merged_settings, estimate
 
     def _load_molmo_encoder(self, encoder_choice: str):
         model_id = assistant.model_id(encoder_choice)

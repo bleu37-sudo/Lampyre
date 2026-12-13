@@ -2,6 +2,9 @@ function applySettingsToForm(s) {
       if (!s) return;
       document.getElementById("optPromptEncoder").value = s.prompt_encoder || "qwen3-vl";
       document.getElementById("optVramProfile").value = s.vram_profile || "auto";
+      document.getElementById("optNativeWorkMp").value = s.native_work_mp == null ? 1.0 : s.native_work_mp;
+      document.getElementById("optResolutionPolicy").value = s.resolution_policy || "ask";
+      document.getElementById("optImageLoadTilePolicy").value = s.image_load_tile_policy || "ask";
       document.getElementById("optMaxSide").value = String(s.max_edit_side == null ? 0 : s.max_edit_side);
       document.getElementById("optFullResolution").checked = Boolean(s.hq_mode);
       document.getElementById("optHQTileSide").value = String(s.hq_tile_side == null ? 0 : s.hq_tile_side);
@@ -13,6 +16,18 @@ function applySettingsToForm(s) {
       document.getElementById("optCfg").value = s.guidance_scale == null ? 1.0 : s.guidance_scale;
       document.getElementById("optSeed").value = s.seed == null ? "" : s.seed;
       document.getElementById("optAutoUnload").checked = Boolean(s.auto_unload_idle);
+      document.getElementById("optLowVramEnabled").checked = Boolean(s.low_vram_enabled);
+      document.getElementById("optLowVramProfile").value = s.low_vram_profile || "auto";
+      document.getElementById("optWorkingVram").value = s.working_vram_mb == null ? 1536 : s.working_vram_mb;
+      document.getElementById("optVramCoefficient").value = s.vram_safety_coefficient == null ? 0.85 : s.vram_safety_coefficient;
+      document.getElementById("optPinnedMemory").value = s.pinned_memory || "partial";
+      document.getElementById("optPinnedPercent").value = Math.round((s.perc_reserved_mem_max == null ? 0.4 : s.perc_reserved_mem_max) * 100);
+      document.getElementById("optQuantization").value = s.transformer_quantization || "none";
+      document.getElementById("optPrefetchBlocks").value = s.prefetch_blocks == null ? 1 : s.prefetch_blocks;
+      document.getElementById("optBlockStreaming").checked = s.block_streaming !== false;
+      document.getElementById("optAsyncPrefetch").checked = s.async_prefetch !== false;
+      document.getElementById("optPreserveSensitive").checked = s.preserve_sensitive_layers !== false;
+      document.getElementById("optRecordStream").checked = Boolean(s.record_stream);
     }
 
     function readSettingsFromForm() {
@@ -20,6 +35,9 @@ function applySettingsToForm(s) {
       return {
         prompt_encoder: document.getElementById("optPromptEncoder").value,
         vram_profile: document.getElementById("optVramProfile").value,
+        native_work_mp: Number(document.getElementById("optNativeWorkMp").value || 1.0),
+        resolution_policy: document.getElementById("optResolutionPolicy").value,
+        image_load_tile_policy: document.getElementById("optImageLoadTilePolicy").value,
         max_edit_side: Number(document.getElementById("optMaxSide").value || 0),
         hq_mode: document.getElementById("optFullResolution").checked,
         hq_tile_side: Number(document.getElementById("optHQTileSide").value || 0),
@@ -32,6 +50,22 @@ function applySettingsToForm(s) {
         guidance_scale: Number(document.getElementById("optCfg").value || 1.0),
         seed: seedRaw === "" ? null : Number(seedRaw),
         auto_unload_idle: document.getElementById("optAutoUnload").checked,
+        low_vram_enabled: document.getElementById("optLowVramEnabled").checked,
+        low_vram_profile: document.getElementById("optLowVramProfile").value,
+        low_vram_profile_override: "auto",
+        working_vram_mb: Number(document.getElementById("optWorkingVram").value || 0),
+        vram_safety_coefficient: Number(document.getElementById("optVramCoefficient").value || 0.85),
+        pinned_memory: document.getElementById("optPinnedMemory").value,
+        partial_pinning: document.getElementById("optPinnedMemory").value === "partial",
+        smart_pinning: true,
+        perc_reserved_mem_max: Number(document.getElementById("optPinnedPercent").value || 40) / 100,
+        transformer_quantization: document.getElementById("optQuantization").value,
+        quantization_mode: "none",
+        prefetch_blocks: Number(document.getElementById("optPrefetchBlocks").value || 0),
+        block_streaming: document.getElementById("optBlockStreaming").checked,
+        async_prefetch: document.getElementById("optAsyncPrefetch").checked,
+        preserve_sensitive_layers: document.getElementById("optPreserveSensitive").checked,
+        record_stream: document.getElementById("optRecordStream").checked,
       };
     }
 
@@ -82,6 +116,25 @@ function applySettingsToForm(s) {
         t.last_inference_ms != null ? `${(t.last_inference_ms / 1000).toFixed(1)} s` : "--";
       document.getElementById("telPeakVram").textContent =
         t.last_peak_vram_mb != null ? `${t.last_peak_vram_mb} ${tr("MB", "Mo")}` : "--";
+
+      const lowVram = t.low_vram || { enabled: false };
+      document.getElementById("telLowVram").textContent = lowVram.enabled
+        ? `${lowVram.profile?.index ?? "--"} — ${lowVram.profile?.name || "--"}`
+        : tr("No", "Non");
+      const budget = lowVram.budget || {};
+      document.getElementById("telLowVramBudget").textContent = lowVram.enabled
+        ? `${budget.safe_vram_mb ?? "--"} / ${budget.working_vram_mb ?? "--"} Mo`
+        : "--";
+      const stream = lowVram.block_streaming || {};
+      document.getElementById("telLowVramWeights").textContent = lowVram.enabled
+        ? `${budget.weight_budget_mb ?? "--"} / ${(stream.pinned_ram_mb ?? 0).toFixed(1)} Mo`
+        : "--";
+      document.getElementById("telLowVramStreaming").textContent = lowVram.enabled
+        ? `${stream.active ? tr("Active", "Actif") : lowVram.strategy} / ${stream.blocks ?? 0} blocs`
+        : "--";
+      document.getElementById("telLowVramPhase").textContent = lowVram.latest_memory
+        ? `${lowVram.latest_memory.phase} • ${lowVram.latest_memory.detail}`
+        : (lowVram.current_phase || "--");
 
       const compEl = document.getElementById("telComponents");
       if (Array.isArray(t.components) && t.components.length > 0) {

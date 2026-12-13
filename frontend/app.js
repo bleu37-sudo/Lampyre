@@ -57,6 +57,9 @@
     let activeDialog = null;
     let focusBeforeDialog = null;
     let historyCaptureSequence = 0;
+    let documentResolutionPolicy = "native";
+    let documentSourceSize = null;
+    let documentWorkSize = null;
 
     function showToast(msg, type = "info") {
       const container = document.getElementById("toastContainer");
@@ -710,6 +713,9 @@
       historyStack.length = 0;
       redoStack.length = 0;
       currentFileBaseName = "Lampyre";
+      documentResolutionPolicy = "native";
+      documentSourceSize = null;
+      documentWorkSize = null;
       imgCanvas.width = maskCanvas.width = 0;
       imgCanvas.height = maskCanvas.height = 0;
       document.getElementById("compareOverlay").style.display = "none";
@@ -834,17 +840,25 @@
       try {
         const img = await loadImage(sourceUrl);
         if (generation !== importGeneration) return;
+          const resolution = await prepareImportedImageResolution(
+            img, readSettingsFromForm()
+          );
+          if (!resolution) return;
+          const [workWidth, workHeight] = resolution.workSize;
+          documentResolutionPolicy = resolution.policy;
+          documentSourceSize = resolution.sourceSize;
+          documentWorkSize = resolution.workSize;
           versions.forEach(revokeVersionAsset);
           historyStack.concat(redoStack).forEach(releaseSnapshot);
           historyStack.length = 0;
           redoStack.length = 0;
           currentFileBaseName = candidateBaseName;
-          configureBrushSizeForImage(img.width, img.height);
-          imgCanvas.width = maskCanvas.width = img.width;
-          imgCanvas.height = maskCanvas.height = img.height;
-          imgCtx.clearRect(0, 0, img.width, img.height);
-          imgCtx.drawImage(img, 0, 0);
-          maskCtx.clearRect(0, 0, img.width, img.height);
+          configureBrushSizeForImage(workWidth, workHeight);
+          imgCanvas.width = maskCanvas.width = workWidth;
+          imgCanvas.height = maskCanvas.height = workHeight;
+          imgCtx.clearRect(0, 0, workWidth, workHeight);
+          imgCtx.drawImage(img, 0, 0, workWidth, workHeight);
+          maskCtx.clearRect(0, 0, workWidth, workHeight);
 
           const originalBlob = await canvasToBlob(imgCanvas);
           if (generation !== importGeneration) return;
@@ -878,7 +892,10 @@
           renderVersionsPanel();
           toggleVersionsPanel(true);
           updateActionButtons();
-          showToast(tr(`Photo loaded (${img.width}×${img.height} px)`, `Photo chargée (${img.width}×${img.height} px)`), "ok");
+          showToast(tr(
+            `Photo loaded (${workWidth}×${workHeight} px)`,
+            `Photo chargée (${workWidth}×${workHeight} px)`
+          ), "ok");
       } catch (error) {
         if (generation === importGeneration) showToast(error.message, "err");
       } finally {
@@ -1139,15 +1156,15 @@
       if (resolutionDecisionResolve) resolutionDecisionResolve("cancel");
       const formatSize = (size) => `${size[0]} × ${size[1]} px`;
       const formatRegions = (key) =>
-        estimate.regions.map((region) => formatSize(region[key])).join(" • ");
+        (estimate.regions || []).map((region) => formatSize(region[key])).join(" • ");
       document.getElementById("resolutionOriginal").textContent =
-        formatSize(estimate.original_size);
+        formatSize(estimate.original_size || [0, 0]);
       document.getElementById("resolutionNative").textContent =
-        formatRegions("native_size");
+        formatRegions("native_size") || formatSize(estimate.resize_proposal || [0, 0]);
       document.getElementById("resolutionProcessing").textContent =
-        formatRegions("processing_size");
+        formatRegions("processing_size") || formatSize(estimate.resize_proposal || [0, 0]);
       document.getElementById("resolutionOutput").textContent =
-        formatSize(estimate.output_size);
+        formatSize(estimate.output_size || estimate.resize_proposal || [0, 0]);
       const modal = document.getElementById("resolutionModal");
       modal.classList.add("open");
       openDialog(modal);
@@ -1197,7 +1214,10 @@
           canvasToBlob(imgCanvas),
           canvasToBlob(createBinaryMaskCanvas()),
         ]);
-        if (!s.hq_mode) {
+        if (documentResolutionPolicy === "tiles") {
+          s.hq_mode = true;
+        }
+        if (!s.hq_mode && documentResolutionPolicy === "native") {
           const estimate = await sendImageApi(
             "/api/edit/estimate-resolution",
             imageBlob,
@@ -1243,6 +1263,9 @@
           seed: s.seed,
           reference_count: referenceCount,
           settings: s,
+          resolution_policy: documentResolutionPolicy === "native"
+            ? "auto"
+            : documentResolutionPolicy,
         };
 
         const data = await sendImageApi("/api/edit", imageBlob, maskBlob, payload);

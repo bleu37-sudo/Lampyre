@@ -21,9 +21,22 @@ def edit_image(
     seed: int | None = None,
     reference_count: int = 1,
     settings: dict | None = None,
+    resolution_policy: str = "auto",
 ) -> Image.Image:
     t0 = time.perf_counter()
     engine._check_cancelled()
+    image, mask, settings, resolution = engine.prepare_edit_resolution(
+        image=image,
+        mask=mask,
+        settings=settings,
+        resolution_policy=resolution_policy,
+    )
+    engine.emit_log(
+        "[RÉSOLUTION] "
+        f"politique={resolution['applied_policy']} | "
+        f"source={int(resolution.get('input_megapixels', 0) * 1_000_000)} px | "
+        f"travail={resolution['applied_size'][0]}x{resolution['applied_size'][1]}"
+    )
     engine.last_hq_stats = None
     plan = engine._resolve_processing_plan(image=image, mask=mask, settings=settings)
     engine._check_cancelled()
@@ -76,6 +89,8 @@ def edit_image(
             merged_settings,
             model_max_side=max_side,
             free_vram_mb=live_free_mb,
+            total_vram_mb=plan.get("total_vram_mb", 0.0),
+            direct_cuda=engine.offload_mode == "cuda_direct",
         )
         requested_tile_side = hq["tile_side"]
         first_tile_side = requested_tile_side
@@ -84,7 +99,8 @@ def edit_image(
             "[HQ VRAM] "
             f"Taille {'automatique' if hq['auto'] else 'configurée'}="
             f"{requested_tile_side}px | plafond modèle={hq['model_max_side']}px "
-            f"| VRAM libre={live_free_mb:.0f} Mo"
+            f"| VRAM libre={live_free_mb:.0f} Mo "
+            f"| stratégie={hq['selection_basis']}"
         )
         attempts = []
         last_oom = None
@@ -144,6 +160,9 @@ def edit_image(
             except Exception as exc:
                 if not engine._is_cuda_oom(exc):
                     raise
+                manager = getattr(engine, "low_vram_manager", None)
+                if manager is not None:
+                    manager.downgrade_after_oom(exc)
                 last_oom = exc
                 attempts.append(candidate_side)
                 if engine.device == "cuda" and torch.cuda.is_available():

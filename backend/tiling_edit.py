@@ -1,8 +1,11 @@
 import gc
+from contextlib import nullcontext
 
 import numpy as np
 import torch
 from PIL import Image
+
+from backend.low_vram.tiling_adapter import apply_vae_tiling, decide_vae_tiling
 
 
 def run_full_resolution_edit(
@@ -80,6 +83,23 @@ def run_full_resolution_edit(
             img_in, mask_in = engine._pad_tile_for_gpu(
                 work_img, work_mask, gpu_w, gpu_h
             )
+            manager = getattr(engine, "low_vram_manager", None)
+            if manager is not None:
+                decision = decide_vae_tiling(
+                    gpu_w,
+                    gpu_h,
+                    profile=manager.profile.index,
+                    free_vram_mb=engine._query_vram_mb()[1],
+                    previous=engine._last_vae_tiling_decision,
+                )
+                if decision.changed:
+                    apply_vae_tiling(getattr(engine.pipe, "vae", None), decision)
+                    engine.emit_log(
+                        f"[LowVRAM VAE] Tiling "
+                        f"{'activé' if decision.enabled else 'désactivé'} "
+                        f": {decision.reason}."
+                    )
+                engine._last_vae_tiling_decision = decision
 
             if hasattr(engine.pipe, "text_encoder_image_size"):
                 engine.pipe.text_encoder_image_size = min(
@@ -97,17 +117,23 @@ def run_full_resolution_edit(
                 f"{gpu_w}x{gpu_h} @ ({tx0},{ty0}) native {native_w}x{native_h} | "
                 f"seed={tile_seed if tile_seed is not None else 'aléatoire'}"
             )
-            raw_out = engine._call_pipeline_adaptively(
-                prompt=prompt,
-                img_rgb=img_in,
-                mask_l=mask_in,
-                steps=steps,
-                guidance_scale=guidance_scale,
-                width=gpu_w,
-                height=gpu_h,
-                generator=generator,
-                reference_count=effective_reference_count,
+            phase_context = (
+                manager.phase("tile_step")
+                if manager is not None
+                else nullcontext()
             )
+            with phase_context:
+                raw_out = engine._call_pipeline_adaptively(
+                    prompt=prompt,
+                    img_rgb=img_in,
+                    mask_l=mask_in,
+                    steps=steps,
+                    guidance_scale=guidance_scale,
+                    width=gpu_w,
+                    height=gpu_h,
+                    generator=generator,
+                    reference_count=effective_reference_count,
+                )
             engine._check_cancelled()
             raw_out_rgb = raw_out.convert("RGB")
             if raw_out_rgb.size != (gpu_w, gpu_h):
@@ -202,6 +228,7 @@ def run_full_resolution_edit(
 
     if processed_tiles == 0:
         raise ValueError("Aucune tuile active n'a pu être construite pour cette retouche.")
+    engine._check_cancelled()
 
     stats = {
         "enabled": True,

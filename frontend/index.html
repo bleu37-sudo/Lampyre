@@ -86,15 +86,15 @@
 
   <div id="resolutionModal" aria-modal="true" role="dialog" aria-labelledby="resolutionModalTitle">
     <div class="update-card">
-      <h3 id="resolutionModalTitle">La résolution de travail sera réduite</h3>
-      <p>Le mode normal réduit la zone envoyée au modèle pour préserver la VRAM. Choisissez la stratégie avant de lancer la retouche.</p>
+      <h3 id="resolutionModalTitle">Réduire la résolution ?</h3>
+      <p>Cette image dépasse le seuil de travail natif. Choisissez comment Lampyre doit la préparer avant la retouche.</p>
       <div class="resolution-summary">
         <div class="resolution-summary-row"><span class="kv-label">Image originale</span><strong id="resolutionOriginal">--</strong></div>
         <div class="resolution-summary-row"><span class="kv-label">Zones natives</span><strong id="resolutionNative">--</strong></div>
         <div class="resolution-summary-row"><span class="kv-label">Résolution envoyée en mode normal</span><strong id="resolutionProcessing">--</strong></div>
         <div class="resolution-summary-row"><span class="kv-label">Résolution finale conservée</span><strong id="resolutionOutput">--</strong></div>
       </div>
-      <p style="color:var(--warn);">Le mode Tuiles conserve les dimensions originales pendant le traitement, mais prend davantage de temps.</p>
+      <p style="color:var(--warn);">Si vous ne retouchez qu’une partie de l’image, préférez le mode Tuiles : il conserve la résolution originale et traite uniquement les zones utiles, mais prend davantage de temps.</p>
       <div class="resolution-actions">
         <button class="secondary" data-action="chooseResolutionMode" data-args='["cancel"]'>Annuler</button>
         <button class="secondary" data-action="chooseResolutionMode" data-args='["reduce"]'>Réduire la résolution<br /><small>plus rapide</small></button>
@@ -306,6 +306,11 @@
         <div class="kv-row"><span class="kv-label">Dernière zone</span><span class="kv-val" id="telRegion">--</span></div>
         <div class="kv-row"><span class="kv-label">Dernier rendu</span><span class="kv-val" id="telTime">--</span></div>
         <div class="kv-row"><span class="kv-label">Pic VRAM (rendu)</span><span class="kv-val" id="telPeakVram">--</span></div>
+        <div class="kv-row"><span class="kv-label">Low-VRAM actif</span><span class="kv-val" id="telLowVram">Non</span></div>
+        <div class="kv-row"><span class="kv-label">Budget sûr / working</span><span class="kv-val" id="telLowVramBudget">--</span></div>
+        <div class="kv-row"><span class="kv-label">Budget poids / pinning</span><span class="kv-val" id="telLowVramWeights">--</span></div>
+        <div class="kv-row"><span class="kv-label">Streaming / blocs DiT</span><span class="kv-val" id="telLowVramStreaming">--</span></div>
+        <div class="kv-row"><span class="kv-label">Dernière phase</span><span class="kv-val" id="telLowVramPhase">--</span></div>
 
         <div class="vram-bar-bg">
           <div class="vram-bar-fill" id="vramBarFill"></div>
@@ -333,6 +338,34 @@
       <div class="panel-box">
         <h4>Optimisation VRAM &amp; Crop</h4>
 
+        <label class="checkbox-row">
+          <input type="checkbox" id="optLowVramEnabled" />
+          <span>Activer le gestionnaire Low-VRAM modulaire</span>
+        </label>
+
+        <div class="field-group">
+          <label for="optLowVramProfile">Profil Low-VRAM</label>
+          <select id="optLowVramProfile">
+            <option value="auto">Automatique</option>
+            <option value="0">0 — haute VRAM, sans streaming</option>
+            <option value="1">1 — haute performance</option>
+            <option value="2">2 — équilibré</option>
+            <option value="3">3 — économique</option>
+            <option value="4">4 — recommandé 6 à 8 Go</option>
+            <option value="5">5 — secours</option>
+          </select>
+        </div>
+
+        <div class="field-group">
+          <label for="optWorkingVram">workingVRAM prioritaire (Mo)</label>
+          <input type="number" id="optWorkingVram" min="0" max="32768" step="128" value="1536" />
+        </div>
+
+        <div class="field-group">
+          <label for="optVramCoefficient">Coefficient de sécurité VRAM</label>
+          <input type="number" id="optVramCoefficient" min="0.5" max="0.98" step="0.01" value="0.85" />
+        </div>
+
         <div class="field-group">
           <label for="optPromptEncoder">Modèle d'encodage des prompts</label>
           <select id="optPromptEncoder">
@@ -349,6 +382,29 @@
             <option value="6gb">6 Go VRAM (FP16 + Group Offload 2 blocs + Crop 768px)</option>
             <option value="8gb">8 Go VRAM (FP16 + Group Offload 4 blocs + Crop 768px)</option>
             <option value="high">12 Go+ VRAM (Group Offload 6 blocs / CUDA direct >=24Go)</option>
+          </select>
+        </div>
+
+        <div class="field-group">
+          <label for="optNativeWorkMp">Seuil de travail natif (mégapixels)</label>
+          <input type="number" id="optNativeWorkMp" min="0.1" max="32" step="0.1" value="1.0" />
+        </div>
+
+        <div class="field-group">
+          <label for="optResolutionPolicy">Politique de chargement des grandes images</label>
+          <select id="optResolutionPolicy">
+            <option value="ask">Demander</option>
+            <option value="resize">Réduire automatiquement</option>
+            <option value="tiles">Conserver la résolution et utiliser les tuiles</option>
+          </select>
+        </div>
+
+        <div class="field-group">
+          <label for="optImageLoadTilePolicy">Politique tuiles au chargement</label>
+          <select id="optImageLoadTilePolicy">
+            <option value="ask">Demander</option>
+            <option value="resize">Réduire</option>
+            <option value="tiles">Tuiles</option>
           </select>
         </div>
 
@@ -394,6 +450,51 @@
           <input type="checkbox" id="optHQFallback" />
           <span>Revenir au mode actuel si toutes les tailles de tuile échouent</span>
         </label>
+
+        <details>
+          <summary>Options Low-VRAM avancées</summary>
+          <div class="field-group">
+            <label for="optPinnedMemory">Mémoire hôte pinnée</label>
+            <select id="optPinnedMemory">
+              <option value="off">Désactivée</option>
+              <option value="dynamic">Dynamique</option>
+              <option value="partial">Partielle</option>
+              <option value="full">Complète dans la limite</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="optPinnedPercent">RAM pinnable maximale (%)</label>
+            <input type="number" id="optPinnedPercent" min="5" max="80" step="5" value="40" />
+          </div>
+          <div class="field-group">
+            <label for="optQuantization">Quantification transformer</label>
+            <select id="optQuantization">
+              <option value="none">Aucune</option>
+              <option value="auto">Auto / checkpoint existant</option>
+              <option value="qint8">QINT8 à la volée</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="optPrefetchBlocks">Blocs préchargés</label>
+            <input type="number" id="optPrefetchBlocks" min="0" max="8" step="1" value="1" />
+          </div>
+          <label class="checkbox-row">
+            <input type="checkbox" id="optBlockStreaming" />
+            <span>Streaming des blocs DiT</span>
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" id="optAsyncPrefetch" />
+            <span>Préchargement asynchrone</span>
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" id="optPreserveSensitive" />
+            <span>Préserver les couches sensibles</span>
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" id="optRecordStream" />
+            <span>record_stream (diagnostic avancé)</span>
+          </label>
+        </details>
 
         <div class="field-group">
           <label for="optCropPadding">Marge autour du masque (px)</label>

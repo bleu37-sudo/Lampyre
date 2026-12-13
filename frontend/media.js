@@ -36,4 +36,31 @@ function dataUrlToBlob(dataUrl) {
       });
     }
 
+    async function prepareImportedImageResolution(image, settings) {
+      const estimate = await api("/api/edit/estimate-resolution-metadata", {
+        method: "POST",
+        body: {
+          width: image.width,
+          height: image.height,
+          settings,
+        },
+      });
+      let policy = estimate.resolution_policy || "ask";
+      if (estimate.resolution_decision_required) {
+        policy = await askResolutionMode(estimate);
+        if (policy === "cancel") return null;
+        if (policy === "reduce") policy = "resize";
+        if (policy === "hq") policy = "tiles";
+      }
+      const workSize = estimate.native_limit_exceeded && policy === "resize"
+        ? estimate.resize_proposal
+        : [image.width, image.height];
+      return {
+        estimate,
+        policy: estimate.native_limit_exceeded ? policy : "native",
+        sourceSize: [image.width, image.height],
+        workSize,
+      };
+    }
+
 
