@@ -50,6 +50,14 @@ function pruneHistoryBudget() {
           loadImage(entry.maskUrl),
         ]);
         if (generation !== restoreGeneration) return;
+        if (imgCanvas.width !== image.width || imgCanvas.height !== image.height) {
+          imgCanvas.width = image.width;
+          imgCanvas.height = image.height;
+          maskCanvas.width = image.width;
+          maskCanvas.height = image.height;
+          configureBrushSizeForImage(image.width, image.height);
+          applyZoom();
+        }
         imgCtx.clearRect(0, 0, imgCanvas.width, imgCanvas.height);
         imgCtx.drawImage(image, 0, 0, imgCanvas.width, imgCanvas.height);
         maskCtx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);

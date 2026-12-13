@@ -69,6 +69,7 @@ class LowVRAMManager:
         offloader: Callable[..., Any] | None = None,
         cancel_check: Callable[[], None] | None = None,
         log_callback: Callable[[str], None] | None = None,
+        require_text_encoder: bool = True,
     ):
         self.settings = dict(settings)
         self.torch = torch_module
@@ -84,6 +85,7 @@ class LowVRAMManager:
         self.offloader = offloader
         self.cancel_check = cancel_check
         self.log_callback = log_callback
+        self.require_text_encoder = bool(require_text_encoder)
         self.pipe = None
         self.registry: ModelRegistry | None = None
         self.profile: MemoryProfile | None = None
@@ -164,7 +166,9 @@ class LowVRAMManager:
             transformer = getattr(pipe, "transformer", None)
             restored = restore_sensitive_float32(transformer, self.torch)
             self.quantization_status["sensitive_layers_restored"] = restored
-        self.registry = ModelRegistry(pipe).discover()
+        self.registry = ModelRegistry(
+            pipe, require_text_encoder=self.require_text_encoder
+        ).discover()
         self.placement = build_placement_plan(
             self.registry,
             self.profile,
@@ -226,10 +230,19 @@ class LowVRAMManager:
                     "transformer.noise_refiner",
                     "transformer.perceiver",
                     "transformer.final_layer",
+                    "transformer.visual_embeddings",
+                    "transformer.visual_rope_embeddings",
+                    "transformer.out_layer",
                 ):
                     registration = self.registry.registrations.get(registration_name)
                     if registration is not None:
                         registration.module.to(cuda)
+                if hasattr(transformer, "buffers"):
+                    try:
+                        for buf in transformer.buffers(recurse=False):
+                            buf.data = buf.data.to(cuda)
+                    except TypeError:
+                        pass
                 blocks = self.registry.transformer_blocks
                 self.block_streamer = CudaBlockStreamer(
                     blocks,

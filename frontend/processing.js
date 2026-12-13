@@ -264,3 +264,164 @@
         btn.textContent = language === "en" ? "Request cancellation" : "Demander l'annulation";
       }
     }
+
+    async function sendSingleImageApi(path, imageBlob, fields) {
+      if (imageTransport === "multipart") {
+        const form = new FormData();
+        form.append("image", imageBlob, "image.png");
+        Object.entries(fields || {}).forEach(([key, value]) => {
+          form.append(key, typeof value === "object" && value !== null ? JSON.stringify(value) : String(value == null ? "" : value));
+        });
+        return api(`${path}-multipart`, { method: "POST", body: form });
+      }
+      const imageData = await blobToDataUrl(imageBlob);
+      return api(path, {
+        method: "POST",
+        body: { ...fields, image_b64: imageData },
+      });
+    }
+
+    function updateUpscaleSelection() {
+      const slider = document.getElementById("upscaleFactorSlider");
+      const rawFactor = Number(slider.value);
+      const factor = rawFactor >= 3 ? 4 : 2;
+      slider.value = String(factor);
+      const currentW = imgCanvas.width || 0;
+      const currentH = imgCanvas.height || 0;
+      const targetW = currentW * factor;
+      const targetH = currentH * factor;
+      document.getElementById("upscaleFactorLabel").textContent = `×${factor}`;
+      document.getElementById("upscaleCurrentSize").textContent =
+        `${currentW} × ${currentH} px (${formatMegapixels(currentW * currentH)})`;
+      document.getElementById("upscaleTargetSize").textContent =
+        `${targetW} × ${targetH} px (${formatMegapixels(targetW * targetH)})`;
+    }
+
+    function openUpscaleModal() {
+      if (!imageLoaded || isProcessing) return;
+      const slider = document.getElementById("upscaleFactorSlider");
+      slider.value = "2";
+      updateUpscaleSelection();
+      const modal = document.getElementById("upscaleModal");
+      modal.classList.add("open");
+      openDialog(modal);
+    }
+
+    function closeUpscaleModal() {
+      closeDialog(document.getElementById("upscaleModal"));
+    }
+
+    function confirmUpscaleImage() {
+      if (!imageLoaded || isProcessing) return;
+      const slider = document.getElementById("upscaleFactorSlider");
+      const factor = Number(slider.value) >= 3 ? 4 : 2;
+      closeUpscaleModal();
+      runUpscale(factor);
+    }
+
+    async function runUpscale(scaleFactor) {
+      if (!imageLoaded || isProcessing) return;
+      const factor = Number(scaleFactor) === 4 ? 4 : 2;
+      const s = readSettingsFromForm();
+      if (compareActive) toggleCompare(false);
+
+      editCancellationRequested = false;
+      document.getElementById("procLog").textContent = tr(
+        `Preparing ×${factor} upscale with Kandinsky ImageSR...`,
+        `Préparation de l'agrandissement ×${factor} avec Kandinsky ImageSR...`
+      );
+      document.getElementById("cancelHQBtn").style.display = "inline-flex";
+      setProcessingState(
+        true,
+        tr(
+          `Upscaling ×${factor} (Kandinsky ImageSR)...`,
+          `Agrandissement ×${factor} (Kandinsky ImageSR)...`
+        )
+      );
+
+      try {
+        const imageBlob = await canvasToBlob(imgCanvas);
+        const data = await sendSingleImageApi("/api/upscale", imageBlob, {
+          scale_factor: factor,
+          settings: s,
+        });
+
+        if (data && !(data instanceof Blob) && data.telemetry) {
+          renderTelemetry(data.telemetry);
+        }
+        if (compareActive) toggleCompare(false);
+
+        const resultBlob = data instanceof Blob
+          ? data
+          : data.result_b64
+            ? dataUrlToBlob(data.result_b64)
+            : null;
+        if (!resultBlob || !resultBlob.type.startsWith("image/")) {
+          throw new Error(tr("The server did not return a valid PNG image.", "Le serveur n'a pas renvoyé une image PNG valide."));
+        }
+
+        const resultUrl = URL.createObjectURL(resultBlob);
+        let outWidth = 0;
+        let outHeight = 0;
+        try {
+          const outImg = await loadImage(resultUrl);
+          outWidth = outImg.width;
+          outHeight = outImg.height;
+          imgCanvas.width = outWidth;
+          imgCanvas.height = outHeight;
+          maskCanvas.width = outWidth;
+          maskCanvas.height = outHeight;
+          imgCtx.clearRect(0, 0, outWidth, outHeight);
+          imgCtx.drawImage(outImg, 0, 0, outWidth, outHeight);
+          maskCtx.clearRect(0, 0, outWidth, outHeight);
+          configureBrushSizeForImage(outWidth, outHeight);
+          applyZoom();
+        } finally {
+          URL.revokeObjectURL(resultUrl);
+        }
+
+        const newId = `v${nextVersionNum}`;
+        const newLabel = `Version ${nextVersionNum}`;
+        nextVersionNum += 1;
+
+        const newVersion = createVersionObject({
+          id: newId,
+          label: newLabel,
+          prompt: tr(
+            `Upscale ×${factor} (${outWidth}×${outHeight} px)`,
+            `Agrandissement ×${factor} (${outWidth}×${outHeight} px)`
+          ),
+          createdAt: new Date().toLocaleTimeString(language === "en" ? "en-US" : "fr-FR", { hour: "2-digit", minute: "2-digit" }),
+          durationMs: data.telemetry ? data.telemetry.last_inference_ms : null,
+          region: data.telemetry ? data.telemetry.last_edit_region : null,
+        }, resultBlob);
+        versions.push(newVersion);
+        activeVersionId = newId;
+        pruneVersionBudget();
+        await pushHistory();
+        renderVersionsPanel();
+
+        showToast(
+          tr(
+            `Image upscaled ×${factor} (${outWidth} × ${outHeight} px).`,
+            `Image agrandie ×${factor} (${outWidth} × ${outHeight} px).`
+          ),
+          "ok"
+        );
+        playCompletionSound(s.completion_sound);
+      } catch (err) {
+        if (editCancellationRequested) {
+          showToast(tr("Upscale cancelled.", "Agrandissement annulé."), "info");
+        } else {
+          showToast(tr("Error: ", "Erreur : ") + err.message, "err");
+        }
+      } finally {
+        const cancelBtn = document.getElementById("cancelHQBtn");
+        cancelBtn.disabled = false;
+        cancelBtn.textContent = language === "en" ? "Request cancellation" : "Demander l'annulation";
+        cancelBtn.style.display = "none";
+        serverProcessing = false;
+        editCancellationRequested = false;
+        setProcessingState(false);
+      }
+    }

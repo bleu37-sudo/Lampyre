@@ -114,6 +114,7 @@
       event.preventDefault();
       if (activeDialog.id === "promptHelperModal") closePromptHelper();
       else if (activeDialog.id === "resolutionModal") chooseImageResolution(false);
+      else if (activeDialog.id === "upscaleModal") closeUpscaleModal();
       else closeDialog(activeDialog);
     });
 
@@ -615,6 +616,7 @@
       document.getElementById("invertMaskBtn").disabled = isProcessing || !imageLoaded;
       document.getElementById("saveBtn").disabled = isProcessing || !imageLoaded;
       document.getElementById("closeImageBtn").disabled = isProcessing || !imageLoaded;
+      document.getElementById("upscaleBtn").disabled = isProcessing || !imageLoaded;
       document.getElementById("versionsToggleBtn").disabled = !imageLoaded;
       document.getElementById("compareToggleBtn").disabled = !(imageLoaded && versions.length >= 2);
       updateHistoryButtons();
@@ -1513,6 +1515,7 @@
       updateCompare(event.target.value);
     });
     document.getElementById("resolutionSlider").addEventListener("input", updateResolutionSelection);
+    document.getElementById("upscaleFactorSlider").addEventListener("input", updateUpscaleSelection);
 
     initialiseSessionToken();
     readPromptHistory();

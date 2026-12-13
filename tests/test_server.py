@@ -366,6 +366,48 @@ class ServerEndpointTests(unittest.TestCase):
         self.assertEqual(second.status_code, 200)
         load.assert_called_once()
 
+    def test_upscale_endpoints_support_json_and_multipart_and_validate_factor(self):
+        status = self.client.get("/api/status").json()
+        self.assertTrue(status["capabilities"]["upscale"])
+        self.assertEqual(status["capabilities"]["upscale_factors"], [2, 4])
+
+        with patch.object(
+            server.engine,
+            "upscale_image",
+            return_value=Image.new("RGB", (4, 4), (7, 8, 9)),
+        ) as mock_up:
+            json_resp = self.client.post(
+                "/api/upscale",
+                json={"image_b64": image_b64((2, 2)), "scale_factor": 2, "settings": {}},
+            )
+            self.assertEqual(json_resp.status_code, 200)
+            payload = json_resp.json()
+            self.assertEqual(payload["width"], 4)
+            self.assertEqual(payload["height"], 4)
+            self.assertEqual(payload["scale_factor"], 2)
+            self.assertIn("result_b64", payload)
+            mock_up.assert_called_once()
+
+        with patch.object(
+            server.engine,
+            "upscale_image",
+            return_value=Image.new("RGB", (8, 8), (7, 8, 9)),
+        ):
+            mp_resp = self.client.post(
+                "/api/upscale-multipart",
+                files={"image": ("image.png", image_bytes((2, 2)), "image/png")},
+                data={"scale_factor": "4", "settings": "{}"},
+            )
+            self.assertEqual(mp_resp.status_code, 200)
+            self.assertEqual(mp_resp.json()["width"], 8)
+            self.assertEqual(mp_resp.json()["scale_factor"], 4)
+
+        bad_resp = self.client.post(
+            "/api/upscale",
+            json={"image_b64": image_b64((2, 2)), "scale_factor": 3, "settings": {}},
+        )
+        self.assertEqual(bad_resp.status_code, 400)
+
 
 if __name__ == "__main__":
     unittest.main()

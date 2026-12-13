@@ -207,6 +207,22 @@ class FrontendContractTests(unittest.TestCase):
         self.assertIn("sauf si vous ne travaillez que sur une partie de l’image", self.source)
         self.assertNotIn('data-action="chooseResolutionMode"', self.source)
 
+    def test_upscale_button_and_modal_contract(self):
+        self.assertIn('id="upscaleBtn"', self.html)
+        self.assertIn('data-action="openUpscaleModal"', self.html)
+        self.assertIn('id="upscaleModal"', self.html)
+        self.assertIn('id="upscaleFactorSlider"', self.html)
+        self.assertIn('min="2" max="4" step="2"', self.html)
+        self.assertIn('id="upscaleCurrentSize"', self.html)
+        self.assertIn('id="upscaleTargetSize"', self.html)
+        self.assertIn('id="upscaleFactorLabel"', self.html)
+        self.assertIn("kandinsky-image-sr", self.html)
+        self.assertIn("function openUpscaleModal(", self.script)
+        self.assertIn("function closeUpscaleModal(", self.script)
+        self.assertIn("function confirmUpscaleImage(", self.script)
+        self.assertIn("function updateUpscaleSelection(", self.script)
+        self.assertIn('"/api/upscale"', self.script)
+
 
 if __name__ == "__main__":
     unittest.main()

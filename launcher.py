@@ -105,6 +105,7 @@ _tee = TeeLogger(LOG_FILE, sys.stdout)
 sys.stdout = _tee
 sys.stderr = TeeLogger(LOG_FILE, sys.stderr)
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:128")
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 os.environ["LAMPYRE_USER_DATA"] = DATA_DIR
 os.environ["LAMPYRE_BUNDLE_DIR"] = APP_ROOT
 if APP_ROOT not in sys.path:

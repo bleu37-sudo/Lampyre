@@ -108,6 +108,12 @@ class EditRequest(BaseModel):
     resolution_policy: str = "auto"
 
 
+class UpscaleRequest(BaseModel):
+    image_b64: str
+    scale_factor: int = 2
+    settings: dict | None = None
+
+
 class ResolutionEstimateRequest(BaseModel):
     image_b64: str
     mask_b64: str
@@ -512,6 +518,8 @@ def get_status():
                 "multipart_images": True,
                 "edit_modes": ["standard", "tiles", "global_then_hr_tiles"],
                 "auto_global_hr": True,
+                "upscale": True,
+                "upscale_factors": [2, 4],
             },
             "image_transport": "multipart",
         },
@@ -899,6 +907,119 @@ def cancel_edit_endpoint():
     engine.request_cancel()
     push_log("[API /edit] Arrêt immédiat du rendu demandé.")
     return {"ok": True}
+
+
+def _upscale_decoded_image(
+    image: Image.Image,
+    scale_factor: int,
+    settings: dict | None = None,
+) -> dict:
+    cfg = _get_cached_config()
+    merged_settings = {
+        **DEFAULT_SETTINGS,
+        **normalize_settings(cfg.get("settings") or {}),
+        **normalize_settings(settings or {}),
+    }
+    output_img = engine.upscale_image(
+        image=image,
+        scale_factor=scale_factor,
+        settings=merged_settings,
+    )
+    _set_status(state="ready")
+    buffer = io.BytesIO()
+    png_metadata = {
+        key: output_img.info[key]
+        for key in ("icc_profile", "exif", "dpi")
+        if key in output_img.info
+    }
+    output_img.save(buffer, format="PNG", compress_level=1, **png_metadata)
+    result_b64 = (
+        "data:image/png;base64,"
+        + base64.b64encode(buffer.getvalue()).decode("utf-8")
+    )
+    push_log("[API /upscale] Réponse renvoyée au navigateur.")
+    return {
+        "result_b64": result_b64,
+        "width": output_img.size[0],
+        "height": output_img.size[1],
+        "scale_factor": int(scale_factor),
+        "telemetry": engine.get_vram_and_model_info(settings=merged_settings),
+    }
+
+
+@app.post("/api/upscale")
+def upscale_image_endpoint(req: UpscaleRequest):
+    if not _inference_lock.acquire(blocking=False):
+        raise HTTPException(
+            status_code=409,
+            detail="Un traitement GPU est déjà en cours. Veuillez patienter.",
+        )
+    _set_status(processing=True)
+    try:
+        push_log(f"[API /upscale] Demande d'agrandissement ×{req.scale_factor}...")
+        image = _decode_image_data(req.image_b64, "Image")
+        return _upscale_decoded_image(image, req.scale_factor, req.settings)
+    except HTTPException:
+        raise
+    except InterruptedError as cancel_exc:
+        push_log(f"[API /upscale ANNULATION] {cancel_exc}")
+        raise HTTPException(status_code=409, detail=str(cancel_exc))
+    except ValueError as val_exc:
+        err_text = str(val_exc)
+        push_log(f"[API /upscale AVERTISSEMENT] {err_text}")
+        raise HTTPException(status_code=400, detail=err_text)
+    except Exception as exc:
+        err_text = f"{type(exc).__name__}: {exc}"
+        push_log(f"[API /upscale ERREUR] {err_text}")
+        raise HTTPException(status_code=500, detail=err_text)
+    finally:
+        _set_status(processing=False)
+        _inference_lock.release()
+
+
+@app.post("/api/upscale-multipart")
+async def upscale_image_multipart_endpoint(
+    image: UploadFile = File(...),
+    scale_factor: str = Form("2"),
+    settings: str = Form(""),
+):
+    if not _inference_lock.acquire(blocking=False):
+        raise HTTPException(
+            status_code=409,
+            detail="Un traitement GPU est déjà en cours. Veuillez patienter.",
+        )
+    _set_status(processing=True)
+    try:
+        decoded_image = await _read_upload(image, "Image")
+        try:
+            parsed_factor = int(scale_factor)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="Coefficient d'agrandissement invalide (attendu : 2 ou 4).",
+            ) from exc
+        parsed_settings = _parse_form_json(settings)
+        push_log(f"[API /upscale-multipart] Demande d'agrandissement ×{parsed_factor}...")
+        return await run_in_threadpool(
+            _upscale_decoded_image,
+            decoded_image,
+            parsed_factor,
+            parsed_settings,
+        )
+    except HTTPException:
+        raise
+    except InterruptedError as cancel_exc:
+        push_log(f"[API /upscale ANNULATION] {cancel_exc}")
+        raise HTTPException(status_code=409, detail=str(cancel_exc))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        err_text = f"{type(exc).__name__}: {exc}"
+        push_log(f"[API /upscale ERREUR] {err_text}")
+        raise HTTPException(status_code=500, detail=err_text)
+    finally:
+        _set_status(processing=False)
+        _inference_lock.release()
 
 
 @app.post("/api/describe-region")

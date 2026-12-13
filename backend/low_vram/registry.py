@@ -132,8 +132,9 @@ def _quantized(module: Any) -> bool:
 
 
 class ModelRegistry:
-    def __init__(self, pipe: Any):
+    def __init__(self, pipe: Any, *, require_text_encoder: bool = True):
         self.pipe = pipe
+        self.require_text_encoder = bool(require_text_encoder)
         self.registrations: dict[str, ModelRegistration] = {}
 
     def _require(self, paths: Iterable[str], label: str) -> tuple[str, Any]:
@@ -177,24 +178,32 @@ class ModelRegistry:
         )
 
     def discover(self) -> "ModelRegistry":
-        _, processor = self._require(("processor",), "processor")
-        _, text_encoder = self._require(
-            ("text_encoder", "prompt_encoder"), "text_encoder"
-        )
-        _, visual = self._require(
-            ("text_encoder.model.visual", "text_encoder.visual"), "text_encoder.visual"
-        )
-        _, language_layers = self._require(
-            (
-                "text_encoder.model.language_model.layers",
+        if self.require_text_encoder:
+            _, processor = self._require(("processor",), "processor")
+            _, text_encoder = self._require(
+                ("text_encoder", "prompt_encoder"), "text_encoder"
+            )
+            _, visual = self._require(
+                ("text_encoder.model.visual", "text_encoder.visual"), "text_encoder.visual"
+            )
+            _, language_layers = self._require(
+                (
+                    "text_encoder.model.language_model.layers",
+                    "text_encoder.language_model.layers",
+                ),
                 "text_encoder.language_model.layers",
-            ),
-            "text_encoder.language_model.layers",
-        )
-        _, lm_head = self._require(
-            ("text_encoder.lm_head", "text_encoder.model.lm_head"),
-            "text_encoder.lm_head",
-        )
+            )
+            _, lm_head = self._require(
+                ("text_encoder.lm_head", "text_encoder.model.lm_head"),
+                "text_encoder.lm_head",
+            )
+        else:
+            processor = None
+            text_encoder = None
+            visual = None
+            language_layers = None
+            lm_head = None
+
         _, transformer = self._require(
             ("transformer", "unet"), "transformer"
         )
@@ -202,6 +211,7 @@ class ModelRegistry:
             (
                 "transformer.layers",
                 "transformer.transformer_blocks",
+                "transformer.visual_transformer_blocks",
                 "unet.layers",
             ),
             "transformer.layers",
@@ -215,30 +225,44 @@ class ModelRegistry:
         final_layer = _first_attribute(
             self.pipe, ("transformer.final_layer", "transformer.proj_out")
         )
+        visual_embeddings = _first_attribute(
+            self.pipe, ("transformer.visual_embeddings",)
+        )
+        visual_rope_embeddings = _first_attribute(
+            self.pipe, ("transformer.visual_rope_embeddings",)
+        )
+        out_layer = _first_attribute(
+            self.pipe, ("transformer.out_layer",)
+        )
         _, vae = self._require(("vae",), "vae")
 
-        self._add(
-            "processor", processor, "processor", frozenset({"encode_prompt"}),
-            100, pinning="none",
-        )
-        self._add(
-            "text_encoder", text_encoder, "text_encoder",
-            frozenset({"encode_prompt"}), 90,
-        )
-        self._add(
-            "text_encoder.visual", visual, "text_encoder",
-            frozenset({"encode_prompt"}), 85, pinning="partial",
-        )
-        language_blocks = _blocks(language_layers)
-        self._add(
-            "text_encoder.language_model.layers", language_layers, "text_encoder",
-            frozenset({"encode_prompt"}), 80, blocks=language_blocks,
-            repeatable=True, pinning="partial",
-        )
-        self._add(
-            "text_encoder.lm_head", lm_head, "text_encoder",
-            frozenset({"encode_prompt"}), 75, pinning="never",
-        )
+        if processor is not None:
+            self._add(
+                "processor", processor, "processor", frozenset({"encode_prompt"}),
+                100, pinning="none",
+            )
+        if text_encoder is not None:
+            self._add(
+                "text_encoder", text_encoder, "text_encoder",
+                frozenset({"encode_prompt"}), 90,
+            )
+        if visual is not None:
+            self._add(
+                "text_encoder.visual", visual, "text_encoder",
+                frozenset({"encode_prompt"}), 85, pinning="partial",
+            )
+        if language_layers is not None:
+            language_blocks = _blocks(language_layers)
+            self._add(
+                "text_encoder.language_model.layers", language_layers, "text_encoder",
+                frozenset({"encode_prompt"}), 80, blocks=language_blocks,
+                repeatable=True, pinning="partial",
+            )
+        if lm_head is not None:
+            self._add(
+                "text_encoder.lm_head", lm_head, "text_encoder",
+                frozenset({"encode_prompt"}), 75, pinning="never",
+            )
         self._add(
             "transformer.persistent", transformer, "transformer",
             frozenset({"denoise"}), 70, pinning="partial", direct=True,
@@ -256,6 +280,18 @@ class ModelRegistry:
                 "transformer.perceiver", module, "transformer",
                 frozenset({"denoise"}), 65, pinning="partial",
             )
+        if visual_embeddings is not None:
+            _, module = visual_embeddings
+            self._add(
+                "transformer.visual_embeddings", module, "transformer",
+                frozenset({"denoise"}), 65, pinning="partial",
+            )
+        if visual_rope_embeddings is not None:
+            _, module = visual_rope_embeddings
+            self._add(
+                "transformer.visual_rope_embeddings", module, "transformer",
+                frozenset({"denoise"}), 65, pinning="partial",
+            )
         dit_blocks = _blocks(transformer_layers)
         self._add(
             "transformer.layers", transformer_layers, "transformer",
@@ -266,6 +302,12 @@ class ModelRegistry:
             _, module = final_layer
             self._add(
                 "transformer.final_layer", module, "transformer",
+                frozenset({"denoise"}), 55, pinning="partial",
+            )
+        if out_layer is not None:
+            _, module = out_layer
+            self._add(
+                "transformer.out_layer", module, "transformer",
                 frozenset({"denoise"}), 55, pinning="partial",
             )
         self._add(

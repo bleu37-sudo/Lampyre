@@ -58,6 +58,7 @@
       <button class="secondary" id="openFileBtn" data-action="openFilePicker">Ouvrir une photo</button>
       <button class="secondary" id="pasteImageBtn" data-action="pasteImageFromClipboard">Coller une image</button>
       <button class="secondary" id="closeImageBtn" data-action="closeImage" disabled>Fermer la photo</button>
+      <button class="secondary" id="upscaleBtn" data-action="openUpscaleModal" disabled>Agrandir</button>
       <button class="secondary" id="compareToggleBtn" data-action="toggleCompare" disabled>Avant / Après</button>
       <div class="export-group">
         <select id="exportFormat" title="Format d'enregistrement">
@@ -104,6 +105,30 @@
       <div class="resolution-actions">
         <button class="secondary" data-action="chooseImageResolution" data-args='[false]'>Annuler</button>
         <button data-action="chooseImageResolution" data-args='[true]'>Charger l’image</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="upscaleModal" aria-modal="true" role="dialog" aria-labelledby="upscaleModalTitle">
+    <div class="update-card">
+      <h3 id="upscaleModalTitle">Agrandir l’image (Kandinsky ImageSR)</h3>
+      <div class="resolution-summary">
+        <div class="resolution-summary-row"><span class="kv-label">Image actuelle</span><strong id="upscaleCurrentSize">--</strong></div>
+        <div class="resolution-summary-row"><span class="kv-label">Résolution cible</span><strong id="upscaleTargetSize">--</strong></div>
+      </div>
+      <div class="resolution-slider-block">
+        <label for="upscaleFactorSlider">Coefficient d’agrandissement</label>
+        <input type="range" id="upscaleFactorSlider" min="2" max="4" step="2" value="2" />
+        <div class="resolution-slider-labels">
+          <span>×2</span>
+          <strong id="upscaleFactorLabel">×2</strong>
+          <span>×4</span>
+        </div>
+      </div>
+      <p class="resolution-note" id="upscaleModelNote">Le modèle kandinsky-image-sr est téléchargé automatiquement lors du premier agrandissement.</p>
+      <div class="resolution-actions">
+        <button class="secondary" data-action="closeUpscaleModal">Annuler</button>
+        <button id="upscaleConfirmBtn" data-action="confirmUpscaleImage">Agrandir</button>
       </div>
     </div>
   </div>

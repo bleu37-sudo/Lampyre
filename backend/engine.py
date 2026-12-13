@@ -23,7 +23,7 @@ from backend.config import (
 )
 from backend import (
     assistant, cropping, editing, hardware, offload, tiling, tiling_edit,
-    tiling_selective,
+    tiling_selective, upscaling,
 )
 from backend.low_vram.exceptions import ResolutionPolicyRequiredError
 from backend.low_vram.resolution import (
@@ -77,6 +77,10 @@ class FiboTurboEngine:
     def __init__(self, log_callback=None):
         self.log_callback = log_callback
         self.pipe = None
+        self.sr_pipe = None
+        self.sr_low_vram_manager = None
+        self.sr_offload_mode = "none"
+        self._loaded_sr_low_vram_signature = None
         self.molmo_model = None
         self.molmo_processor = None
         self.molmo_model_id = None
@@ -209,6 +213,10 @@ class FiboTurboEngine:
                 if self.low_vram_manager is not None
                 else {"enabled": False}
             ),
+            "sr_model_id": upscaling.SR_MODEL_ID,
+            "sr_loaded": self.sr_pipe is not None,
+            "sr_downloaded": self.is_sr_model_downloaded(),
+            "sr_offload_mode": self.sr_offload_mode,
         }
 
     def request_cancel(self) -> bool:
@@ -359,6 +367,105 @@ class FiboTurboEngine:
         self._custom_hooks.clear()
         if removed:
             self.emit_log(f"[GPU] {removed} hook(s) de déchargement retiré(s).")
+
+    @serialized_operation
+    def unload_sr_model(self):
+        if self.sr_low_vram_manager is not None:
+            self.sr_low_vram_manager.close()
+            self.sr_low_vram_manager = None
+        if self.sr_pipe is not None:
+            self.sr_pipe = None
+            self.sr_offload_mode = "none"
+            self._loaded_sr_low_vram_signature = None
+            self.flush_vram("déchargement modèle Kandinsky ImageSR")
+
+    def is_sr_model_downloaded(self) -> bool:
+        return upscaling.is_sr_model_downloaded()
+
+    @serialized_operation
+    def load_sr_model(
+        self,
+        hf_token: str = "",
+        progress_callback=None,
+        settings: dict | None = None,
+    ):
+        def notify(m):
+            self.emit_log(m)
+            if progress_callback:
+                progress_callback(m)
+
+        cfg_settings = normalize_settings(
+            settings or load_config().get("settings", DEFAULT_SETTINGS)
+        )
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.gpu_name = self._resolve_gpu_name()
+        cuda_valid, cuda_error = self._validate_cuda_runtime()
+        if not cuda_valid:
+            raise RuntimeError(cuda_error)
+        total_vram, free_vram = self._query_vram_mb()
+        profile = self._resolve_vram_profile(cfg_settings, total_vram)
+        low_vram_signature = (
+            bool(cfg_settings.get("low_vram_enabled", False)),
+            str(cfg_settings.get("low_vram_profile", "auto")),
+            str(cfg_settings.get("low_vram_profile_override", "auto")),
+            str(cfg_settings.get("quantization_mode", "none")),
+            str(cfg_settings.get("transformer_quantization", "none")),
+        )
+
+        if self.sr_pipe is not None:
+            if self._loaded_sr_low_vram_signature == low_vram_signature:
+                notify("[SR MOTEUR] Kandinsky ImageSR déjà chargé en mémoire.")
+                return
+            self.unload_sr_model()
+
+        if not self.is_sr_model_downloaded():
+            upscaling.download_sr_model(
+                self, hf_token=hf_token, progress_callback=progress_callback
+            )
+
+        notify("[SR CHARGEMENT] Instanciation du pipeline Kandinsky ImageSR 2.0 (bfloat16)...")
+        self.sr_pipe = upscaling.load_sr_pipeline_from_local(
+            dtype=torch.bfloat16,
+            local_only=True,
+        )
+        cuda_arch = self._get_cuda_arch_info()
+        manager, offload_mode = upscaling.apply_sr_memory_optimizations(
+            self,
+            self.sr_pipe,
+            profile=profile,
+            settings=cfg_settings,
+            total_vram=total_vram,
+            free_vram=free_vram,
+            cuda_arch=cuda_arch,
+            notify=notify,
+        )
+        self.sr_low_vram_manager = manager
+        self.sr_offload_mode = offload_mode
+        self._loaded_sr_low_vram_signature = low_vram_signature
+        self.flush_vram("après chargement Kandinsky ImageSR")
+        notify(
+            f"[SR PRÊT] Kandinsky ImageSR 2.0 opérationnel "
+            f"(profil {profile.upper()}, {self.sr_offload_mode})."
+        )
+
+    @serialized_operation
+    def upscale_image(
+        self,
+        image: Image.Image,
+        scale_factor: int = 2,
+        settings: dict | None = None,
+        progress_callback=None,
+    ) -> Image.Image:
+        try:
+            return upscaling.upscale_image(
+                self,
+                image=image,
+                scale_factor=scale_factor,
+                settings=settings,
+                progress_callback=progress_callback,
+            )
+        finally:
+            self._cancel_event.clear()
 
     @serialized_operation
     def unload_model(self):
@@ -761,6 +868,10 @@ class FiboTurboEngine:
             str(cfg_settings.get("quantization_mode", "none")),
             str(cfg_settings.get("transformer_quantization", "none")),
         )
+
+        if self.sr_pipe is not None:
+            notify("[VRAM] Déchargement de Kandinsky ImageSR avant chargement de FIBO 2.0...")
+            self.unload_sr_model()
 
         if self.pipe is not None:
             if (

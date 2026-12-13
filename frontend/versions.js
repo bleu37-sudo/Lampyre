@@ -76,6 +76,14 @@ function getActiveVersion() {
         const img = await loadImage(ver.objectUrl);
         if (generation !== versionSelectionGeneration) return;
         activeVersionId = ver.id;
+        if (imgCanvas.width !== img.width || imgCanvas.height !== img.height) {
+          imgCanvas.width = img.width;
+          imgCanvas.height = img.height;
+          maskCanvas.width = img.width;
+          maskCanvas.height = img.height;
+          configureBrushSizeForImage(img.width, img.height);
+          applyZoom();
+        }
         imgCtx.clearRect(0, 0, imgCanvas.width, imgCanvas.height);
         imgCtx.drawImage(img, 0, 0, imgCanvas.width, imgCanvas.height);
         maskCtx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
