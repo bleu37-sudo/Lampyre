@@ -49,6 +49,7 @@
     let updatePopupShown = false;
     let resolutionDecisionResolve = null;
     let resolutionCheckPending = false;
+    let editCancellationRequested = false;
     let sessionToken = "";
     let sessionTokenHeader = "X-Lampyre-Session-Token";
     let imageTransport = "json";
@@ -153,10 +154,10 @@
         procTimerInterval = null;
       }
 
-      const controls = document.querySelectorAll(
-        "header button, header select, .toolbar button, .toolbar input, .toolbar select, .mask-toolbar button, .mask-toolbar input, .settings-drawer button, .settings-drawer input, .settings-drawer select, .versions-panel button, .zoom-bar button, #promptHelperModal button, #promptHelperModal select, #promptHelperModal textarea"
+      const editControls = document.querySelectorAll(
+        ".mask-toolbar button, .mask-toolbar input, #applyBtn, #promptHelperBtn"
       );
-      controls.forEach((el) => {
+      editControls.forEach((el) => {
         if (isProcessing) {
           el.dataset.prevDisabled = el.disabled ? "1" : "0";
           el.disabled = true;
@@ -168,7 +169,7 @@
         }
       });
 
-      if (!isProcessing) updateActionButtons();
+      updateActionButtons();
     }
 
     brushSizeInput.addEventListener("input", () => {
@@ -188,7 +189,6 @@
     });
 
     function toggleSettingsDrawer() {
-      if (isProcessing) return;
       const drawer = document.getElementById("settingsDrawer");
       const btn = document.getElementById("settingsToggleBtn");
       const open = drawer.classList.toggle("open");
@@ -196,7 +196,6 @@
     }
 
     function toggleVersionsPanel(forceOpen = null) {
-      if (isProcessing) return;
       const panel = document.getElementById("versionsPanel");
       const btn = document.getElementById("versionsToggleBtn");
       const open = forceOpen !== null ? Boolean(forceOpen) : !panel.classList.contains("open");
@@ -250,7 +249,7 @@
     }
 
     function adjustZoom(delta, anchor = null) {
-      if (!imageLoaded || isProcessing) return;
+      if (!imageLoaded) return;
       fitScale = getFitScale();
       const previousRect = anchor ? imgCanvas.getBoundingClientRect() : null;
       const anchorX = previousRect
@@ -279,7 +278,7 @@
     }
 
     function resetZoom() {
-      if (!imageLoaded || isProcessing) return;
+      if (!imageLoaded) return;
       zoomScale = 0;
       applyZoom();
     }
@@ -299,7 +298,7 @@
     workspace.addEventListener(
       "wheel",
       (e) => {
-        if (!imageLoaded || isProcessing) return;
+        if (!imageLoaded) return;
         e.preventDefault();
         adjustZoom(e.deltaY < 0 ? 0.15 : -0.15, e);
       },
@@ -310,7 +309,6 @@
       if (
         e.button !== 1 ||
         !imageLoaded ||
-        isProcessing ||
         zoomScale <= 0 ||
         !document.getElementById("canvasStage").contains(e.target)
       ) {
@@ -648,8 +646,8 @@
       document.getElementById("invertMaskBtn").disabled = isProcessing || !imageLoaded;
       document.getElementById("saveBtn").disabled = isProcessing || !imageLoaded;
       document.getElementById("closeImageBtn").disabled = isProcessing || !imageLoaded;
-      document.getElementById("versionsToggleBtn").disabled = isProcessing || !imageLoaded;
-      document.getElementById("compareToggleBtn").disabled = isProcessing || !(imageLoaded && versions.length >= 2);
+      document.getElementById("versionsToggleBtn").disabled = !imageLoaded;
+      document.getElementById("compareToggleBtn").disabled = !(imageLoaded && versions.length >= 2);
       updateHistoryButtons();
     }
 
@@ -1216,7 +1214,7 @@
             if (choice === "hq") {
               s.hq_mode = true;
               document.getElementById("optFullResolution").checked = true;
-              showToast(tr("HQ mode enabled for this edit.", "Mode HQ activé pour cette retouche."), "info");
+              showToast(tr("Tile mode enabled for this edit.", "Mode Tuiles activé pour cette retouche."), "info");
             }
           }
         }
@@ -1233,6 +1231,7 @@
 
       const applyBtn = document.getElementById("applyBtn");
       applyBtn.textContent = tr("Processing...", "Traitement...");
+      editCancellationRequested = false;
       document.getElementById("procLog").textContent = tr("Preparing the crop and starting GPU inference...", "Préparation du crop et lancement de l'inférence GPU...");
       document.getElementById("cancelHQBtn").style.display = "inline-flex";
       setProcessingState(true, tr("AI edit in progress (FIBO 2.0)...", "Retouche IA en cours (FIBO 2.0)..."));
@@ -1249,6 +1248,7 @@
         const data = await sendImageApi("/api/edit", imageBlob, maskBlob, payload);
 
         if (data && !(data instanceof Blob) && data.telemetry) renderTelemetry(data.telemetry);
+        if (compareActive) toggleCompare(false);
 
         const resultBlob = data instanceof Blob
           ? data
@@ -1294,7 +1294,11 @@
         ) : "";
         showToast(tr(`${newLabel} created${durTxt}!`, `${newLabel} créée${durTxt} !`), "ok");
       } catch (err) {
-        showToast(tr("Error: ", "Erreur : ") + err.message, "err");
+        if (editCancellationRequested) {
+          showToast(tr("Render stopped.", "Rendu arrêté."), "info");
+        } else {
+          showToast(tr("Error: ", "Erreur : ") + err.message, "err");
+        }
       } finally {
         applyBtn.textContent = tr("Apply", "Appliquer");
         const cancelBtn = document.getElementById("cancelHQBtn");
@@ -1302,6 +1306,7 @@
         cancelBtn.textContent = language === "en" ? "Request cancellation" : "Demander l'annulation";
         cancelBtn.style.display = "none";
         serverProcessing = false;
+        editCancellationRequested = false;
         setProcessingState(false);
       }
     }
@@ -1310,13 +1315,15 @@
       const btn = document.getElementById("cancelHQBtn");
       btn.disabled = true;
       btn.textContent = tr("Cancellation requested...", "Annulation demandée...");
+      editCancellationRequested = true;
       try {
         await api("/api/edit/cancel", { method: "POST" });
         document.getElementById("procLog").textContent += tr(
-          "\nCancellation requested; it will take effect at the next safe engine checkpoint.",
-          "\nAnnulation demandée ; elle sera prise en compte au prochain point sûr du moteur."
+         "\nStopping the render immediately...",
+         "\nArrêt immédiat du rendu demandé..."
         );
       } catch (err) {
+        editCancellationRequested = false;
         showToast(tr("Error: ", "Erreur : ") + err.message, "err");
         btn.disabled = false;
         btn.textContent = language === "en" ? "Request cancellation" : "Demander l'annulation";
@@ -1334,7 +1341,7 @@
     }
 
     function toggleCompare(forceState = null) {
-      if (isProcessing || versions.length < 2) return;
+      if (versions.length < 2) return;
       compareActive = forceState !== null ? Boolean(forceState) : !compareActive;
       const overlay = document.getElementById("compareOverlay");
       const bar = document.getElementById("compareBar");

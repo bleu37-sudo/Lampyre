@@ -191,6 +191,11 @@ class FiboTurboEngine:
 
     def request_cancel(self) -> bool:
         self._cancel_event.set()
+        if self.pipe is not None and (
+            hasattr(type(self.pipe), "interrupt")
+            or hasattr(self.pipe, "_interrupt")
+        ):
+            self.pipe._interrupt = True
         return True
 
     def try_acquire_operation(self) -> bool:
@@ -874,7 +879,7 @@ class FiboTurboEngine:
 
     def _check_cancelled(self):
         if self._cancel_event.is_set():
-            raise InterruptedError("Traitement HQ annulé par l'utilisateur.")
+            raise InterruptedError("Rendu annulé par l'utilisateur.")
 
     def run_full_resolution_edit(
         self, full_rgb: Image.Image, mask_full_l: Image.Image, crop_boxes: list[tuple[int, int, int, int]], is_cropped: bool, prompt: str, steps: int, guidance_scale: float, seed: int | None, reference_count: int, tile_side: int, overlap_px: int, has_mask_pixels: bool, feather_px: int
@@ -993,6 +998,7 @@ class FiboTurboEngine:
             kwargs["callback"] = cancel_callback
 
         with torch.inference_mode():
+            self._check_cancelled()
             try:
                 out = self.pipe(**kwargs)
             except TypeError as exc:
@@ -1008,6 +1014,7 @@ class FiboTurboEngine:
                 if not changed:
                     raise
                 out = self.pipe(**retry_kwargs)
+            self._check_cancelled()
 
         return self._extract_output_image(out)
 
@@ -1015,9 +1022,12 @@ class FiboTurboEngine:
     def edit_image(
         self, image: Image.Image, mask: Image.Image, prompt: str = "", steps: int | None = None, seed: int | None = None, reference_count: int = 1, settings: dict | None = None
     ) -> Image.Image:
-        return editing.edit_image(
-            self, image, mask, prompt, steps, seed, reference_count, settings
-        )
+        try:
+            return editing.edit_image(
+                self, image, mask, prompt, steps, seed, reference_count, settings
+            )
+        finally:
+            self._cancel_event.clear()
 
     def estimate_processing_resolution(
         self,

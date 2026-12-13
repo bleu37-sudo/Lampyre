@@ -75,7 +75,7 @@
       <div class="spinner" style="margin-bottom:4px;"></div>
       <h3 id="procTitle">Retouche IA en cours...</h3>
       <div class="proc-timer" id="procTimer">00:00</div>
-      <p class="proc-hint">L'interface est verrouillée pendant le traitement GPU pour éviter toute erreur. Veuillez patienter.</p>
+      <p class="proc-hint">Le rendu est en cours. L'interface reste disponible pour consulter le projet ou demander son arrêt.</p>
       <div class="proc-log" id="procLog">Préparation du crop et envoi au moteur FIBO 2.0...</div>
       <button class="secondary" id="cancelHQBtn" type="button" data-action="cancelHQEdit" style="display:none;">Demander l'annulation</button>
     </div>
@@ -94,11 +94,11 @@
         <div class="resolution-summary-row"><span class="kv-label">Résolution envoyée en mode normal</span><strong id="resolutionProcessing">--</strong></div>
         <div class="resolution-summary-row"><span class="kv-label">Résolution finale conservée</span><strong id="resolutionOutput">--</strong></div>
       </div>
-      <p style="color:var(--warn);">HQ conserve les dimensions originales pendant le traitement grâce aux tuiles, mais prend davantage de temps.</p>
+      <p style="color:var(--warn);">Le mode Tuiles conserve les dimensions originales pendant le traitement, mais prend davantage de temps.</p>
       <div class="resolution-actions">
         <button class="secondary" data-action="chooseResolutionMode" data-args='["cancel"]'>Annuler</button>
         <button class="secondary" data-action="chooseResolutionMode" data-args='["reduce"]'>Réduire la résolution<br /><small>plus rapide</small></button>
-        <button data-action="chooseResolutionMode" data-args='["hq"]'>HQ : garder la résolution originale<br /><small>plus lent</small></button>
+        <button data-action="chooseResolutionMode" data-args='["hq"]'>Mode Tuiles : garder la résolution originale<br /><small>plus lent</small></button>
       </div>
     </div>
   </div>
@@ -302,7 +302,7 @@
         <div class="kv-row"><span class="kv-label">Offload / Placement</span><span class="kv-val" id="telOffload">--</span></div>
         <div class="kv-row"><span class="kv-label">Profil actif</span><span class="kv-val" id="telProfile">--</span></div>
         <div class="kv-row"><span class="kv-label">Taille max zone</span><span class="kv-val" id="telMaxSide">--</span></div>
-        <div class="kv-row"><span class="kv-label">Dernier HQ</span><span class="kv-val" id="telHQ">Inactif</span></div>
+        <div class="kv-row"><span class="kv-label">Dernier mode Tuiles</span><span class="kv-val" id="telHQ">Inactif</span></div>
         <div class="kv-row"><span class="kv-label">Dernière zone</span><span class="kv-val" id="telRegion">--</span></div>
         <div class="kv-row"><span class="kv-label">Dernier rendu</span><span class="kv-val" id="telTime">--</span></div>
         <div class="kv-row"><span class="kv-label">Pic VRAM (rendu)</span><span class="kv-val" id="telPeakVram">--</span></div>
@@ -365,11 +365,11 @@
 
         <label class="checkbox-row">
           <input type="checkbox" id="optFullResolution" />
-          <span>HQ (haute qualité) — résolution originale, tuiles GPU et traitement plus long</span>
+          <span>Mode Tuiles — résolution originale, traitement en tuiles GPU et plus long</span>
         </label>
 
         <div class="field-group">
-          <label for="optHQTileSide">Taille des tuiles HQ</label>
+          <label for="optHQTileSide">Taille des tuiles</label>
           <select id="optHQTileSide">
             <option value="0">Automatique selon la VRAM disponible</option>
             <option value="512">512 px</option>
@@ -382,7 +382,7 @@
         </div>
 
         <div class="field-group">
-          <label for="optHQOverlap">Chevauchement HQ</label>
+          <label for="optHQOverlap">Chevauchement des tuiles</label>
           <select id="optHQOverlap">
             <option value="64">64 px</option>
             <option value="96">96 px</option>

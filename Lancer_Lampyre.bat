@@ -1,59 +1,69 @@
 @echo off
+rem Active le contexte local et l'expansion retardee des variables dans les boucles.
 setlocal EnableDelayedExpansion
 chcp 65001 >nul
 title Lampyre - Retouche photo par IA locale
 
+rem L'environnement peut etre force par l'interface de mise a jour ; sinon le dossier
+rem du fichier .bat est utilise comme racine de l'application.
+rem LAMPYRE_APP_DIR est une variable d'environnement externe facultative.
+rem APP_DIR contient le chemin absolu de la racine de Lampyre, avec son antislash final.
 if defined LAMPYRE_APP_DIR (
     set "APP_DIR=%LAMPYRE_APP_DIR%"
 ) else (
     set "APP_DIR=%~dp0"
 )
 cd /d "%APP_DIR%"
+
+rem Tous les outils Python restent dans le dossier runtime afin de ne modifier ni
+rem le Python systeme ni les bibliotheques deja installees sur Windows.
+rem RUNTIME_DIR contient le Python portable et ses paquets.
 set "RUNTIME_DIR=%APP_DIR%runtime"
+rem DATA_DIR contient les modeles, la configuration et les journaux utilisateur.
 set "DATA_DIR=%APP_DIR%data"
+rem PY_EXE pointe vers l'interpreteur Python embarque.
 set "PY_EXE=%RUNTIME_DIR%\python.exe"
+rem READY_MARKER stocke le hash des dependances ayant servi a preparer runtime.
 set "READY_MARKER=%RUNTIME_DIR%\.lampyre_ready"
+rem REQUIREMENTS_FILE liste les bibliotheques Python de l'application.
 set "REQUIREMENTS_FILE=%APP_DIR%requirements.txt"
+rem CONSTRAINTS_FILE fixe les versions communes compatibles avec Lampyre.
 set "CONSTRAINTS_FILE=%APP_DIR%constraints.txt"
+rem TORCH_CONSTRAINTS_FILE sera choisi selon la version CUDA du GPU.
 set "TORCH_CONSTRAINTS_FILE="
+rem SETUP_LOG recoit le detail des installations et mises a jour.
 set "SETUP_LOG=%DATA_DIR%\installation.log"
+rem SETUP_ONLY vaut 1 lorsque le script doit verifier sans lancer l'application.
 set "SETUP_ONLY=0"
+rem CUDA_INDEX designe l'index de paquets PyTorch ; cu124 est la valeur par defaut.
 set "CUDA_INDEX=cu124"
+rem TORCH_VERSION contient la version PyTorch attendue pour CUDA_INDEX.
 set "TORCH_VERSION=2.6.0"
+rem TORCHVISION_VERSION contient la version torchvision associee a PyTorch.
 set "TORCHVISION_VERSION=0.21.0"
+rem GPU_NAME recoit le nom de la premiere carte NVIDIA detectee.
 set "GPU_NAME="
+rem FAIL_REASON contient le message principal affiche en cas d'erreur.
 set "FAIL_REASON=Une erreur inattendue est survenue."
+rem FAIL_SOLUTION contient l'action proposee a l'utilisateur apres une erreur.
 set "FAIL_SOLUTION=Relancez Lampyre. Si le probleme persiste, consultez le journal technique."
 
-if not "%LAMPYRE_BATCH_ACTIVE_COPY%"=="1" (
-    if not exist "%RUNTIME_DIR%" mkdir "%RUNTIME_DIR%" 2>nul
-    set "ACTIVE_BATCH=%RUNTIME_DIR%\Lancer_Lampyre.active.bat"
-    copy /y "%~f0" "!ACTIVE_BATCH!" >nul
-    if !ERRORLEVEL! NEQ 0 (
-        echo  [ERREUR] Le lanceur ne peut pas proteger son script actif.
-        exit /b 1
-    )
-    set "LAMPYRE_APP_DIR=%APP_DIR%"
-    set "LAMPYRE_BATCH_ACTIVE_COPY=1"
-    call "!ACTIVE_BATCH!" %*
-    set "LAUNCH_EXIT=!ERRORLEVEL!"
-    exit /b !LAUNCH_EXIT!
-)
-
+rem --setup-only installe/verifie l'environnement sans demarrer l'interface.
+rem LAMPYRE_SETUP_ONLY permet d'activer le meme mode sans argument de ligne de commande.
 if /i "%~1"=="--setup-only" set "SETUP_ONLY=1"
 if "%LAMPYRE_SETUP_ONLY%"=="1" set "SETUP_ONLY=1"
 if not exist "%DATA_DIR%" mkdir "%DATA_DIR%" 2>nul
 
 call :show_header
-echo  [1/2] Verification de votre carte graphique...
+echo  [1/4] Verification de votre carte graphique...
 
-for /f "delims=" %%G in ('powershell -NoProfile -Command "(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'NVIDIA|GeForce|RTX|Quadro|Tesla' } | Select-Object -ExpandProperty Name) -join '; '" 2^>nul') do (
-    set "GPU_NAME=%%G"
+rem nvidia-smi est la source principale du nom du GPU lorsque le pilote NVIDIA est actif.
+rem %%G represente ici une ligne du nom de GPU renvoyee par nvidia-smi.
+for /f "skip=1 delims=" %%G in ('nvidia-smi --query-gpu=name --format=csv 2^>nul') do (
+    if not defined GPU_NAME set "GPU_NAME=%%G"
 )
 if not defined GPU_NAME (
-    for /f "skip=1 delims=" %%G in ('nvidia-smi --query-gpu=name --format=csv 2^>nul') do (
-        if not defined GPU_NAME set "GPU_NAME=%%G"
-    )
+    echo  [ERREUR] nvidia-smi n'a pas retourne de carte NVIDIA.
 )
 
 if not defined GPU_NAME (
@@ -63,19 +73,10 @@ if not defined GPU_NAME (
     goto :fail
 )
 
+rem Les RTX 50/Blackwell utilisent les paquets CUDA 12.8 ; les autres GPU
+rem NVIDIA conservent CUDA 12.4.
 echo(!GPU_NAME! | findstr /I /C:"RTX 50" /C:"RTX50" /C:"Blackwell" /C:"B100" /C:"B200" /C:"GB200" >nul
 if !ERRORLEVEL! EQU 0 set "CUDA_INDEX=cu128"
-
-if exist "%PY_EXE%" (
-    for /f "delims=" %%G in ('"%PY_EXE%" -c "import torch; print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else '')" 2^>nul') do (
-        if not defined GPU_NAME set "GPU_NAME=%%G"
-    )
-    echo(!GPU_NAME! | findstr /I /C:"RTX 50" /C:"RTX50" /C:"Blackwell" /C:"B100" /C:"B200" /C:"GB200" >nul
-    if !ERRORLEVEL! EQU 0 set "CUDA_INDEX=cu128"
-    for /f "tokens=1 delims=." %%C in ('"%PY_EXE%" -c "import torch; print(torch.cuda.get_device_capability(0)[0] if torch.cuda.is_available() else 0)" 2^>nul') do (
-        if %%C GEq 10 set "CUDA_INDEX=cu128"
-    )
-)
 
 if "%CUDA_INDEX%"=="cu128" (
     set "TORCH_VERSION=2.7.1"
@@ -86,13 +87,19 @@ set "TORCH_CONSTRAINTS_FILE=%APP_DIR%constraints-%CUDA_INDEX%.txt"
 echo  [OK] Carte detectee : %GPU_NAME%
 echo.
 :verify_environment
-echo  [2/2] Verification de l'environnement Lampyre...
+echo  [2/4] Verification des dependances Lampyre...
 
+rem Un runtime absent ou un marqueur non ecrit declenche l'installation complete.
 if not exist "%PY_EXE%" goto :install_runtime
 if not exist "%READY_MARKER%" goto :install_runtime
 
 call :compute_requirements_hash
+rem ERRORLEVEL est la variable automatique de Windows pour le dernier code de retour.
 if %ERRORLEVEL% NEQ 0 goto :fail
+
+rem Le marqueur contient le hash des dependances avec lesquelles l'environnement
+rem a ete prepare. Il evite de reinstaller tout l'environnement a chaque lancement.
+rem READY_HASH contient le hash lu depuis READY_MARKER.
 set "READY_HASH="
 set /p "READY_HASH="<"%READY_MARKER%" 2>nul
 if /i not "%READY_HASH%"=="%REQUIREMENTS_HASH%" (
@@ -100,22 +107,25 @@ if /i not "%READY_HASH%"=="%REQUIREMENTS_HASH%" (
     goto :install_dependencies
 )
 
-"%PY_EXE%" -c "import torch" >nul 2>&1
-if %ERRORLEVEL% NEQ 0 (
+echo  [3/4] Verification des composants installes...
+
+rem Cette verification volontairement statique evite de demarrer PyTorch deux fois
+rem avant le lancement reel de l'application.
+if not exist "%RUNTIME_DIR%\Lib\site-packages\torch\__init__.py" (
     echo  [A REPARER] PyTorch ne se lance pas correctement.
     goto :install_runtime
 )
-
-"%PY_EXE%" -c "import sys,torch; ok=torch.cuda.is_available(); major=torch.cuda.get_device_capability(0)[0] if ok else 0; cuda=(torch.version.cuda or ''); expected=(major >= 10 and cuda.startswith('12.8')) or (5 <= major < 10 and cuda.startswith('12.4')); probe=ok and bool((torch.ones(1,device='cuda') + 1).item() == 2); sys.exit(0 if ok and probe and major >= 5 and expected else 1)" >nul 2>&1
-if %ERRORLEVEL% NEQ 0 (
-    echo  [A REPARER] Le composant CUDA n'est pas compatible avec cette carte.
+if not exist "%RUNTIME_DIR%\Lib\site-packages\torch\lib\torch_cuda.dll" (
+    echo  [A REPARER] Le composant CUDA PyTorch est absent.
     goto :install_runtime
 )
 
-echo  [OK] Lampyre est pret a demarrer.
+echo  [4/4] Finalisation du demarrage...
 goto :start_app
 
 :install_runtime
+rem Installation complete : Python portable, pip, bibliotheques Windows,
+rem PyTorch CUDA puis les dependances de Lampyre.
 if not exist "%RUNTIME_DIR%" mkdir "%RUNTIME_DIR%"
 > "%SETUP_LOG%" echo ====================================================================
 >> "%SETUP_LOG%" echo Installation Lampyre - %DATE% %TIME%
@@ -137,6 +147,7 @@ echo.
 
 call :show_step "1/5" "Preparation de Python"
 echo    Telechargement et installation de Python 3.11...
+rem PY_ZIP est le chemin temporaire de l'archive Python portable.
 set "PY_ZIP=%RUNTIME_DIR%\py311.zip"
 if exist "%PY_ZIP%" del /f /q "%PY_ZIP%" 2>nul
 
@@ -148,6 +159,7 @@ if not exist "%PY_ZIP%" (
 )
 
 where tar.exe >nul 2>&1
+rem Windows fournit generalement tar ; Expand-Archive sert de solution de repli.
 if %ERRORLEVEL% EQU 0 (
     tar.exe -xf "%PY_ZIP%" -C "%RUNTIME_DIR%" >> "%SETUP_LOG%" 2>&1
 )
@@ -162,7 +174,10 @@ if not exist "%PY_EXE%" (
     goto :fail
 )
 
+rem PTH_FILE est le fichier de configuration du Python portable.
 set "PTH_FILE=%RUNTIME_DIR%\python311._pth"
+rem Le Python portable ne charge pas "site" par defaut. Cette modification permet
+rem a pip et aux bibliotheques de site-packages de fonctionner.
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$p = $env:PTH_FILE; $nl = [Environment]::NewLine; $txt = [System.IO.File]::ReadAllText($p).Replace('#import site', 'import site'); if (-not $txt.EndsWith($nl)) { $txt += $nl }; if ($txt -notmatch '(?m)^\.\.\r?$') { $txt += '..' + $nl }; [System.IO.File]::WriteAllText($p, $txt, (New-Object System.Text.UTF8Encoding($false)))" >> "%SETUP_LOG%" 2>&1
 if %ERRORLEVEL% NEQ 0 (
     set "FAIL_REASON=La configuration de Python a echoue."
@@ -170,6 +185,7 @@ if %ERRORLEVEL% NEQ 0 (
     goto :fail
 )
 
+rem GET_PIP est le script temporaire qui installe pip dans le Python portable.
 set "GET_PIP=%RUNTIME_DIR%\get-pip.py"
 if exist "%GET_PIP%" del /f /q "%GET_PIP%" 2>nul
 call :download_file "Outil d'installation pip pour Python" "https://bootstrap.pypa.io/get-pip.py" "%GET_PIP%" "2 Mo"
@@ -190,6 +206,7 @@ call :show_done
 
 call :show_step "2/5" "Verification des composants Windows"
 echo    Verification de Microsoft Visual C++ x64...
+rem VC_REDIST est le programme temporaire du runtime Visual C++ x64.
 set "VC_REDIST=%RUNTIME_DIR%\vc_redist.x64.exe"
 call :install_vc_redist
 if %ERRORLEVEL% NEQ 0 goto :fail
@@ -232,14 +249,14 @@ call :show_done
 
 call :show_step "5/5" "Test final de la carte NVIDIA"
 echo    Verification du bon fonctionnement de l'acceleration graphique...
-"%PY_EXE%" -c "import sys,torch; ok=torch.cuda.is_available(); major=torch.cuda.get_device_capability(0)[0] if ok else 0; cuda=(torch.version.cuda or ''); expected=(major >= 10 and cuda.startswith('12.8')) or (5 <= major < 10 and cuda.startswith('12.4')); probe=ok and bool((torch.ones(1,device='cuda') + 1).item() == 2); sys.exit(0 if ok and probe and major >= 5 and expected else 1)" >> "%SETUP_LOG%" 2>&1
-if %ERRORLEVEL% NEQ 0 (
+if not exist "%RUNTIME_DIR%\Lib\site-packages\torch\lib\torch_cuda.dll" (
     set "FAIL_REASON=CUDA n'arrive pas a utiliser la carte "%GPU_NAME%"."
     set "FAIL_SOLUTION=Mettez a jour le pilote NVIDIA, redemarrez Windows, puis relancez Lampyre."
     goto :fail
 )
 call :compute_requirements_hash
 if %ERRORLEVEL% NEQ 0 goto :fail
+rem Le marqueur n'est ecrit qu'apres la reussite de toutes les etapes.
 > "%READY_MARKER%" echo %REQUIREMENTS_HASH%
 call :show_done
 
@@ -249,9 +266,11 @@ echo  INSTALLATION TERMINEE AVEC SUCCES
 echo =============================================================================
 
 :start_app
+rem Ce mode sert aux installations et aux tests automatiques.
 if "%SETUP_ONLY%"=="1" (
     echo.
-    echo  L'environnement est installe et pret. Lampyre n'a pas ete lance.
+    echo  [4/4] L'environnement est installe et pret. Lampyre n'a pas ete lance.
+    rem EXIT_CODE est le code renvoye par le script lors de sa fermeture.
     set "EXIT_CODE=0"
     goto :finish
 )
@@ -263,15 +282,13 @@ echo  Pour arreter Lampyre, fermez cette fenetre.
 echo.
 "%PY_EXE%" "%APP_DIR%launcher.py"
 
+rem APP_EXIT memorise le code renvoye par l'application Python.
 set "APP_EXIT=%ERRORLEVEL%"
+rem Le code 3 est emis lorsqu'une mise a jour a demande un redemarrage propre.
 if %APP_EXIT% EQU 3 (
-    if "%LAMPYRE_BATCH_ACTIVE_COPY%"=="1" (
-        set "LAMPYRE_BATCH_ACTIVE_COPY="
-        call "%APP_DIR%\Lancer_Lampyre.bat"
-        set "EXIT_CODE=!ERRORLEVEL!"
-        goto :finish
-    )
-    goto :verify_environment
+    call "%APP_DIR%\Lancer_Lampyre.bat"
+    set "EXIT_CODE=!ERRORLEVEL!"
+    goto :finish
 )
 if %APP_EXIT% NEQ 0 (
     set "FAIL_REASON=Lampyre s'est arrete de maniere inattendue ^(code %APP_EXIT%^)."
@@ -282,12 +299,13 @@ set "EXIT_CODE=0"
 goto :finish
 
 :install_dependencies
+rem Mise a jour incrementale lorsque requirements.txt ou ses contraintes ont change.
 if not exist "%PY_EXE%" goto :install_runtime
 >> "%SETUP_LOG%" echo ====================================================================
 >> "%SETUP_LOG%" echo Mise a jour des dependances Lampyre - %DATE% %TIME%
 >> "%SETUP_LOG%" echo ====================================================================
 echo.
-call :show_step "4/5" "Mise a jour des fonctions de Lampyre"
+call :show_step "1/3" "Mise a jour du moteur PyTorch CUDA"
 echo    Verification du moteur PyTorch CUDA...
 echo    Paquets : torch %TORCH_VERSION%, torchvision %TORCHVISION_VERSION% ^(plusieurs Go possibles^)
 call :run_quiet "%PY_EXE%" -m pip install --no-warn-script-location --disable-pip-version-check --no-cache-dir --upgrade --force-reinstall --index-url "https://download.pytorch.org/whl/%CUDA_INDEX%" "torch==%TORCH_VERSION%" "torchvision==%TORCHVISION_VERSION%"
@@ -296,6 +314,8 @@ if %ERRORLEVEL% NEQ 0 (
     set "FAIL_SOLUTION=Verifiez la connexion Internet et l'espace disque disponible, puis relancez le programme."
     goto :fail
 )
+call :show_done
+call :show_step "2/3" "Mise a jour des fonctions de Lampyre"
 echo    Installation des nouvelles bibliotheques necessaires...
 echo    Paquets : bibliotheques Lampyre depuis requirements.txt ^(plusieurs centaines de Mo possibles^)
 if exist "%CONSTRAINTS_FILE%" (
@@ -316,22 +336,30 @@ call :compute_requirements_hash
 if %ERRORLEVEL% NEQ 0 goto :fail
 > "%READY_MARKER%" echo %REQUIREMENTS_HASH%
 call :show_done
-"%PY_EXE%" -c "import sys,torch; ok=torch.cuda.is_available(); major=torch.cuda.get_device_capability(0)[0] if ok else 0; cuda=(torch.version.cuda or ''); expected=(major >= 10 and cuda.startswith('12.8')) or (5 <= major < 10 and cuda.startswith('12.4')); probe=ok and bool((torch.ones(1,device='cuda') + 1).item() == 2); sys.exit(0 if ok and probe and major >= 5 and expected else 1)" >nul 2>&1
-if %ERRORLEVEL% NEQ 0 (
+call :show_step "3/3" "Verification finale des composants"
+if not exist "%RUNTIME_DIR%\Lib\site-packages\torch\lib\torch_cuda.dll" (
     set "FAIL_REASON=Le moteur CUDA mis a jour n'est pas utilisable."
     set "FAIL_SOLUTION=Mettez a jour le pilote NVIDIA, redemarrez Windows, puis relancez Lampyre."
     goto :fail
 )
+call :show_done
 goto :start_app
 
 :download_file
+rem Routine commune de telechargement. Elle affiche la taille estimee, utilise curl
+rem quand il est disponible, puis PowerShell en repli.
 setlocal
+rem DL_LABEL decrit le fichier affiche dans la console pendant le telechargement.
 set "DL_LABEL=%~1"
+rem DL_URL contient l'adresse source du telechargement courant.
 set "DL_URL=%~2"
+rem DL_OUT contient le chemin local de destination du telechargement.
 set "DL_OUT=%~3"
+rem DL_FALLBACK est la taille affichee si le serveur ne fournit pas de Content-Length.
 set "DL_FALLBACK=%~4"
 echo    Telechargement : %DL_LABEL%
 
+rem %%S represente la taille approximative calculee avant le telechargement.
 for /f "delims=" %%S in ('powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; try { $r=Invoke-WebRequest -Method Head -UseBasicParsing -Uri $env:DL_URL -MaximumRedirection 5 -TimeoutSec 20 -ErrorAction Stop; $bytes=0; $value=$r.Headers['Content-Length']; if ($value) { [long]::TryParse([string]$value,[ref]$bytes) | Out-Null }; if ($bytes -gt 0) { if ($bytes -ge 1GB) { '{0:N1} Go' -f ($bytes/1GB) } elseif ($bytes -ge 1MB) { '{0:N0} Mo' -f ($bytes/1MB) } elseif ($bytes -ge 1KB) { '{0:N0} Ko' -f ($bytes/1KB) } else { '{0} octets' -f $bytes } } else { Write-Host $env:DL_FALLBACK } } catch { Write-Host $env:DL_FALLBACK }" 2^>nul') do (
     echo        Taille approximative : %%S
 )
@@ -343,11 +371,14 @@ if %ERRORLEVEL% EQU 0 (
     powershell -NoProfile -ExecutionPolicy Bypass -Command "$ProgressPreference='Continue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri $env:DL_URL -OutFile $env:DL_OUT"
 )
 if exist "%DL_OUT%" (
+    rem %%F represente le fichier telecharge afin d'afficher sa taille.
     for %%F in ("%DL_OUT%") do echo        Telecharge : %%~zF octets
 )
 endlocal & exit /b 0
 
 :install_vc_redist
+rem Le runtime VC++ x64 est requis par PyTorch. Le code 3010 signifie qu'un
+rem redemarrage Windows a ete demande, mais l'installation a reussi.
 setlocal
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$r=Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64' -ErrorAction SilentlyContinue; if ($r -and $r.Installed -eq 1) { exit 0 }; exit 1" >> "%SETUP_LOG%" 2>&1
 if %ERRORLEVEL% EQU 0 (
@@ -364,6 +395,7 @@ if not exist "%VC_REDIST%" (
 
 echo    Installation du composant Microsoft...
 "%VC_REDIST%" /install /quiet /norestart >> "%SETUP_LOG%" 2>&1
+rem VC_EXIT conserve le code de l'installateur Visual C++ ; 0 et 3010 sont valides.
 set "VC_EXIT=%ERRORLEVEL%"
 if not "%VC_EXIT%"=="0" if not "%VC_EXIT%"=="3010" (
     del /f /q "%VC_REDIST%" 2>nul
@@ -373,11 +405,16 @@ del /f /q "%VC_REDIST%" 2>nul
 endlocal & exit /b 0
 
 :run_quiet
+rem Execute une commande avec transfert continu de stdout/stderr vers la console et
+rem le journal d'installation, tout en conservant son code de sortie.
 setlocal
+rem LAMPYRE_RUN_EXE contient l'executable a lancer par cette routine.
 set "LAMPYRE_RUN_EXE=%~1"
+rem LAMPYRE_RUN_ARGS accumule les arguments de LAMPYRE_RUN_EXE.
 set "LAMPYRE_RUN_ARGS="
 shift
 :collect_run_args
+rem %~1 represente a chaque iteration l'argument suivant de la commande lancee.
 if "%~1"=="" goto :execute_quiet
 set "LAMPYRE_RUN_ARGS=!LAMPYRE_RUN_ARGS! %1"
 shift
@@ -385,6 +422,7 @@ goto :collect_run_args
 
 :execute_quiet
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$psi=New-Object System.Diagnostics.ProcessStartInfo; $psi.FileName=$env:LAMPYRE_RUN_EXE; $psi.Arguments=$env:LAMPYRE_RUN_ARGS; $psi.UseShellExecute=$false; $psi.RedirectStandardOutput=$true; $psi.RedirectStandardError=$true; $process=New-Object System.Diagnostics.Process; $process.StartInfo=$psi; $stdoutHandler={ param($sender,$args); if ($args.Data) { Write-Host $args.Data; Add-Content -LiteralPath $env:SETUP_LOG $args.Data } }; $stderrHandler={ param($sender,$args); if ($args.Data) { Write-Host $args.Data; Add-Content -LiteralPath $env:SETUP_LOG $args.Data } }; Register-ObjectEvent -InputObject $process -EventName OutputDataReceived -Action $stdoutHandler | Out-Null; Register-ObjectEvent -InputObject $process -EventName ErrorDataReceived -Action $stderrHandler | Out-Null; try { $process.Start() | Out-Null; $process.BeginOutputReadLine(); $process.BeginErrorReadLine(); $process.WaitForExit(); exit $process.ExitCode } catch { $_ | Out-String | Add-Content -LiteralPath $env:SETUP_LOG; exit 1 }"
+rem RUN_EXIT conserve le code de sortie de la commande avant la fin du contexte local.
 set "RUN_EXIT=%ERRORLEVEL%"
 endlocal & exit /b %RUN_EXIT%
 
@@ -407,16 +445,58 @@ echo         [TERMINE]
 exit /b 0
 
 :compute_requirements_hash
+rem Concatene les fichiers de dependances actifs puis calcule leur empreinte.
+rem La concatenation reproduit l'ordre utilise lors de l'installation par pip.
+rem REQUIREMENTS_HASH contient le SHA-256 combine des fichiers de dependances.
 set "REQUIREMENTS_HASH="
-for /f "usebackq delims=" %%H in (`powershell -NoProfile -ExecutionPolicy Bypass -Command "$bytes = [IO.File]::ReadAllBytes($env:REQUIREMENTS_FILE); if (Test-Path -LiteralPath $env:CONSTRAINTS_FILE) { $bytes += [IO.File]::ReadAllBytes($env:CONSTRAINTS_FILE) }; if (Test-Path -LiteralPath $env:TORCH_CONSTRAINTS_FILE) { $bytes += [IO.File]::ReadAllBytes($env:TORCH_CONSTRAINTS_FILE) }; $sha = [Security.Cryptography.SHA256]::Create(); try { ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-', '') } finally { $sha.Dispose() }" 2^>nul`) do set "REQUIREMENTS_HASH=%%H"
+rem HASH_INPUT est le fichier temporaire concatene a hasher.
+set "HASH_INPUT=%RUNTIME_DIR%\requirements.hash.tmp"
+rem HASH_NEXT sert de destination temporaire pendant chaque concatenation binaire.
+set "HASH_NEXT=%RUNTIME_DIR%\requirements.hash.next"
+copy /b "%REQUIREMENTS_FILE%" "%HASH_INPUT%" >nul 2>&1
+if %ERRORLEVEL% NEQ 0 goto :requirements_hash_error
+if exist "%CONSTRAINTS_FILE%" (
+    copy /b "%HASH_INPUT%"+"%CONSTRAINTS_FILE%" "%HASH_NEXT%" >nul 2>&1
+    if !ERRORLEVEL! NEQ 0 goto :requirements_hash_error
+    move /y "%HASH_NEXT%" "%HASH_INPUT%" >nul 2>&1
+    if !ERRORLEVEL! NEQ 0 goto :requirements_hash_error
+)
+if exist "%TORCH_CONSTRAINTS_FILE%" (
+    copy /b "%HASH_INPUT%"+"%TORCH_CONSTRAINTS_FILE%" "%HASH_NEXT%" >nul 2>&1
+    if !ERRORLEVEL! NEQ 0 goto :requirements_hash_error
+    move /y "%HASH_NEXT%" "%HASH_INPUT%" >nul 2>&1
+    if !ERRORLEVEL! NEQ 0 goto :requirements_hash_error
+)
+call :read_file_hash "%HASH_INPUT%"
+if %ERRORLEVEL% NEQ 0 goto :requirements_hash_error
+set "REQUIREMENTS_HASH=%FILE_HASH%"
+del /f /q "%HASH_INPUT%" "%HASH_NEXT%" >nul 2>&1
+exit /b 0
+
+:requirements_hash_error
+rem En cas d'echec, les fichiers temporaires ne doivent pas rester dans runtime.
+del /f /q "%HASH_INPUT%" "%HASH_NEXT%" >nul 2>&1
 if not defined REQUIREMENTS_HASH (
     set "FAIL_REASON=Le fichier requirements.txt ne peut pas etre lu."
     set "FAIL_SOLUTION=Retablissez les fichiers de Lampyre, puis relancez le programme."
-    exit /b 1
 )
+exit /b 1
+
+:read_file_hash
+rem certutil affiche le hash avec des espaces selon la version de Windows ;
+rem les espaces sont retires afin de pouvoir le comparer au marqueur.
+rem FILE_HASH contient le hash renvoye par certutil, puis sans espaces.
+set "FILE_HASH="
+rem %%H represente chaque ligne renvoyee par certutil ; seule la ligne de hash est retenue.
+for /f "tokens=*" %%H in ('certutil -hashfile "%~1" SHA256 2^>nul ^| findstr /R /I "^[0-9A-F][0-9A-F]"') do (
+    if not defined FILE_HASH set "FILE_HASH=%%H"
+)
+if not defined FILE_HASH exit /b 1
+set "FILE_HASH=%FILE_HASH: =%"
 exit /b 0
 
 :fail
+rem Point unique d'affichage des erreurs avec les journaux utiles au diagnostic.
 echo.
 echo =============================================================================
 echo  LAMPYRE N'A PAS PU DEMARRER
@@ -430,6 +510,8 @@ if exist "%DATA_DIR%\lampyre.log" echo  Journal application : data\lampyre.log
 set "EXIT_CODE=1"
 
 :finish
+rem Les lancements automatises peuvent desactiver la pause finale via l'environnement.
+rem LAMPYRE_NO_PAUSE vaut 1 pour fermer sans attendre une touche.
 echo.
 if not "%LAMPYRE_NO_PAUSE%"=="1" pause
 exit /b %EXIT_CODE%

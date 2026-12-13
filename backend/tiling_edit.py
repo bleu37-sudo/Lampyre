@@ -108,6 +108,7 @@ def run_full_resolution_edit(
                 generator=generator,
                 reference_count=effective_reference_count,
             )
+            engine._check_cancelled()
             raw_out_rgb = raw_out.convert("RGB")
             if raw_out_rgb.size != (gpu_w, gpu_h):
                 raw_out_rgb = raw_out_rgb.resize(

@@ -603,6 +603,38 @@ class HQEditingTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertTrue(self.engine.last_hq_stats["cancelled"])
 
+    def test_cancel_is_applied_during_single_standard_pipeline_call(self):
+        image = Image.new("RGB", (512, 384), (10, 20, 30))
+        mask = Image.new("L", image.size, 0)
+        mask.paste(255, (100, 100, 400, 280))
+        calls = []
+
+        class InterruptiblePipeline:
+            @property
+            def interrupt(self):
+                return self._interrupt
+
+        pipeline = InterruptiblePipeline()
+        pipeline._interrupt = False
+        self.engine.pipe = pipeline
+
+        def cancel_during_pipeline(**kwargs):
+            calls.append(kwargs)
+            self.engine.request_cancel()
+            return kwargs["img_rgb"].copy()
+
+        self.engine._call_pipeline_adaptively = cancel_during_pipeline
+        with self.assertRaisesRegex(InterruptedError, "Rendu annulé"):
+            self.engine.edit_image(
+                image=image,
+                mask=mask,
+                prompt="modifier",
+                settings={"hq_mode": False, "auto_unload_idle": False},
+            )
+
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(pipeline.interrupt)
+
 
 if __name__ == "__main__":
     unittest.main()

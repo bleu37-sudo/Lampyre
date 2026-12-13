@@ -75,6 +75,13 @@ class FrontendContractTests(unittest.TestCase):
         self.assertLess(lock, estimate)
         self.assertIn("if (isProcessing === nextActive) return;", self.script)
 
+    def test_render_indicator_is_non_blocking_and_cancellation_is_visible(self):
+        self.assertIn("pointer-events: none;", self.styles)
+        self.assertIn("pointer-events: auto;", self.styles)
+        self.assertIn('id="cancelHQBtn"', self.html)
+        self.assertNotIn("next safe engine checkpoint", self.script)
+        self.assertNotIn("prochain point sûr", self.script)
+
     def test_empty_mask_and_resize_accessibility_contracts(self):
         self.assertIn("maskHasPixels()", self.script)
         self.assertIn("window.confirm", self.script)

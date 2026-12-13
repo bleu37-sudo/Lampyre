@@ -559,11 +559,19 @@ def edit_image_endpoint(req: EditRequest):
         push_log("[API /edit] Requête rejetée : modèle pas encore prêt.")
         raise HTTPException(status_code=503, detail="Le modèle n'est pas encore prêt.")
 
+    if not _inference_lock.acquire(blocking=False):
+        raise HTTPException(
+            status_code=409,
+            detail="Une retouche est déjà en cours. Veuillez patienter.",
+        )
+    _set_status(processing=True)
     try:
         push_log("[API /edit] Réception d'une demande de retouche...")
         image = _decode_image_data(req.image_b64, "Image")
         mask = _decode_image_data(req.mask_b64, "Masque")
-        return _edit_decoded_images(image, mask, req)
+        return _edit_decoded_images(
+            image, mask, req, inference_lock_acquired=True
+        )
     except HTTPException:
         raise
     except InterruptedError as cancel_exc:
@@ -577,10 +585,16 @@ def edit_image_endpoint(req: EditRequest):
         err_text = f"{type(exc).__name__}: {exc}"
         push_log(f"[API /edit ERREUR] {err_text}")
         raise HTTPException(status_code=500, detail=err_text)
+    finally:
+        _set_status(processing=False)
+        _inference_lock.release()
 
 
 def _edit_decoded_images(
-    image: Image.Image, mask: Image.Image, req: EditRequest
+    image: Image.Image,
+    mask: Image.Image,
+    req: EditRequest,
+    inference_lock_acquired: bool = False,
 ) -> dict:
     cfg = _get_cached_config()
     merged_settings = {
@@ -588,7 +602,7 @@ def _edit_decoded_images(
         **normalize_settings(cfg.get("settings") or {}),
         **normalize_settings(req.settings or {}),
     }
-    if not _inference_lock.acquire(blocking=False):
+    if not inference_lock_acquired and not _inference_lock.acquire(blocking=False):
         raise HTTPException(
             status_code=409,
             detail="Une retouche est déjà en cours. Veuillez patienter.",
@@ -607,7 +621,8 @@ def _edit_decoded_images(
         _set_status(state="ready")
     finally:
         _set_status(processing=False)
-        _inference_lock.release()
+        if not inference_lock_acquired:
+            _inference_lock.release()
     buffer = io.BytesIO()
     output_img.save(buffer, format="PNG")
     result_b64 = (
@@ -636,9 +651,15 @@ async def edit_image_multipart_endpoint(
     status = _status_snapshot()
     if status["state"] != "ready" and engine.pipe is None:
         raise HTTPException(status_code=503, detail="Le modèle n'est pas encore prêt.")
-    decoded_image = await _read_upload(image, "Image")
-    decoded_mask = await _read_upload(mask, "Masque")
+    if not _inference_lock.acquire(blocking=False):
+        raise HTTPException(
+            status_code=409,
+            detail="Une retouche est déjà en cours. Veuillez patienter.",
+        )
+    _set_status(processing=True)
     try:
+        decoded_image = await _read_upload(image, "Image")
+        decoded_mask = await _read_upload(mask, "Masque")
         request = EditRequest(
             image_b64="",
             mask_b64="",
@@ -649,7 +670,11 @@ async def edit_image_multipart_endpoint(
             settings=_parse_form_json(settings),
         )
         return await run_in_threadpool(
-            _edit_decoded_images, decoded_image, decoded_mask, request
+            _edit_decoded_images,
+            decoded_image,
+            decoded_mask,
+            request,
+            True,
         )
     except HTTPException:
         raise
@@ -661,6 +686,9 @@ async def edit_image_multipart_endpoint(
         raise HTTPException(
             status_code=500, detail=f"{type(exc).__name__}: {exc}"
         ) from exc
+    finally:
+        _set_status(processing=False)
+        _inference_lock.release()
 
 
 @app.post("/api/edit/estimate-resolution")
@@ -725,7 +753,7 @@ def cancel_edit_endpoint():
     if not _status_snapshot()["processing"]:
         return {"ok": False, "message": "Aucune retouche en cours."}
     engine.request_cancel()
-    push_log("[API /edit] Annulation demandée ; application à la prochaine tuile.")
+    push_log("[API /edit] Arrêt immédiat du rendu demandé.")
     return {"ok": True}
 
 

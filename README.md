@@ -7,7 +7,7 @@ Application locale de retouche d'image par masque propulsée par **`briaai/Fibo-
 - **Adaptation NVIDIA automatique** : détecte la capacité de calcul CUDA, installe PyTorch CUDA 12.8 pour les architectures Blackwell SM 12.x, CUDA 12.4 pour les cartes NVIDIA compatibles plus anciennes, et affiche un diagnostic avant tout fallback CPU.
 - **Profils 6 Go / 8 Go VRAM** : streaming asynchrone CUDA (`use_stream`), offload par couches sur Qwen3-VL, plafonnement VRAM anti-spillover WDDM et recadrage intelligent (*smart crop* mono et multi-zones). Les performances réelles dépendent du pilote, de la carte et du modèle chargé.
 - **Assistant Prompt intégré** : extraction automatique de la description de la zone masquée par vision IA (Qwen3-VL), modifiable et soumissible depuis une popup.
-- **Interface complète** : gestion multi-versions (Originale, v1, v2…), comparateur Avant / Après entre versions, export **PNG / JPG / WEBP**, pinceau/gomme avec aperçu de taille, réglage de la teinte du masque, zoom avec déplacement au clic-molette, Annuler/Rétablir (`Ctrl+Z` / `Ctrl+Y`) et verrouillage de l'interface pendant les calculs GPU.
+- **Interface complète** : gestion multi-versions (Originale, v1, v2…), comparateur Avant / Après entre versions, export **PNG / JPG / WEBP**, pinceau/gomme avec aperçu de taille, réglage de la teinte du masque, zoom avec déplacement au clic-molette, Annuler/Rétablir (`Ctrl+Z` / `Ctrl+Y`) et indicateur de calcul GPU non bloquant avec arrêt immédiat du rendu.
 - **Historique mémoire borné** : les versions utilisent des `Blob` et des URL révoquées, avec limites de nombre et de poids.
 - **Interface bilingue et accessible** : français/anglais, navigation clavier, dialogues accessibles et outils de masque étendus.
 

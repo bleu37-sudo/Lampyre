@@ -23,9 +23,10 @@ def edit_image(
     settings: dict | None = None,
 ) -> Image.Image:
     t0 = time.perf_counter()
-    engine._cancel_event.clear()
+    engine._check_cancelled()
     engine.last_hq_stats = None
     plan = engine._resolve_processing_plan(image=image, mask=mask, settings=settings)
+    engine._check_cancelled()
     merged_settings = plan["settings"]
     max_side = plan["max_side"]
     adaptive_max_side = plan["adaptive_max_side"]
@@ -274,6 +275,7 @@ def edit_image(
             generator=generator,
             reference_count=reference_count,
         )
+        engine._check_cancelled()
 
         if has_mask_pixels:
             final_img = engine._paste_back_seamlessly(

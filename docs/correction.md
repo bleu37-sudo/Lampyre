@@ -73,7 +73,7 @@ La colonne « Atteignable via l'UI » indique si le bug se produit en usage norm
 
 ## Phase 5 — Évolutions fonctionnelles proposées
 
-1. **Annulation en mode standard** : aujourd'hui l'annulation (`cancelHQBtn`, `_check_cancelled`) n'existe qu'en mode HQ, entre les tuiles. L'étendre au mode multi-zones (entre les zones) et, si le pipeline le permet, entre les étapes (`callback_on_step_end`).
+1. **Annulation en mode standard** : traitée. Le signal d'arrêt est propagé au pipeline, contrôlé entre les étapes de diffusion et entre les zones, et reste accepté pendant le décodage de la requête.
 2. **Progression en temps réel** (SSE/WebSocket) au lieu du polling `/api/status`, et file d'attente de retouches.
 3. **Persistance de session** : sauvegarde du projet (image, versions, masques) dans `data\projects` et reprise après redémarrage.
 4. **Outils de masque** : sélection automatique (segmentation), lasso, remplissage, inversion, dilatation/érosion, import de masque.

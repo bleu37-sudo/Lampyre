@@ -67,7 +67,7 @@ function applySettingsToForm(s) {
       document.getElementById("telMaxSide").textContent =
         `${t.effective_max_edit_side || 768} px` +
         (t.effective_hq_tile_side
-          ? ` / HQ ${t.effective_hq_tile_side}px ${t.hq_tile_mode === "auto" ? "(auto)" : tr("(manual)", "(manuel)")}`
+          ? ` / ${tr("Tiles", "Tuiles")} ${t.effective_hq_tile_side}px ${t.hq_tile_mode === "auto" ? "(auto)" : tr("(manual)", "(manuel)")}`
           : "");
       document.getElementById("telRegion").textContent = t.last_edit_region || tr("None", "Aucune");
       const hq = t.last_hq_stats;
