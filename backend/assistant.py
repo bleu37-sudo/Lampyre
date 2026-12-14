@@ -1,3 +1,25 @@
+import json
+import re
+from functools import lru_cache
+from pathlib import Path
+
+
+PROMPT_TO_JSON_PATH = Path(__file__).resolve().parent / "prompts" / "prompt_to_json.md"
+
+
+@lru_cache(maxsize=1)
+def prompt_to_json_template() -> str:
+    try:
+        template = PROMPT_TO_JSON_PATH.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise RuntimeError(
+            f"Le modèle de transformation JSON est introuvable : {PROMPT_TO_JSON_PATH}"
+        ) from exc
+    if not template:
+        raise RuntimeError("Le modèle de transformation JSON est vide.")
+    return template
+
+
 def model_id(encoder_choice: str) -> str:
     return (
         "allenai/Molmo2-8B"
@@ -39,3 +61,133 @@ def bounded_token_count(value: int) -> int:
         return max(12, min(96, int(value)))
     except (TypeError, ValueError):
         return 48
+
+
+def enhance_instruction(
+    current_prompt: str,
+    mode: str = "detailed",
+    language: str = "fr",
+    has_image: bool = False,
+) -> str:
+    normalized_mode = (mode or "").strip().lower()
+    if normalized_mode not in ("detailed", "json"):
+        raise ValueError("Le mode d'amélioration doit être 'detailed' ou 'json'.")
+
+    if normalized_mode == "json":
+        return (
+            f"{prompt_to_json_template()}\n\n"
+            "USER INPUT\n"
+            f"{current_prompt.strip()}\n"
+        )
+
+    language_name = "English" if (language or "fr").strip().lower() == "en" else "French"
+    visual_context = (
+        "An image or masked crop is provided. Use only the visible evidence to ground your choices."
+        if has_image
+        else "No image is provided. Improve the user's intent without inventing unavailable visual facts."
+    )
+    output_language = (
+        "Write the analysis and the improved prompt in English."
+        if language_name == "English"
+        else "Rédige l'analyse et le prompt amélioré en français."
+    )
+    result_instruction = (
+        "For the ENHANCED_PROMPT, output one production-ready, detailed image-editing "
+        "prompt. Preserve the user's intent while clarifying the subject, edit, materials, "
+        "lighting, framing, background continuity, realistic integration, and constraints. "
+        "Do not invent an unrelated scene."
+    )
+
+    return (
+        "You are an expert image-editing prompt assistant. Analyze the current prompt briefly, "
+        "identify missing or ambiguous details, and then improve it.\n"
+        f"{visual_context}\n"
+        f"{output_language}\n"
+        f"CURRENT_PROMPT:\n{current_prompt.strip()}\n"
+        "Return the result in this exact format:\n"
+        "<analysis>one concise sentence</analysis>\n"
+        f"<enhanced_prompt>{'valid JSON object' if normalized_mode == 'json' else 'improved prompt'}</enhanced_prompt>\n"
+        f"{result_instruction}"
+    )
+
+
+def bounded_enhance_token_count(value: int | None, mode: str = "detailed") -> int:
+    normalized_mode = (mode or "").strip().lower()
+    default = 640 if normalized_mode == "json" else 320
+    try:
+        requested = default if value is None else int(value)
+    except (TypeError, ValueError):
+        requested = default
+    return max(64, min(1024, requested))
+
+
+def _extract_json_document(text: str) -> dict | None:
+    decoder = json.JSONDecoder()
+    for index, character in enumerate(text):
+        if character != "{":
+            continue
+        try:
+            value, _ = decoder.raw_decode(text[index:])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict):
+            return value
+    return None
+
+
+def parse_enhancement_output(raw_text: str, mode: str = "detailed") -> dict:
+    normalized_mode = (mode or "").strip().lower()
+    if normalized_mode not in ("detailed", "json"):
+        raise ValueError("Le mode d'amélioration doit être 'detailed' ou 'json'.")
+
+    cleaned = clean_generated_text(raw_text)
+    analysis = ""
+    analysis_match = re.search(
+        r"<analysis>\s*(.*?)\s*</analysis>",
+        cleaned,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if analysis_match:
+        analysis = clean_generated_text(analysis_match.group(1))
+
+    prompt_match = re.search(
+        r"<enhanced_prompt>\s*(.*?)\s*</enhanced_prompt>",
+        cleaned,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    enhanced = clean_generated_text(prompt_match.group(1)) if prompt_match else cleaned
+
+    if not analysis:
+        label_match = re.match(
+            r"^\s*(?:ANALYSE|ANALYSIS)\s*:\s*(.*?)(?:\n+\s*(?:PROMPT[^:\n]*|ENHANCED_PROMPT)\s*:|\Z)",
+            cleaned,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        if label_match:
+            analysis = clean_generated_text(label_match.group(1))
+            remainder = cleaned[label_match.end():].lstrip()
+            if remainder:
+                enhanced = remainder
+
+    if normalized_mode == "json":
+        value = _extract_json_document(enhanced)
+        if value is None:
+            return {
+                "analysis": analysis,
+                "enhanced_prompt": enhanced,
+                "mode": normalized_mode,
+                "valid_json": False,
+            }
+        return {
+            "analysis": analysis,
+            "enhanced_prompt": json.dumps(value, ensure_ascii=False, indent=2),
+            "mode": normalized_mode,
+            "valid_json": True,
+        }
+
+    return {
+        "analysis": analysis,
+        "enhanced_prompt": enhanced,
+        "mode": normalized_mode,
+        "valid_json": None,
+    }

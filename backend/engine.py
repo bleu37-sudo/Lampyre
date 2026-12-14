@@ -45,6 +45,7 @@ MODEL_ID = "briaai/Fibo-2.0-edit-turbo"
 PIXEL_ALIGNMENT = 16
 MIN_MODEL_SIDE = 512
 HQ_RETRY_STEP = 128
+PROMPT_CONTEXT_MAX_SIDE = 768
 VRAM_6GB_FALLBACK_MB = 4200
 VRAM_8GB_FALLBACK_MB = 5600
 
@@ -1575,6 +1576,208 @@ class FiboTurboEngine:
             "duration_ms": duration_ms,
             "peak_vram_mb": peak_mb,
         }
+
+    def _generate_assistant_text_with_molmo(
+        self,
+        instruction: str,
+        vis_img: Image.Image | None,
+        encoder_choice: str,
+        max_new_tokens: int,
+    ) -> str:
+        processor, model = self._load_molmo_encoder(encoder_choice)
+        content = []
+        if vis_img is not None:
+            content.append({"type": "image", "image": vis_img})
+        content.append({"type": "text", "text": instruction})
+        messages = [{"role": "user", "content": content}]
+        self.emit_log("[AIDE PROMPT] Amélioration du prompt avec Molmo2...")
+
+        inputs = processor.apply_chat_template(
+            messages,
+            tokenize=True,
+            add_generation_prompt=True,
+            return_tensors="pt",
+            return_dict=True,
+        )
+        target_dev = getattr(
+            model,
+            "device",
+            torch.device("cuda" if torch.cuda.is_available() else "cpu"),
+        )
+        inputs = {key: value.to(target_dev) for key, value in inputs.items()}
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+        with torch.inference_mode():
+            generated_ids = model.generate(
+                **inputs,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+            )
+        prompt_length = inputs["input_ids"].size(1)
+        generated_tokens = generated_ids[0, prompt_length:]
+        return assistant.clean_generated_text(
+            processor.tokenizer.decode(generated_tokens, skip_special_tokens=True)
+        )
+
+    def _generate_assistant_text_with_qwen(
+        self,
+        instruction: str,
+        vis_img: Image.Image | None,
+        max_new_tokens: int,
+    ) -> str:
+        te = getattr(self.pipe, "text_encoder", None)
+        proc = getattr(self.pipe, "processor", None)
+        if te is None or proc is None:
+            raise RuntimeError(
+                "L'encodeur vision-langage (Qwen3-VL) n'est pas disponible dans le pipeline."
+            )
+
+        image_prefix = (
+            "<|vision_start|><|image_pad|><|vision_end|>"
+            if vis_img is not None
+            else ""
+        )
+        prompt_txt = (
+            "<|im_start|>user\n"
+            f"{image_prefix}{instruction}"
+            "<|im_end|>\n<|im_start|>assistant\n"
+        )
+        processor_kwargs = {"text": [prompt_txt], "return_tensors": "pt"}
+        if vis_img is not None:
+            processor_kwargs["images"] = [vis_img]
+        target_dev = (
+            "cuda" if (self.device == "cuda" and torch.cuda.is_available()) else "cpu"
+        )
+        self.emit_log("[AIDE PROMPT] Amélioration du prompt avec Qwen3-VL...")
+        if target_dev == "cuda":
+            try:
+                torch.cuda.reset_peak_memory_stats()
+            except Exception as exc:
+                logger.debug("Réinitialisation CUDA indisponible: %s", exc)
+
+        inputs = proc(**processor_kwargs).to(target_dev)
+        eos_id = getattr(proc.tokenizer, "eos_token_id", None)
+        generated_ids = []
+        try:
+            te_params = set(inspect.signature(te.forward).parameters.keys())
+        except Exception as exc:
+            logger.debug(
+                "Signature du text encoder indisponible; past_key_values utilisé: %s",
+                exc,
+            )
+            te_params = set()
+        cache_kw = "cache" if "cache" in te_params else "past_key_values"
+
+        with torch.inference_mode():
+            out = te(**inputs, use_cache=True)
+            past = getattr(out, "past_key_values", None)
+            next_tok = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
+            for _ in range(max_new_tokens):
+                tok_id = int(next_tok.item())
+                if eos_id is not None and tok_id == eos_id:
+                    break
+                generated_ids.append(tok_id)
+                step_kwargs = {"input_ids": next_tok, "use_cache": True}
+                if past is not None:
+                    step_kwargs[cache_kw] = past
+                out = te(**step_kwargs)
+                past = getattr(out, "past_key_values", None)
+                next_tok = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
+
+        return assistant.clean_generated_text(
+            proc.tokenizer.decode(generated_ids, skip_special_tokens=True)
+        )
+
+    @serialized_operation
+    def enhance_prompt(
+        self,
+        prompt: str,
+        mode: str = "detailed",
+        language: str = "fr",
+        image: Image.Image | None = None,
+        mask: Image.Image | None = None,
+        max_new_tokens: int | None = None,
+        settings: dict | None = None,
+    ) -> dict:
+        """Analyse et améliore un prompt de retouche avec ou sans contexte visuel."""
+        clean_prompt = (prompt or "").strip()
+        if not clean_prompt:
+            raise ValueError("Veuillez saisir un prompt à améliorer.")
+        normalized_mode = (mode or "").strip().lower()
+        if normalized_mode not in ("detailed", "json"):
+            raise ValueError("Le mode d'amélioration doit être 'detailed' ou 'json'.")
+        if normalized_mode == "json" and image is None:
+            raise ValueError(
+                "Une image est requise pour transformer le prompt en JSON."
+            )
+
+        started = time.perf_counter()
+        vis_img = None
+        context_label = "texte seul"
+        if image is not None:
+            full_rgb = image.convert("RGB")
+            bbox = None
+            if mask is not None:
+                mask_l = mask.convert("L").resize(
+                    full_rgb.size, Image.Resampling.NEAREST
+                )
+                bbox = mask_l.point(lambda value: 255 if value >= 128 else 0).getbbox()
+            if bbox is not None:
+                vis_img = full_rgb.crop(bbox)
+                context_label = "crop masqué"
+            else:
+                vis_img = full_rgb.copy()
+                context_label = "image complète"
+            vis_img.thumbnail(
+                (PROMPT_CONTEXT_MAX_SIDE, PROMPT_CONTEXT_MAX_SIDE),
+                Image.Resampling.LANCZOS,
+            )
+
+        if self.pipe is None:
+            self.load_model(settings=settings)
+        instruction = assistant.enhance_instruction(
+            clean_prompt,
+            mode=normalized_mode,
+            language=language,
+            has_image=vis_img is not None,
+        )
+        token_limit = assistant.bounded_enhance_token_count(
+            max_new_tokens, normalized_mode
+        )
+        encoder_choice = normalize_settings(settings).get(
+            "prompt_encoder", "qwen3-vl"
+        )
+
+        try:
+            if encoder_choice.startswith("molmo2"):
+                generated = self._generate_assistant_text_with_molmo(
+                    instruction=instruction,
+                    vis_img=vis_img,
+                    encoder_choice=encoder_choice,
+                    max_new_tokens=token_limit,
+                )
+            else:
+                generated = self._generate_assistant_text_with_qwen(
+                    instruction=instruction,
+                    vis_img=vis_img,
+                    max_new_tokens=token_limit,
+                )
+            parsed = assistant.parse_enhancement_output(generated, normalized_mode)
+            if normalized_mode == "json" and not parsed["valid_json"]:
+                raise ValueError(
+                    "Le modèle n'a pas renvoyé un JSON valide. Veuillez relancer l'amélioration."
+                )
+            duration_ms = round((time.perf_counter() - started) * 1000.0, 1)
+            self.emit_log(
+                f"[AIDE PROMPT OK] Prompt amélioré en mode {normalized_mode} "
+                f"({context_label}) en {duration_ms / 1000.0:.1f}s."
+            )
+            return {
+                **parsed,
+                "duration_ms": duration_ms,
+            }
+        finally:
+            self.flush_vram("fin amélioration du prompt")
 
     @serialized_operation
     def describe_masked_region(

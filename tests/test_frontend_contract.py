@@ -15,6 +15,7 @@ SCRIPT_MODULES = [
     "versions.js",
     "settings.js",
     "processing.js",
+    "prompt-editor.js",
     "app.js",
 ]
 STYLES = ROOT / "frontend" / "styles.css"
@@ -95,6 +96,28 @@ class FrontendContractTests(unittest.TestCase):
         for module in SCRIPT_MODULES:
             self.assertIn(f'src="/{module}"', self.html)
         self.assertLess(len(SCRIPT.read_text(encoding="utf-8")), 70000)
+
+    def test_prompt_editor_expands_collapses_and_preserves_json_workflows(self):
+        self.assertIn('id="promptEditorShell"', self.html)
+        self.assertIn('id="collapsePromptBtn"', self.html)
+        self.assertIn('<textarea\n          id="promptInput"', self.html)
+        self.assertIn('data-action="runPromptEnhancement"', self.html)
+        self.assertIn('data-args=\'["detailed"]\'', self.html)
+        self.assertIn('data-args=\'["json"]\'', self.html)
+        self.assertIn("height: min(66.67vh", self.styles)
+        self.assertIn("function expandPromptEditor()", self.script)
+        self.assertIn("function collapsePromptEditor()", self.script)
+        self.assertIn("function formatPromptJson()", self.script)
+        self.assertIn('event.ctrlKey || event.metaKey', self.script)
+        self.assertIn('(mode === "json" ||', self.script)
+        self.assertIn('mode === "json" && !imageLoaded', self.script)
+        self.assertIn('rows="3"', self.html)
+        self.assertIn('id="promptEditorResizer"', self.html)
+        self.assertIn('role="separator"', self.html)
+        self.assertIn("function setPromptInputHeight(nextHeight)", self.script)
+        self.assertIn('addEventListener("pointermove"', self.script)
+        self.assertIn('addEventListener("keydown"', self.script)
+        self.assertIn("--prompt-input-height", self.styles)
 
     def test_mask_tools_and_binary_save_contract(self):
         self.assertNotIn("fillMaskBtn", self.source)

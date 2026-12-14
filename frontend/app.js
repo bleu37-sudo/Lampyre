@@ -145,7 +145,14 @@
     });
 
     document.getElementById("promptInput").addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey) {
+      const expanded = document.getElementById("promptEditorShell").classList.contains("expanded");
+      if (
+        e.key === "Enter"
+        && !e.shiftKey
+        && !e.ctrlKey
+        && !e.metaKey
+        && !expanded
+      ) {
         e.preventDefault();
         if (!isProcessing && modelReady && imageLoaded) runEdit();
       }
@@ -609,7 +616,7 @@
     function updateActionButtons() {
       document.getElementById("applyBtn").disabled = isProcessing || !(modelReady && imageLoaded);
       updateRenderCountControls();
-      document.getElementById("promptHelperBtn").disabled = isProcessing || !(modelReady && imageLoaded);
+      document.getElementById("promptHelperBtn").disabled = isProcessing || !modelReady;
       document.getElementById("clearMaskBtn").disabled = isProcessing || !imageLoaded;
       document.getElementById("importMaskBtn").disabled = isProcessing || !imageLoaded;
       document.getElementById("saveMaskBtn").disabled = isProcessing || !imageLoaded;
@@ -620,6 +627,7 @@
       document.getElementById("versionsToggleBtn").disabled = !imageLoaded;
       document.getElementById("compareToggleBtn").disabled = !(imageLoaded && versions.length >= 2);
       updateHistoryButtons();
+      updatePromptEditorControls();
     }
 
     document.getElementById("fileInput").addEventListener("change", (e) => {
@@ -694,6 +702,7 @@
       maskCanvas.classList.toggle("rectangle-mode", mode === "rectangle");
       document.getElementById("selectionRectangle").style.display = "none";
       document.getElementById("promptInput").value = "";
+      collapsePromptEditor();
       document.getElementById("workspace").style.display = "none";
       document.getElementById("zoomBar").style.display = "none";
       dropBox.style.display = "block";
@@ -1377,6 +1386,7 @@
       if (isProcessing) return;
       const text = document.getElementById("helperPromptArea").value.trim();
       document.getElementById("promptInput").value = text;
+      updatePromptEditorControls();
       closePromptHelper();
       if (text) showToast(tr("Prompt copied to the editing bar.", "Prompt copié dans la barre d'édition."), "ok");
     }
@@ -1385,6 +1395,7 @@
       if (isProcessing) return;
       const text = document.getElementById("helperPromptArea").value.trim();
       document.getElementById("promptInput").value = text;
+      updatePromptEditorControls();
       closeDialog(document.getElementById("promptHelperModal"), false);
       runEdit();
     }
@@ -1451,7 +1462,10 @@
     }
 
     document.getElementById("promptPresetSelect").addEventListener("change", (event) => {
-      if (event.target.value) document.getElementById("promptInput").value = event.target.value;
+      if (event.target.value) {
+        document.getElementById("promptInput").value = event.target.value;
+        updatePromptEditorControls();
+      }
     });
 
     function applyLanguage(nextLanguage) {
@@ -1468,6 +1482,7 @@
       document.title = tr("Lampyre — AI Photo Editor", "Lampyre — Retouche Photo IA");
       if (renderVersionsPanel && versions.length > 0) renderVersionsPanel();
       renderPromptHistory();
+      updatePromptEditorControls();
       try {
         localStorage.setItem(LANGUAGE_STORAGE_KEY, language);
       } catch (_) {}

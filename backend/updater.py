@@ -403,6 +403,7 @@ class Updater:
         required = [
             package_root / "launcher.py",
             package_root / "backend" / "server.py",
+            package_root / "backend" / "prompts" / "prompt_to_json.md",
             package_root / "frontend" / "index.html",
             package_root / "frontend" / "styles.css",
             package_root / "frontend" / "api.js",
@@ -411,6 +412,7 @@ class Updater:
             package_root / "frontend" / "history.js",
             package_root / "frontend" / "versions.js",
             package_root / "frontend" / "settings.js",
+            package_root / "frontend" / "prompt-editor.js",
             package_root / "frontend" / "app.js",
             package_root / "frontend" / "lampyre_fin_traitement.wav",
             package_root / "Lancer_Lampyre.bat",

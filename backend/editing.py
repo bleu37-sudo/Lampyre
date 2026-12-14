@@ -1,4 +1,5 @@
 import gc
+import json
 import logging
 import time
 
@@ -10,6 +11,43 @@ from backend.config import DEFAULT_SETTINGS, resolve_edit_mode
 logger = logging.getLogger("LampyreEditing")
 VAE_TILING_THRESHOLD = 512
 MIN_HQ_FALLBACK_SIDE = 512
+
+
+def build_effective_prompt(
+    prompt: str,
+    has_mask_pixels: bool,
+    has_native_mask: bool,
+) -> str:
+    clean_prompt = (prompt or "").strip()
+    if has_mask_pixels and not has_native_mask:
+        if not clean_prompt:
+            return (
+                "Remove the object or content inside the red-highlighted masked area "
+                "and fill in the background naturally, matching surrounding textures, "
+                "lighting, and perspective. Keep the rest of the image unchanged."
+            )
+        try:
+            structured_prompt = json.loads(clean_prompt)
+        except json.JSONDecodeError:
+            structured_prompt = None
+        if isinstance(structured_prompt, dict):
+            constraints = structured_prompt.get("constraints")
+            if not isinstance(constraints, list):
+                constraints = []
+            constraints.append(
+                "Apply the edit only inside the red-highlighted masked area. "
+                "Keep the rest of the image completely unchanged and blend seamlessly."
+            )
+            structured_prompt["constraints"] = constraints
+            return json.dumps(structured_prompt, ensure_ascii=False)
+        return (
+            f"In the red-highlighted masked area, {clean_prompt}. "
+            "Keep the rest of the image completely unchanged and blend seamlessly."
+        )
+    return clean_prompt or (
+        "Remove the masked object or region cleanly and fill in the background naturally "
+        "matching surrounding textures, lighting, and perspective."
+    )
 
 
 def edit_image(
@@ -66,22 +104,11 @@ def edit_image(
     accepted = engine._get_pipe_call_params()
     has_native_mask = any(k in accepted for k in ("mask_image", "mask", "inpaint_mask", "edit_mask"))
 
-    if has_mask_pixels and not has_native_mask:
-        if clean_prompt:
-            effective_prompt = (
-                f"In the red-highlighted masked area, {clean_prompt}. "
-                "Keep the rest of the image completely unchanged and blend seamlessly."
-            )
-        else:
-            effective_prompt = (
-                "Remove the object or content inside the red-highlighted masked area and fill in the background naturally, "
-                "matching surrounding textures, lighting, and perspective. Keep the rest of the image unchanged."
-            )
-    else:
-        effective_prompt = clean_prompt or (
-            "Remove the masked object or region cleanly and fill in the background naturally "
-            "matching surrounding textures, lighting, and perspective."
-        )
+    effective_prompt = build_effective_prompt(
+        clean_prompt,
+        has_mask_pixels=has_mask_pixels,
+        has_native_mask=has_native_mask,
+    )
 
     edit_mode = engine._resolve_request_edit_mode(
         merged_settings,

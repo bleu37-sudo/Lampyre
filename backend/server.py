@@ -51,6 +51,7 @@ FRONTEND_JS_FILES = {
         "versions.js",
         "settings.js",
         "processing.js",
+        "prompt-editor.js",
         "app.js",
     )
 }
@@ -130,6 +131,14 @@ class DescribeRequest(BaseModel):
     image_b64: str
     mask_b64: str = ""
     language: str = "fr"
+
+
+class EnhancePromptRequest(BaseModel):
+    prompt: str
+    mode: str = "detailed"
+    language: str = "fr"
+    image_b64: str = ""
+    mask_b64: str = ""
 
 
 class AuthRequest(BaseModel):
@@ -520,6 +529,7 @@ def get_status():
                 "auto_global_hr": True,
                 "upscale": True,
                 "upscale_factors": [2, 4],
+                "prompt_enhancement": True,
             },
             "image_transport": "multipart",
         },
@@ -1107,6 +1117,142 @@ async def describe_region_multipart_endpoint(
         raise HTTPException(
             status_code=500, detail=f"{type(exc).__name__}: {exc}"
         ) from exc
+    finally:
+        _set_status(processing=False)
+        _inference_lock.release()
+    cfg = _get_cached_config()
+    return {
+        **info,
+        "telemetry": engine.get_vram_and_model_info(
+            settings=cfg.get("settings")
+        ),
+    }
+
+
+@app.post("/api/enhance-prompt")
+def enhance_prompt_endpoint(req: EnhancePromptRequest):
+    status = _status_snapshot()
+    if status["state"] != "ready" and engine.pipe is None:
+        raise HTTPException(status_code=503, detail="Le modèle n'est pas encore prêt.")
+    if not req.prompt.strip():
+        raise HTTPException(status_code=400, detail="Veuillez saisir un prompt à améliorer.")
+    if req.mode.strip().lower() not in ("detailed", "json"):
+        raise HTTPException(
+            status_code=400,
+            detail="Le mode d'amélioration doit être 'detailed' ou 'json'.",
+        )
+    if req.mode.strip().lower() == "json" and not req.image_b64.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Une image est requise pour transformer le prompt en JSON.",
+        )
+
+    try:
+        image = (
+            _decode_image_data(req.image_b64, "Image")
+            if req.image_b64.strip()
+            else None
+        )
+        mask = (
+            _decode_image_data(req.mask_b64, "Masque")
+            if req.mask_b64.strip()
+            else None
+        )
+        if not _inference_lock.acquire(blocking=False):
+            raise HTTPException(
+                status_code=409,
+                detail="Un traitement GPU est déjà en cours. Veuillez patienter.",
+            )
+        _set_status(processing=True)
+        try:
+            cfg = _get_cached_config()
+            info = engine.enhance_prompt(
+                prompt=req.prompt,
+                mode=req.mode,
+                language=req.language,
+                image=image,
+                mask=mask,
+                settings=cfg.get("settings"),
+            )
+            _set_status(state="ready")
+        finally:
+            _set_status(processing=False)
+            _inference_lock.release()
+        cfg = _get_cached_config()
+        return {
+            **info,
+            "telemetry": engine.get_vram_and_model_info(
+                settings=cfg.get("settings")
+            ),
+        }
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        err_text = f"{type(exc).__name__}: {exc}"
+        push_log(f"[API /enhance-prompt] ERREUR {err_text}")
+        raise HTTPException(status_code=500, detail=err_text) from exc
+
+
+@app.post("/api/enhance-prompt-multipart")
+async def enhance_prompt_multipart_endpoint(
+    prompt: str = Form(...),
+    mode: str = Form("detailed"),
+    language: str = Form("fr"),
+    image: UploadFile | None = File(None),
+    mask: UploadFile | None = File(None),
+):
+    request = EnhancePromptRequest(
+        prompt=prompt,
+        mode=mode,
+        language=language,
+    )
+    status = _status_snapshot()
+    if status["state"] != "ready" and engine.pipe is None:
+        raise HTTPException(status_code=503, detail="Le modèle n'est pas encore prêt.")
+    if not request.prompt.strip():
+        raise HTTPException(status_code=400, detail="Veuillez saisir un prompt à améliorer.")
+    if request.mode.strip().lower() not in ("detailed", "json"):
+        raise HTTPException(
+            status_code=400,
+            detail="Le mode d'amélioration doit être 'detailed' ou 'json'.",
+        )
+    if request.mode.strip().lower() == "json" and image is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Une image est requise pour transformer le prompt en JSON.",
+        )
+
+    decoded_image = await _read_upload(image, "Image") if image is not None else None
+    decoded_mask = await _read_upload(mask, "Masque") if mask is not None else None
+    if not _inference_lock.acquire(blocking=False):
+        raise HTTPException(
+            status_code=409,
+            detail="Un traitement GPU est déjà en cours. Veuillez patienter.",
+        )
+    _set_status(processing=True)
+    try:
+        cfg = _get_cached_config()
+        info = await run_in_threadpool(
+            engine.enhance_prompt,
+            request.prompt,
+            request.mode,
+            request.language,
+            decoded_image,
+            decoded_mask,
+            None,
+            cfg.get("settings"),
+        )
+        _set_status(state="ready")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        err_text = f"{type(exc).__name__}: {exc}"
+        push_log(f"[API /enhance-prompt-multipart] ERREUR {err_text}")
+        raise HTTPException(status_code=500, detail=err_text) from exc
     finally:
         _set_status(processing=False)
         _inference_lock.release()

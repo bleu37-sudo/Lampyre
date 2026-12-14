@@ -27,7 +27,7 @@
       }
 
       const editControls = document.querySelectorAll(
-        ".mask-toolbar button, .mask-toolbar input, #applyBtn, #promptHelperBtn, #renderCountDecreaseBtn, #renderCountIncreaseBtn"
+        ".mask-toolbar button, .mask-toolbar input, #applyBtn, #promptEditorShell button, #promptEditorShell input, #renderCountDecreaseBtn, #renderCountIncreaseBtn"
       );
       editControls.forEach((el) => {
         if (isProcessing) {

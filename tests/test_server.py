@@ -104,6 +104,13 @@ class ServerEndpointTests(unittest.TestCase):
             self.client.post("/api/describe-region", json=self.describe_payload()).status_code,
             503,
         )
+        self.assertEqual(
+            self.client.post(
+                "/api/enhance-prompt",
+                json={"prompt": "Améliorer la lumière", "mode": "detailed"},
+            ).status_code,
+            503,
+        )
 
     def test_status_advertises_and_serves_split_frontend_multipart(self):
         status = self.client.get("/api/status")
@@ -121,6 +128,7 @@ class ServerEndpointTests(unittest.TestCase):
             "versions.js",
             "settings.js",
             "processing.js",
+            "prompt-editor.js",
         ):
             self.assertEqual(self.client.get(f"/{module}").status_code, 200)
         self.assertEqual(self.client.get("/app.js").status_code, 200)
@@ -329,6 +337,78 @@ class ServerEndpointTests(unittest.TestCase):
             response = self.client.post("/api/edit", json=self.edit_payload())
         self.assertEqual(response.status_code, 400)
         self.assertIn("trop grande", response.json()["detail"])
+
+    def test_prompt_enhancement_endpoints_validate_and_forward_requests(self):
+        empty = self.client.post(
+            "/api/enhance-prompt",
+            json={"prompt": "  ", "mode": "detailed"},
+        )
+        self.assertEqual(empty.status_code, 400)
+
+        invalid_mode = self.client.post(
+            "/api/enhance-prompt",
+            json={"prompt": "Rendre la peau naturelle", "mode": "other"},
+        )
+        self.assertEqual(invalid_mode.status_code, 400)
+
+        missing_image = self.client.post(
+            "/api/enhance-prompt",
+            json={"prompt": "Fermer les yeux", "mode": "json"},
+        )
+        self.assertEqual(missing_image.status_code, 400)
+        self.assertIn("image est requise", missing_image.json()["detail"])
+
+        enhanced = {
+            "analysis": "Plus de précision est nécessaire.",
+            "enhanced_prompt": "Rendre la peau naturelle tout en conservant les pores.",
+            "mode": "detailed",
+            "valid_json": None,
+            "duration_ms": 12.5,
+        }
+        with patch.object(
+            server.engine, "enhance_prompt", return_value=enhanced
+        ) as enhance:
+            response = self.client.post(
+                "/api/enhance-prompt",
+                json={
+                    "prompt": "Peau naturelle",
+                    "mode": "detailed",
+                    "language": "fr",
+                    "image_b64": image_b64(),
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["enhanced_prompt"], enhanced["enhanced_prompt"])
+        self.assertIsNotNone(enhance.call_args.kwargs["image"])
+        self.assertEqual(enhance.call_args.kwargs["mode"], "detailed")
+
+        with patch.object(
+            server.engine, "enhance_prompt", return_value={
+                **enhanced,
+                "mode": "json",
+                "enhanced_prompt": '{"edit_instruction":"peau naturelle"}',
+                "valid_json": True,
+            }
+        ):
+            multipart = self.client.post(
+                "/api/enhance-prompt-multipart",
+                files={"image": ("image.png", image_bytes(), "image/png")},
+                data={"prompt": "Peau naturelle", "mode": "json", "language": "fr"},
+            )
+        self.assertEqual(multipart.status_code, 200)
+        self.assertTrue(multipart.json()["valid_json"])
+
+    def test_prompt_enhancement_returns_409_while_gpu_lock_is_held(self):
+        acquired = server._inference_lock.acquire(blocking=False)
+        self.assertTrue(acquired)
+        try:
+            response = self.client.post(
+                "/api/enhance-prompt",
+                json={"prompt": "Améliorer la lumière", "mode": "detailed"},
+            )
+            self.assertEqual(response.status_code, 409)
+        finally:
+            server._inference_lock.release()
 
     def test_large_image_resolution_metadata_does_not_upload_pixels(self):
         response = self.client.post(

@@ -29,12 +29,17 @@ class Response:
 
 def complete_release_files(root: Path, marker: str = "new"):
     (root / "backend").mkdir(parents=True)
+    (root / "backend" / "prompts").mkdir(parents=True)
     (root / "frontend").mkdir(parents=True)
     (root / "launcher.py").write_text(f"# {marker}", encoding="utf-8")
     (root / "backend" / "server.py").write_text(f"# {marker}", encoding="utf-8")
     (root / "frontend" / "index.html").write_text(marker, encoding="utf-8")
     (root / "frontend" / "styles.css").write_text("/* marker */", encoding="utf-8")
     (root / "frontend" / "app.js").write_text("// marker", encoding="utf-8")
+    (root / "frontend" / "prompt-editor.js").write_text("// marker", encoding="utf-8")
+    (root / "backend" / "prompts" / "prompt_to_json.md").write_text(
+        "Prompt template marker", encoding="utf-8"
+    )
     for module in (
         "api.js",
         "media.js",

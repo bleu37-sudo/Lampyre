@@ -616,19 +616,63 @@
   </div>
 
   <div class="toolbar" id="mainToolbar">
-    <div class="prompt-controls">
-      <button class="secondary" id="promptHelperBtn" data-action="openPromptHelper" disabled title="Extraire le prompt de la zone masquée et le modifier">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="width:16px;height:16px;">
-          <path d="m12 3 1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3Z" />
-          <path d="m19 16 .8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16Z" />
-        </svg>
-        Aide prompt
-      </button>
-      <input
-        type="text"
-        id="promptInput"
-        placeholder="Décrivez la retouche (ou laissez vide pour effacer l'élément)"
-      />
+    <div class="prompt-controls prompt-editor-shell" id="promptEditorShell">
+      <div class="prompt-editor-header" id="promptEditorHeader">
+        <button class="secondary prompt-help-button" id="promptHelperBtn" data-action="openPromptAssistPanel" disabled title="Analyser et améliorer le prompt actuel">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m12 3 1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3Z" />
+            <path d="m19 16 .8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16Z" />
+          </svg>
+          Aide prompt
+        </button>
+        <div class="prompt-editor-tools">
+          <button class="secondary" id="enhanceDetailedBtn" data-action="runPromptEnhancement" data-args='["detailed"]' disabled>Améliorer en détail</button>
+          <button class="secondary" id="enhanceJsonBtn" data-action="runPromptEnhancement" data-args='["json"]' disabled>Structurer en JSON</button>
+          <button class="secondary" id="extractPromptBtn" data-action="openPromptHelper" disabled>Analyser la zone</button>
+          <label class="prompt-context-option" for="promptUseImageContext">
+            <input type="checkbox" id="promptUseImageContext" checked />
+            Contexte image
+          </label>
+          <button class="secondary" id="formatJsonBtn" data-action="formatPromptJson" disabled>Formater JSON</button>
+          <span class="prompt-json-status" id="promptJsonStatus" aria-live="polite"></span>
+          <span class="prompt-editor-count" id="promptEditorCount">0 caractère · 1 ligne</span>
+        </div>
+        <button class="secondary prompt-collapse-button" id="collapsePromptBtn" data-action="collapsePromptEditor" aria-label="Réduire la zone de prompt">Réduire</button>
+      </div>
+
+      <div class="prompt-editor-body">
+        <label class="sr-only" for="promptInput">Prompt de retouche</label>
+        <textarea
+          id="promptInput"
+          rows="3"
+          placeholder="Décrivez la retouche (ou laissez vide pour effacer l'élément)"
+          aria-expanded="false"
+          spellcheck="true"
+        ></textarea>
+
+        <div
+          class="prompt-editor-resizer"
+          id="promptEditorResizer"
+          role="separator"
+          tabindex="0"
+          aria-orientation="horizontal"
+          aria-label="Ajuster la hauteur entre le prompt saisi et le prompt généré"
+        ></div>
+
+        <section class="prompt-enhancement-panel" id="promptEnhancementPanel" aria-live="polite">
+          <div class="prompt-enhancement-heading">
+            <strong>Prompt généré</strong>
+            <span id="promptEnhancementMode"></span>
+          </div>
+          <p id="promptEnhancementAnalysis">Le prompt amélioré apparaîtra ici après l'analyse.</p>
+          <pre id="promptEnhancementPreview">Aucun prompt généré pour le moment.</pre>
+          <div class="prompt-enhancement-actions">
+            <button class="secondary" data-action="cancelPromptEnhancement">Annuler</button>
+            <button class="secondary" id="applyEnhancedPromptBtn" data-action="applyEnhancedPrompt">Appliquer</button>
+            <button id="applyEnhancedPromptAndRunBtn" data-action="applyEnhancedPrompt" data-args="[true]">Appliquer &amp; retoucher</button>
+          </div>
+        </section>
+      </div>
     </div>
     <div class="prompt-presets">
       <label class="sr-only" for="promptPresetSelect">Prompts enregistrés</label>
@@ -654,6 +698,7 @@
   <script src="/versions.js" defer></script>
   <script src="/settings.js" defer></script>
   <script src="/processing.js" defer></script>
+  <script src="/prompt-editor.js" defer></script>
   <script src="/app.js" defer></script>
 </body>
 </html>
