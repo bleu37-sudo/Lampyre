@@ -223,6 +223,24 @@ class FrontendContractTests(unittest.TestCase):
         self.assertIn("function updateUpscaleSelection(", self.script)
         self.assertIn('"/api/upscale"', self.script)
 
+    def test_english_static_translations_cover_visible_controls(self):
+        required_translations = (
+            "Activer le gestionnaire Low-VRAM modulaire",
+            "Profil Low-VRAM",
+            "Coefficient de sécurité VRAM",
+            "Budget sûr / working",
+            "Options Low-VRAM avancées",
+            "Mémoire hôte pinnée",
+            "Quantification transformer",
+            "Streaming des blocs DiT",
+            "Préchargement asynchrone",
+            "Préserver les couches sensibles",
+            "Guidance scale",
+        )
+        i18n = (ROOT / "frontend" / "i18n.js").read_text(encoding="utf-8")
+        for french in required_translations:
+            self.assertIn(f'["{french}",', i18n)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,14 +2,34 @@
 
 Application locale de retouche d'image par masque propulsée par **`briaai/Fibo-2.0-edit-turbo`** sur GPU NVIDIA, avec des profils mémoire ciblant les cartes dès **6 Go de VRAM**.
 
-## Fonctionnalités
-- **Installation 1-clic sous Windows** : environnement Python 3.11 portable, Redistributable Microsoft Visual C++ x64 et PyTorch CUDA installés automatiquement au premier lancement via `Lancer_Lampyre.bat`.
-- **Adaptation NVIDIA automatique** : détecte la capacité de calcul CUDA, installe PyTorch CUDA 12.8 pour les architectures Blackwell SM 12.x, CUDA 12.4 pour les cartes NVIDIA compatibles plus anciennes, et affiche un diagnostic avant tout fallback CPU.
-- **Profils 6 Go / 8 Go VRAM** : streaming asynchrone CUDA (`use_stream`), offload par couches sur Qwen3-VL, plafonnement VRAM anti-spillover WDDM et recadrage intelligent (*smart crop* mono et multi-zones). Les performances réelles dépendent du pilote, de la carte et du modèle chargé.
-- **Assistant Prompt intégré** : extraction automatique de la description de la zone masquée par vision IA (Qwen3-VL), modifiable et soumissible depuis une popup.
-- **Interface complète** : gestion multi-versions (Originale, v1, v2…), comparateur Avant / Après entre versions, export **PNG / JPG / WEBP**, pinceau/gomme avec aperçu de taille, réglage de la teinte du masque, zoom avec déplacement au clic-molette, Annuler/Rétablir (`Ctrl+Z` / `Ctrl+Y`) et indicateur de calcul GPU non bloquant avec arrêt immédiat du rendu.
-- **Historique mémoire borné** : les versions utilisent des `Blob` et des URL révoquées, avec limites de nombre et de poids.
-- **Interface bilingue et accessible** : français/anglais, navigation clavier, dialogues accessibles et outils de masque étendus.
+## Fonctionnalités principales
+
+- **Retouche locale par masque** : sélectionnez une photo, peignez la zone à modifier, décrivez la transformation et lancez Fibo 2.0 Edit Turbo. Lampyre traite uniquement la zone utile ou les tuiles nécessaires pour limiter l'usage mémoire.
+- **Outils de masque complets** : pinceau, gomme, lasso polygonal, sélection rectangulaire, taille du pinceau, teinte du masque, effacement global, inversion, import et export du masque.
+- **Assistant Prompt intégré** : extrait automatiquement une description de la zone masquée avec Qwen3-VL, Molmo2-4B ou Molmo2-8B, puis permet de modifier le prompt. Des modèles rapides sont proposés pour remplacer, supprimer, recolorer ou améliorer lumière et texture.
+- **Prompts réutilisables** : historique des prompts, enregistrement d'un prompt personnalisé et choix direct depuis l'interface.
+- **Chargement simple** : glisser-déposer, sélecteur de fichier ou collage depuis le presse-papiers. Une décision de résolution peut être demandée pour les grandes images.
+- **Multi-rendus** : générez plusieurs variantes avec des graines différentes et conservez plusieurs versions dans la même session.
+- **Versions et comparaison** : gestion Originale/v1/v2…, activation ou suppression de chaque version, téléchargement individuel et comparateur interactif Avant / Après.
+- **Export** : enregistrer la version active au format **PNG, JPG ou WEBP**.
+- **Agrandissement avec IA** : agrandissement ×2 ou ×4 via Kandinsky ImageSR, téléchargement automatique du modèle ImageSR lors du premier usage.
+- **Zoom et déplacement** : zoom, ajustage à l'écran, déplacement au clic-molette ou depuis la barre d'outils.
+- **Annuler/Rétablir** : historique des tracés de masque avec `Ctrl+Z`, `Ctrl+Y` et les boutons dédiés.
+- **Contrôle du rendu** : indicateur non bloquant, chronométrage, journaux de traitement et possibilité de demander l'annulation des rendus haute résolution.
+- **Interface bilingue** : français et anglais, avec navigation clavier et dialogues accessibles.
+- **Télémétrie VRAM** : GPU, mémoire libre/allouée, modèle chargé, dtype, stratégie d'offload, profil actif, région de rendu, temps d'inférence et pic VRAM.
+- **Installation et mises à jour Windows 1-clic** : Python 3.11 portable, Redistributable Visual C++ x64 et PyTorch CUDA installés automatiquement lors du premier lancement.
+- **Sécurité locale** : serveur sur `127.0.0.1`, jeton de session, restrictions d'origine/hôte, validation des images et données utilisateur conservées dans `data\`.
+
+## Adaptation GPU
+
+Lampyre détecte automatiquement la carte NVIDIA et sélectionne une distribution PyTorch compatible :
+
+- PyTorch CUDA 12.8 pour les architectures Blackwell SM 12.x et séries RTX 50 ;
+- PyTorch CUDA 12.4 pour les autres GPU NVIDIA compatibles ;
+- repli de diagnostic en mode CPU lorsque CUDA n'est pas disponible.
+
+Les profils 6 Go / 8 Go utilisent l'offload par blocs, le streaming asynchrone, le recadrage intelligent, les tuiles et les politiques anti-dépassement WDDM. Les performances réelles dépendent du pilote, de la VRAM réellement disponible et du modèle chargé.
 
 ## Prérequis
 - Windows 10 / 11 (64 bits)
@@ -65,18 +85,39 @@ modèle**. Les budgets, profils, phases, blocs DiT et décisions mémoire sont
 exposés dans le panneau de télémétrie et dans `/api/status`.
 
 ## Installation et lancement
-1. Téléchargez ou clonez ce dépôt.
-2. Double-cliquez sur **`Lancer_Lampyre.bat`**. Si Windows demande une autorisation pour installer Microsoft Visual C++ Redistributable, acceptez-la.
-3. Au premier démarrage, l'environnement Python/CUDA s'installe automatiquement puis votre navigateur s'ouvre : collez votre jeton Hugging Face pour télécharger le modèle localement (une seule fois).
+
+Lampyre est distribué sous forme d'une archive portable **`lampyre.zip`**. Aucun Python système n'est nécessaire.
+
+1. Téléchargez **`lampyre.zip`** depuis la page des Releases GitHub ou depuis le lien de téléchargement officiel du projet.
+2. Extrayez entièrement le contenu de `lampyre.zip` dans un dossier Windows ordinaire, par exemple `C:\Lampyre`.
+3. Ne lancez pas directement les fichiers depuis l'archive ouverte ou d'un emplacement temporaire.
+4. Dans le dossier extrait, double-cliquez sur **`Lancer_Lampyre.bat`** (ou `lancer_lampyre.bat` selon la casse utilisée).
+5. Conservez la fenêtre ouverte : au premier démarrage, Lampyre vérifie NVIDIA, installe automatiquement l'environnement Python portable, Visual C++ Redistributable et les dépendances CUDA.
+6. Une fois l'application prête, votre navigateur ouvre Lampyre sur une adresse locale `127.0.0.1`.
+7. Lors du premier chargement du modèle Fibo, connectez-vous à Hugging Face, acceptez les conditions d'accès du modèle `briaai/Fibo-2.0-edit-turbo`, créez ou utilisez un jeton **Read**, puis collez-le dans Lampyre. Le modèle et les poids téléchargés sont conservés dans `data\`.
+
+Une deuxième installation n'est pas nécessaire : les dépendances sont vérifiées et réparées automatiquement lors des lancements suivants.
+
+### Prérequis GPU
+
+Lampyre nécessite une carte NVIDIA compatible avec CUDA. Pour les cartes RTX 50/Blackwell, CUDA 12.8 est sélectionné ; pour les architectures NVIDIA plus anciennes compatibles, CUDA 12.4 est utilisé.
 
 ## Mise à jour automatique
 - Lampyre vérifie les nouvelles GitHub Releases au démarrage.
 - La mise à jour est disponible dans **Réglages & VRAM > Mise à jour Lampyre**.
-- Le programme télécharge `lampyre.zip` avec Python et installe les nouveaux fichiers sans Git.
+- Le programme télécharge `lampyre.zip` et installe les nouveaux fichiers sans Git.
 - Vos données locales (`data\`), votre environnement Python portable (`runtime\`) et votre jeton Hugging Face sont conservés.
 - Après installation, utilisez **Redémarrer Lampyre** pour appliquer la mise à jour.
 - Les Releases et le repli `lampyre.zip` de la branche sont vérifiés par SHA-256 ; l'installation est transactionnelle avec sauvegarde, migration d'inventaire et retour arrière.
 - L'ancien lanceur reste protégé pendant une mise à jour. Les changements de `requirements.txt` ou des contraintes déclenchent leur réinstallation.
+
+## Dépannage
+
+- Si aucune carte NVIDIA n'est détectée, installez ou mettez à jour le pilote NVIDIA, redémarrez Windows puis relancez `Lancer_Lampyre.bat`.
+- Si l'installation échoue ou que Visual C++ Redistributable est demandé, acceptez l'autorisation Windows puis consultez `data\installation.log`.
+- Si l'application ne s'ouvre pas automatiquement, ouvrez l'adresse locale affichée dans la fenêtre Lampyre.
+- Pour une réinstallation de l'environnement Python/CUDA sans lancer l'interface : `Lancer_Lampyre.bat --setup-only`.
+- Les journaux techniques rotatifs sont enregistrés dans `data\lampyre.log`.
 
 ## Sécurité locale
 - Le serveur écoute uniquement sur `127.0.0.1`.
