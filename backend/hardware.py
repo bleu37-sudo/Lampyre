@@ -399,39 +399,74 @@ def cuda_memory_snapshot(torch_module: Any) -> dict[str, float]:
     return snapshot
 
 
-_ALLOC_REQUEST_PATTERN = re.compile(
-    r"tried to allocate\s+([\d.]+)\s*(kib|mib|gib)", re.IGNORECASE
-)
-_ALLOWED_PATTERN = re.compile(r"([\d.]+)\s*(kib|mib|gib)\s+allowed", re.IGNORECASE)
-_UNIT_TO_MB = {"kib": 1 / 1024, "mib": 1.0, "gib": 1024.0}
+_SIZE_PATTERN = r"([\d.]+)\s*(kib|mib|gib|bytes?)"
+_UNIT_TO_MB = {
+    "kib": 1 / 1024,
+    "mib": 1.0,
+    "gib": 1024.0,
+    "byte": 1 / MIB,
+    "bytes": 1 / MIB,
+}
+_OOM_FIELD_PATTERNS = {
+    "request_mb": re.compile(r"tried to allocate\s+" + _SIZE_PATTERN, re.IGNORECASE),
+    "total_mb": re.compile(r"total capacity of\s+" + _SIZE_PATTERN, re.IGNORECASE),
+    "free_mb": re.compile(r"of which\s+" + _SIZE_PATTERN + r"\s+is free", re.IGNORECASE),
+    "allowed_mb": re.compile(_SIZE_PATTERN + r"\s+allowed", re.IGNORECASE),
+    "allocated_mb": re.compile(
+        r"of the allocated memory\s+" + _SIZE_PATTERN + r"\s+is allocated", re.IGNORECASE
+    ),
+    "reserved_unused_mb": re.compile(
+        _SIZE_PATTERN + r"\s+is reserved by pytorch but unallocated",
+        re.IGNORECASE,
+    ),
+}
 
 
-def _parse_size_mb(pattern: re.Pattern[str], message: str) -> float | None:
-    match = pattern.search(message or "")
-    if match is None:
-        return None
-    try:
-        return float(match.group(1)) * _UNIT_TO_MB[match.group(2).lower()]
-    except (ValueError, KeyError):
-        return None
+def parse_oom_state(message: str) -> dict[str, float]:
+    """Extrait du message PyTorch l'état mémoire AU MOMENT de l'échec (en Mo).
+
+    C'est la seule source fiable : une mesure prise après coup reflète un état où les
+    tenseurs de l'opération échouée sont déjà libérés (voire le modèle restauré).
+    """
+    state: dict[str, float] = {}
+    for key, pattern in _OOM_FIELD_PATTERNS.items():
+        match = pattern.search(message or "")
+        if match is None:
+            continue
+        try:
+            state[key] = float(match.group(1)) * _UNIT_TO_MB[match.group(2).lower()]
+        except (ValueError, KeyError):
+            continue
+    return state
 
 
 def parse_oom_request_mb(message: str) -> float | None:
-    return _parse_size_mb(_ALLOC_REQUEST_PATTERN, message)
+    return parse_oom_state(message).get("request_mb")
 
 
 def parse_oom_allowed_mb(message: str) -> float | None:
-    return _parse_size_mb(_ALLOWED_PATTERN, message)
+    return parse_oom_state(message).get("allowed_mb")
 
 
 def is_cap_induced_oom(message: str, snapshot: dict[str, float]) -> bool:
     """Vrai si l'allocation échoue à cause du plafond PyTorch et non de la VRAM physique."""
-    request_mb = parse_oom_request_mb(message)
-    allowed_mb = parse_oom_allowed_mb(message)
-    free_mb = snapshot.get("free_mb")
-    if request_mb is None or allowed_mb is None or free_mb is None:
+    state = parse_oom_state(message)
+    request_mb = state.get("request_mb")
+    allowed_mb = state.get("allowed_mb")
+    if request_mb is None or allowed_mb is None:
         return False
-    return free_mb >= request_mb
+    free_values = [
+        value for value in (state.get("free_mb"), snapshot.get("free_mb")) if value is not None
+    ]
+    if not free_values:
+        return False
+    held_mb = state.get("allocated_mb", snapshot.get("allocated_mb", 0.0)) + state.get(
+        "reserved_unused_mb", 0.0
+    )
+    return min(free_values) >= request_mb and held_mb + request_mb > allowed_mb
+
+
+LARGE_SINGLE_ALLOCATION_MB = 1500.0
 
 
 def diagnose_oom(
@@ -439,18 +474,26 @@ def diagnose_oom(
     snapshot: dict[str, float],
     cap_mb: float | None,
 ) -> list[str]:
-    """Explique la cause probable d'un OOM CUDA à partir des mesures disponibles."""
+    """Explique la cause probable d'un OOM CUDA (état à l'échec issu du message PyTorch)."""
     hints: list[str] = []
-    request_mb = parse_oom_request_mb(message)
-    allowed_mb = parse_oom_allowed_mb(message)
-    free_mb = snapshot.get("free_mb")
-    allocated_mb = snapshot.get("allocated_mb", 0.0)
-    reserved_mb = snapshot.get("reserved_mb", 0.0)
+    state = parse_oom_state(message)
+    request_mb = state.get("request_mb")
+    allowed_mb = state.get("allowed_mb")
+    free_values = [
+        value for value in (state.get("free_mb"), snapshot.get("free_mb")) if value is not None
+    ]
+    free_mb = min(free_values) if free_values else None
+    allocated_mb = state.get("allocated_mb", snapshot.get("allocated_mb", 0.0))
+    reserved_unused_mb = state.get(
+        "reserved_unused_mb",
+        max(0.0, snapshot.get("reserved_mb", 0.0) - snapshot.get("allocated_mb", 0.0)),
+    )
     if is_cap_induced_oom(message, snapshot):
         hints.append(
             f"Plafond de l'allocateur atteint ({allowed_mb:.0f} Mo autorisés, "
-            f"{allocated_mb:.0f} Mo déjà alloués) alors que {free_mb:.0f} Mo restent "
-            f"libres sur le GPU : le plafond est mal dimensionné, pas la VRAM."
+            f"{allocated_mb + reserved_unused_mb:.0f} Mo déjà occupés) alors que "
+            f"{free_mb:.0f} Mo restent libres sur le GPU : le plafond est mal "
+            f"dimensionné, pas la VRAM."
         )
     elif request_mb is not None and free_mb is not None and request_mb > free_mb:
         hints.append(
@@ -458,9 +501,15 @@ def diagnose_oom(
             f"{free_mb:.0f} Mo libres. Réduisez la taille max de retouche, passez au "
             f"format FP8 ou fermez les applications qui utilisent le GPU."
         )
-    if reserved_mb - allocated_mb > max(512.0, 0.15 * reserved_mb):
+    if request_mb is not None and request_mb >= LARGE_SINGLE_ALLOCATION_MB:
         hints.append(
-            f"Fragmentation probable : {reserved_mb - allocated_mb:.0f} Mo réservés "
+            f"Une seule allocation de {request_mb:.0f} Mo est demandée (décodage VAE ou "
+            f"attention sur une image/tuile trop grande) : réduisez la taille de tuile ou "
+            f"de retouche, ce n'est pas un problème de cumul mémoire."
+        )
+    if reserved_unused_mb > max(512.0, 0.15 * (allocated_mb + reserved_unused_mb)):
+        hints.append(
+            f"Fragmentation probable : {reserved_unused_mb:.0f} Mo réservés "
             f"mais inutilisés (expandable_segments n'est pas pris en charge sous Windows)."
         )
     if cap_mb is not None and allocated_mb > cap_mb:
@@ -471,6 +520,46 @@ def diagnose_oom(
     if not hints:
         hints.append("Cause non déterminée : consultez les mesures VRAM ci-dessus.")
     return hints
+
+
+# Pic mesuré du décodage VAE (AutoencoderKL FLUX.1 de l'agrandisseur) : 1024 px -> 3843 Mo en FP32,
+# 2443 Mo en BF16/FP16, avec ~15 % de marge. Proportionnel au nombre de pixels.
+VAE_DECODE_MB_PER_PIXEL = {4: 0.0044, 2: 0.0028}
+SR_WORKING_SET_MB = 2500.0
+
+
+def pick_vae_tile_side(
+    budget_mb: float,
+    bytes_per_element: int,
+    *,
+    max_side: int = 1024,
+    min_side: int = 512,
+    step: int = 64,
+) -> int:
+    """Plus grande tuile de décodage VAE (multiple de 64) dont le pic tient dans le budget."""
+    coefficient = VAE_DECODE_MB_PER_PIXEL.get(int(bytes_per_element), VAE_DECODE_MB_PER_PIXEL[4])
+    side = (int(max_side) // step) * step
+    while side > int(min_side):
+        if side * side * coefficient <= float(budget_mb):
+            return side
+        side -= step
+    return int(min_side)
+
+
+def lower_vae_tile_size(vae: Any, side: int) -> int | None:
+    """Abaisse la tuile de décodage du VAE ; renvoie l'ancienne taille, ou None si inchangé.
+
+    diffusers ne tuile que si le latent dépasse `sample_size / 8` : jusqu'à 1024 px,
+    `enable_tiling()` seul est sans effet et le décodage se fait d'un bloc.
+    """
+    sample_min = getattr(vae, "tile_sample_min_size", None)
+    latent_min = getattr(vae, "tile_latent_min_size", None)
+    if not sample_min or not latent_min or int(sample_min) <= int(side):
+        return None
+    ratio = max(1, int(sample_min) // int(latent_min))
+    vae.tile_sample_min_size = int(side)
+    vae.tile_latent_min_size = max(1, int(side) // ratio)
+    return int(sample_min)
 
 
 def detect_legacy_gtx_tier(

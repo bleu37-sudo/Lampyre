@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import inspect
 import io
 import json
@@ -748,6 +749,52 @@ def load_sr_pipeline_from_local(
     )
 
 
+def _is_cuda_oom(engine, exc: BaseException) -> bool:
+    checker = getattr(engine, "_is_cuda_oom", None)
+    return bool(callable(checker) and isinstance(exc, Exception) and checker(exc))
+
+
+def _log_oom_if_needed(engine, exc: BaseException, context: str) -> None:
+    """Journalise le diagnostic OOM sans jamais masquer l'erreur d'origine."""
+    try:
+        reporter = getattr(engine, "log_oom_diagnostics", None)
+        if callable(reporter) and _is_cuda_oom(engine, exc):
+            reporter(exc, context)
+    except Exception as report_exc:
+        logger.warning("Diagnostic OOM de l'agrandissement impossible: %s", report_exc)
+
+
+def _configure_sr_vae_tile_size(
+    engine,
+    pipe: KandinskyImageSRPipeline,
+    profile: str,
+    total_vram: float,
+    free_vram: float,
+    notify: Callable[[str], None],
+) -> int | None:
+    """Tuile le décodage VAE de l'agrandisseur pour tenir dans la VRAM (cartes < 12 Go).
+
+    Sans cela, le VAE décode une tuile de 1024 px d'un bloc : 3,8 Go de pic en FP32
+    (2,4 Go en BF16), ce qui dépasse les 8 Go une fois le transformer en mémoire.
+    """
+    if profile not in ("6gb", "8gb") and total_vram >= 12000:
+        return None
+    first_param = next(pipe.vae.parameters(), None)
+    if first_param is None:
+        return None
+    cap_mb = getattr(engine, "_vram_cap_mb", None) or float(free_vram) * 0.85
+    budget_mb = float(cap_mb) - hardware.SR_WORKING_SET_MB - 600.0
+    side = hardware.pick_vae_tile_side(budget_mb, first_param.element_size())
+    previous = hardware.lower_vae_tile_size(pipe.vae, side)
+    if previous is None:
+        return None
+    notify(
+        f"[SR GPU] VAE : tuiles de décodage {side}px (au lieu de {previous}px) "
+        f"pour tenir dans {max(0.0, budget_mb):.0f} Mo de VRAM de travail."
+    )
+    return side
+
+
 def apply_sr_memory_optimizations(
     engine,
     pipe: KandinskyImageSRPipeline,
@@ -794,6 +841,7 @@ def apply_sr_memory_optimizations(
                 pipe.vae.enable_tiling()
             if hasattr(pipe.vae, "enable_slicing"):
                 pipe.vae.enable_slicing()
+            _configure_sr_vae_tile_size(engine, pipe, profile, total_vram, free_vram, notify)
     except Exception as exc:
         notify(f"[SR GPU] Optimisation VAE ignorée ({exc}).")
 
@@ -982,10 +1030,28 @@ def upscale_image(
                     progress_callback=on_tile_progress,
                 )
 
+        def run_with_oom_recovery():
+            try:
+                return run_call()
+            except Exception as exc:
+                if not _is_cuda_oom(engine, exc):
+                    raise
+                previous = hardware.lower_vae_tile_size(engine.sr_pipe.vae, 512)
+                if previous is None:
+                    raise
+                engine.emit_log(
+                    f"[SR OOM RÉCUPÉRATION] Décodage VAE abaissé de {previous}px à 512px ; "
+                    f"nouvelle tentative ({str(exc).splitlines()[0][:120]})."
+                )
+                gc.collect()
+                if engine.device == "cuda" and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                return run_call()
+
         if engine.sr_low_vram_manager is not None:
-            result = engine.sr_low_vram_manager.run_pipeline_call(run_call)
+            result = engine.sr_low_vram_manager.run_pipeline_call(run_with_oom_recovery)
         else:
-            result = run_call()
+            result = run_with_oom_recovery()
 
         engine._check_cancelled()
         out_img = result.images[0]
@@ -1022,6 +1088,8 @@ def upscale_image(
         return out_img
     except BaseException as exc:
         primary_error = exc
+        # Diagnostic AVANT le `finally` : il recharge FIBO, ce qui fausserait les mesures mémoire.
+        _log_oom_if_needed(engine, exc, "l'agrandissement")
         raise
     finally:
         cleanup_errors = []

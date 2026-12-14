@@ -833,23 +833,45 @@ class FiboTurboEngine:
             where = f" pendant {context}" if context else ""
             self.emit_log(f"[OOM] Mémoire GPU insuffisante{where}.")
             self.emit_log(f"[OOM] PyTorch : {message[:400]}")
+            failure = hardware.parse_oom_state(message)
+            if failure:
+                self.emit_log(
+                    "[OOM] État à l'échec (selon PyTorch) : "
+                    + " | ".join(
+                        f"{label}={failure[key]:.0f} Mo"
+                        for key, label in (
+                            ("request_mb", "demandé"),
+                            ("free_mb", "libre"),
+                            ("allocated_mb", "alloué"),
+                            ("reserved_unused_mb", "réservé inutilisé"),
+                            ("allowed_mb", "plafond"),
+                            ("total_mb", "total"),
+                        )
+                        if key in failure
+                    )
+                    + "."
+                )
             if snapshot:
                 reserved = snapshot.get("reserved_mb", 0.0)
                 allocated = snapshot.get("allocated_mb", 0.0)
                 cap = f"{self._vram_cap_mb:.0f} Mo" if self._vram_cap_mb else "non défini"
                 self.emit_log(
-                    f"[OOM] VRAM : total={snapshot.get('total_mb', 0):.0f} Mo | "
+                    f"[OOM] État actuel (après l'échec, mémoire possiblement libérée ou rechargée) : "
+                    f"total={snapshot.get('total_mb', 0):.0f} Mo | "
                     f"libre={snapshot.get('free_mb', 0):.0f} Mo | allouée={allocated:.0f} Mo | "
                     f"réservée={reserved:.0f} Mo (inutilisée={reserved - allocated:.0f} Mo) | "
                     f"pic={snapshot.get('peak_mb', 0):.0f} Mo | plafond allocateur={cap}."
                 )
             tuning = getattr(self, "_small_vram_tuning", None)
+            sr_note = (
+                f" | agrandisseur={self.sr_offload_mode}" if self.sr_pipe is not None else ""
+            )
             self.emit_log(
                 f"[OOM] Configuration : offload={self.offload_mode} | dtype={self.loaded_dtype} | "
                 f"poids={self._transformer_weight_format_applied} | "
                 f"placement={self._transformer_placement_applied} | "
                 f"épinglage={self._transformer_pin_mode_applied} | "
-                f"profil 6/8 Go={'actif' if tuning is not None else 'inactif'}."
+                f"profil 6/8 Go={'actif' if tuning is not None else 'inactif'}{sr_note}."
             )
             components = self._component_memory_report()
             if components:
@@ -924,15 +946,11 @@ class FiboTurboEngine:
         (~650 Mo de pic sur les GPU FP16). Un seuil à 512 px réduit ce pic d'environ 4x.
         """
         vae = getattr(self.pipe, "vae", None)
-        sample_min = getattr(vae, "tile_sample_min_size", None)
-        latent_min = getattr(vae, "tile_latent_min_size", None)
-        if not sample_min or not latent_min or int(sample_min) <= int(side):
+        previous = hardware.lower_vae_tile_size(vae, side)
+        if previous is None:
             return False
-        ratio = max(1, int(sample_min) // int(latent_min))
-        vae.tile_sample_min_size = int(side)
-        vae.tile_latent_min_size = max(1, int(side) // ratio)
         self.emit_log(
-            f"[GPU] VAE : tuiles de décodage {side}px (au lieu de {int(sample_min)}px) "
+            f"[GPU] VAE : tuiles de décodage {side}px (au lieu de {previous}px) "
             f"pour limiter le pic mémoire."
         )
         return True

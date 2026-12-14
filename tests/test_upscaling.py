@@ -8,7 +8,8 @@ import torch
 import torch.nn as nn
 from PIL import Image
 
-from backend import upscaling
+from backend import hardware, upscaling
+from backend.engine import FiboTurboEngine
 from backend.low_vram.registry import ModelRegistry
 
 
@@ -56,6 +57,146 @@ class _TinyVAE(nn.Module):
     def decode(self, z):
         out = torch.nn.functional.interpolate(z, scale_factor=2, mode="nearest")
         return SimpleNamespace(sample=out)
+
+
+class SrVaeTilingTests(unittest.TestCase):
+    # Message réel d'un OOM de l'agrandisseur sur 8 Go (VAE en FP32, tuile 1024 px).
+    SR_MESSAGE = (
+        "CUDA out of memory. Tried to allocate 4.50 GiB. GPU 0 has a total capacity of "
+        "8.00 GiB of which 4.53 GiB is free. 6.43 GiB allowed; Of the allocated memory "
+        "2.44 GiB is allocated by PyTorch, and 22.46 MiB is reserved by PyTorch but "
+        "unallocated."
+    )
+
+    def test_failure_state_comes_from_the_message_not_from_the_current_snapshot(self):
+        state = hardware.parse_oom_state(self.SR_MESSAGE)
+        self.assertAlmostEqual(state["request_mb"], 4608.0)
+        self.assertAlmostEqual(state["free_mb"], 4638.7, delta=1.0)
+        self.assertAlmostEqual(state["allowed_mb"], 6584.3, delta=1.0)
+        self.assertAlmostEqual(state["allocated_mb"], 2498.6, delta=1.0)
+        self.assertAlmostEqual(state["reserved_unused_mb"], 22.46, delta=0.1)
+        # Mesure prise APRÈS l'échec, FIBO ayant été rechargé : ne doit pas fausser le diagnostic.
+        after = {"total_mb": 8192.0, "free_mb": 5660.0, "allocated_mb": 1472.0, "reserved_mb": 1500.0}
+        hints = hardware.diagnose_oom(self.SR_MESSAGE, after, 6584.0)
+        joined = " ".join(hints)
+        self.assertIn("2521 Mo déjà occupés", joined)
+        self.assertIn("Une seule allocation de 4608 Mo", joined)
+        self.assertNotIn("1472", joined)
+
+    def test_byte_units_are_parsed(self):
+        state = hardware.parse_oom_state(
+            "Tried to allocate 20.00 MiB. 0 bytes is reserved by PyTorch but unallocated."
+        )
+        self.assertEqual(state["reserved_unused_mb"], 0.0)
+
+    def test_vae_tile_side_follows_dtype_and_budget(self):
+        self.assertEqual(hardware.pick_vae_tile_side(3484.0, 4), 832)
+        self.assertEqual(hardware.pick_vae_tile_side(3484.0, 2), 1024)
+        self.assertEqual(hardware.pick_vae_tile_side(-100.0, 4), 512)
+        self.assertEqual(hardware.pick_vae_tile_side(5000.0, 4), 1024)
+
+    def test_sr_vae_tile_size_is_configured_only_on_small_cards(self):
+        class _Vae(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = nn.Parameter(torch.zeros(1, dtype=torch.float32))
+                self.tile_sample_min_size = 1024
+                self.tile_latent_min_size = 128
+
+        pipe = SimpleNamespace(vae=_Vae())
+        engine = SimpleNamespace(_vram_cap_mb=6584.0)
+        notes = []
+        side = upscaling._configure_sr_vae_tile_size(
+            engine, pipe, "8gb", 8192.0, 7000.0, notes.append
+        )
+        self.assertEqual(side, 832)
+        self.assertEqual(pipe.vae.tile_sample_min_size, 832)
+        self.assertEqual(pipe.vae.tile_latent_min_size, 104)
+        self.assertIn("832px", notes[0])
+
+        big = SimpleNamespace(vae=_Vae())
+        self.assertIsNone(
+            upscaling._configure_sr_vae_tile_size(
+                engine, big, "high", 32000.0, 30000.0, notes.append
+            )
+        )
+        self.assertEqual(big.vae.tile_sample_min_size, 1024)
+
+    def test_oom_during_upscale_retries_once_with_512px_vae_tiles(self):
+        class _Vae:
+            tile_sample_min_size = 832
+            tile_latent_min_size = 104
+
+        calls = []
+
+        class _SrPipe:
+            vae = _Vae()
+
+            def __call__(self, rgb_img, upscale_factor, cancel_check=None, progress_callback=None):
+                calls.append(self.vae.tile_sample_min_size)
+                if len(calls) == 1:
+                    raise torch.cuda.OutOfMemoryError(SrVaeTilingTests.SR_MESSAGE)
+                w, h = rgb_img.size
+                return SimpleNamespace(
+                    images=[Image.new("RGB", (w * upscale_factor, h * upscale_factor))]
+                )
+
+        engine = SimpleNamespace(
+            pipe=None,
+            sr_pipe=_SrPipe(),
+            sr_low_vram_manager=None,
+            device="cpu",
+            last_inference_ms=None,
+            last_edit_region=None,
+            last_peak_vram_mb=None,
+            emit_log=MagicMock(),
+            _check_cancelled=MagicMock(),
+            _is_cuda_oom=FiboTurboEngine._is_cuda_oom,
+            log_oom_diagnostics=MagicMock(),
+            molmo_model=None,
+            molmo_model_id=None,
+            unload_model=MagicMock(),
+            unload_sr_model=MagicMock(),
+            load_sr_model=MagicMock(),
+            load_model=MagicMock(),
+            flush_vram=MagicMock(),
+        )
+        out = upscaling.upscale_image(engine, Image.new("RGB", (12, 10)), scale_factor=2)
+        self.assertEqual(out.size, (24, 20))
+        self.assertEqual(calls, [832, 512])
+        engine.log_oom_diagnostics.assert_not_called()
+
+    def test_oom_is_diagnosed_before_fibo_is_reloaded(self):
+        order = []
+
+        class _SrPipe:
+            class vae:
+                tile_sample_min_size = 512
+                tile_latent_min_size = 64
+
+            def __call__(self, *args, **kwargs):
+                raise torch.cuda.OutOfMemoryError(SrVaeTilingTests.SR_MESSAGE)
+
+        engine = SimpleNamespace(
+            pipe=object(),
+            sr_pipe=_SrPipe(),
+            sr_low_vram_manager=None,
+            device="cpu",
+            emit_log=MagicMock(),
+            _check_cancelled=MagicMock(),
+            _is_cuda_oom=FiboTurboEngine._is_cuda_oom,
+            log_oom_diagnostics=lambda exc, context: order.append(("diag", context)),
+            molmo_model=None,
+            molmo_model_id=None,
+            unload_model=MagicMock(),
+            unload_sr_model=MagicMock(),
+            load_sr_model=MagicMock(),
+            load_model=lambda **kwargs: order.append("reload-fibo"),
+            flush_vram=MagicMock(),
+        )
+        with self.assertRaises(torch.cuda.OutOfMemoryError):
+            upscaling.upscale_image(engine, Image.new("RGB", (12, 10)), scale_factor=2)
+        self.assertEqual(order, [("diag", "l'agrandissement"), "reload-fibo"])
 
 
 class UpscalingTests(unittest.TestCase):
