@@ -4,7 +4,7 @@ from typing import Any
 LOW_VRAM_PROFILES = tuple(str(index) for index in range(6)) + ("auto",)
 RESOLUTION_POLICIES = ("ask", "native", "resize", "tiles")
 PINNING_MODES = ("off", "dynamic", "partial", "full")
-QUANTIZATION_MODES = ("none", "auto", "qint8")
+QUANTIZATION_MODES = ("none", "auto", "qint8", "bnb_nf4", "bnb_int8")
 
 LOW_VRAM_DEFAULTS: dict[str, Any] = {
     "low_vram_enabled": False,

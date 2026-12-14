@@ -105,9 +105,9 @@ Lampyre nécessite une carte NVIDIA compatible avec CUDA. Pour les cartes RTX 50
 ## Mise à jour automatique
 - Lampyre vérifie les nouvelles GitHub Releases au démarrage.
 - La mise à jour est disponible dans **Réglages & VRAM > Mise à jour Lampyre**.
-- Le programme télécharge `lampyre.zip` et installe les nouveaux fichiers sans Git.
+- Le programme télécharge `lampyre.zip` et installe les nouveaux fichiers sans Git, en arrière-plan afin de garder l'interface utilisable.
 - Vos données locales (`data\`), votre environnement Python portable (`runtime\`) et votre jeton Hugging Face sont conservés.
-- Après installation, utilisez **Redémarrer Lampyre** pour appliquer la mise à jour.
+- Lampyre signale la fin de l'installation ; utilisez ensuite **Redémarrer Lampyre** pour appliquer la mise à jour.
 - Les Releases et le repli `lampyre.zip` de la branche sont vérifiés par SHA-256 ; l'installation est transactionnelle avec sauvegarde, migration d'inventaire et retour arrière.
 - L'ancien lanceur reste protégé pendant une mise à jour. Les changements de `requirements.txt` ou des contraintes déclenchent leur réinstallation.
 

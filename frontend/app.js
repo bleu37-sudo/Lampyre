@@ -14,6 +14,8 @@
     let imageLoaded = false;
     let isProcessing = false;
     let serverProcessing = false;
+    let updateInProgress = false;
+    let updatePendingRestart = false;
     let compareActive = false;
     let compareDragging = false;
     let settingsSyncedOnce = false;
@@ -364,8 +366,16 @@
       }
     });
 
+    function updateBlocksGpuWork() {
+      return updateInProgress || updatePendingRestart;
+    }
+
     function renderUpdateStatus(update) {
       if (!update) return;
+      const wasDownloading = updateInProgress;
+      updateInProgress = !!update.downloading;
+      updatePendingRestart = !!update.pending_restart;
+
       document.getElementById("updateCurrentVersion").textContent = update.current_version || "--";
       document.getElementById("updateLatestVersion").textContent = update.latest_version || "--";
 
@@ -377,6 +387,8 @@
       checkBtn.disabled = !!update.downloading;
       installBtn.disabled = !update.update_available || !!update.downloading || !!update.pending_restart;
       restartBtn.disabled = !update.pending_restart;
+      updateActionButtons();
+      updatePromptEditorControls();
 
       if (update.error) {
         message.textContent = tr("Error: ", "Erreur : ") + translateRuntimeText(update.error);
@@ -391,6 +403,20 @@
         message.textContent = tr("Lampyre is up to date.", "Lampyre est à jour.");
       } else {
         message.textContent = tr("Checking automatically at startup.", "Vérification automatique au démarrage.");
+      }
+
+      if (wasDownloading && !update.downloading) {
+        if (update.pending_restart) {
+          showToast(
+            tr(
+              "Update installed. You can restart Lampyre now.",
+              "Mise à jour installée. Vous pouvez maintenant redémarrer Lampyre."
+            ),
+            "ok"
+          );
+        } else if (update.error) {
+          showToast(tr("Update failed: ", "Échec de la mise à jour : ") + update.error, "err");
+        }
       }
     }
 
@@ -408,7 +434,7 @@
       } catch (e) {
         showToast(tr("Unable to check for updates: ", "Impossible de vérifier les mises à jour : ") + e.message, "err");
       } finally {
-        btn.disabled = false;
+        btn.disabled = updateInProgress;
       }
     }
 
@@ -421,8 +447,13 @@
       installBtn.disabled = true;
       try {
         const data = await api("/api/update/install", { method: "POST" });
-        showToast(translateRuntimeText(data.message) || tr("Update installed.", "Mise à jour installée."), "ok");
-        await checkForUpdate();
+        if (data.started) updateInProgress = true;
+        updateActionButtons();
+        showToast(
+          translateRuntimeText(data.message) ||
+          tr("Update is running in the background.", "Mise à jour en cours en arrière-plan."),
+          "ok"
+        );
       } catch (e) {
         showToast(tr("Update failed: ", "Échec de la mise à jour : ") + e.message, "err");
         await checkForUpdate();
@@ -439,7 +470,13 @@
     }
 
     function openUpdatePopup(update) {
-      if (!update || !update.update_available || updatePopupShown) return;
+      if (
+        !update ||
+        !update.update_available ||
+        update.downloading ||
+        update.pending_restart ||
+        updatePopupShown
+      ) return;
       updatePopupShown = true;
       document.getElementById("popupUpdateCurrent").textContent = update.current_version || "--";
       document.getElementById("popupUpdateLatest").textContent = update.latest_version || "--";
@@ -456,7 +493,7 @@
       closeDialog(document.getElementById("updateModal"));
     }
 
-    async function installAndRestartUpdate() {
+    async function installUpdateFromPopup() {
       if (isProcessing) {
         document.getElementById("popupUpdateStatus").textContent =
           tr("Wait for GPU processing to finish before updating.", "Attendez la fin du traitement GPU avant de mettre à jour.");
@@ -473,10 +510,16 @@
 
       try {
         const installData = await api("/api/update/install", { method: "POST" });
-
-        status.textContent = tr("Installation complete. Restarting Lampyre...", "Installation terminée. Redémarrage de Lampyre...");
-        await api("/api/update/restart", { method: "POST" });
-        showToast(tr("Update installed. Restarting...", "Mise à jour installée. Redémarrage en cours..."), "ok");
+        if (installData.started) updateInProgress = true;
+        closeUpdatePopup();
+        updateActionButtons();
+        showToast(
+          tr(
+            "The update is running in the background. The interface remains available.",
+            "La mise à jour s’exécute en arrière-plan. L’interface reste disponible."
+          ),
+          "ok"
+        );
       } catch (e) {
         status.textContent = tr("Failed: ", "Échec : ") + e.message;
         nowBtn.disabled = false;
@@ -614,16 +657,17 @@
     }
 
     function updateActionButtons() {
-      document.getElementById("applyBtn").disabled = isProcessing || !(modelReady && imageLoaded);
+      const gpuWorkLocked = isProcessing || updateBlocksGpuWork();
+      document.getElementById("applyBtn").disabled = gpuWorkLocked || !(modelReady && imageLoaded);
       updateRenderCountControls();
-      document.getElementById("promptHelperBtn").disabled = isProcessing || !modelReady;
+      document.getElementById("promptHelperBtn").disabled = gpuWorkLocked || !modelReady;
       document.getElementById("clearMaskBtn").disabled = isProcessing || !imageLoaded;
       document.getElementById("importMaskBtn").disabled = isProcessing || !imageLoaded;
       document.getElementById("saveMaskBtn").disabled = isProcessing || !imageLoaded;
       document.getElementById("invertMaskBtn").disabled = isProcessing || !imageLoaded;
       document.getElementById("saveBtn").disabled = isProcessing || !imageLoaded;
       document.getElementById("closeImageBtn").disabled = isProcessing || !imageLoaded;
-      document.getElementById("upscaleBtn").disabled = isProcessing || !imageLoaded;
+      document.getElementById("upscaleBtn").disabled = gpuWorkLocked || !imageLoaded;
       document.getElementById("versionsToggleBtn").disabled = !imageLoaded;
       document.getElementById("compareToggleBtn").disabled = !(imageLoaded && versions.length >= 2);
       updateHistoryButtons();
@@ -1292,7 +1336,7 @@
     }
 
     async function extractPromptFromMask() {
-      if (!imageLoaded || !modelReady || isProcessing) return;
+      if (!imageLoaded || !modelReady || isProcessing || updateBlocksGpuWork()) return;
       const lang = document.getElementById("helperLang").value || "fr";
       const crop = buildMaskedCropData(false);
       const encoderName = document.getElementById("optPromptEncoder").value.startsWith("molmo2")

@@ -139,7 +139,7 @@
         `${count} character${count === 1 ? "" : "s"} · ${lineCount} line${lineCount === 1 ? "" : "s"}`,
         `${count} caractère${count === 1 ? "" : "s"} · ${lineCount} ligne${lineCount === 1 ? "" : "s"}`
       );
-      const unavailable = isProcessing || !modelReady;
+      const unavailable = isProcessing || updateBlocksGpuWork() || !modelReady;
       document.getElementById("promptHelperBtn").disabled = unavailable;
       document.getElementById("enhanceDetailedBtn").disabled = unavailable || !text.trim();
       document.getElementById("enhanceJsonBtn").disabled =
@@ -151,12 +151,13 @@
       const applyButton = document.getElementById("applyEnhancedPromptBtn");
       const applyAndRunButton = document.getElementById("applyEnhancedPromptAndRunBtn");
       applyButton.disabled = isProcessing || !enhancedPromptPreview;
-      applyAndRunButton.disabled = isProcessing || !enhancedPromptPreview;
+      applyAndRunButton.disabled =
+        isProcessing || updateBlocksGpuWork() || !enhancedPromptPreview;
       inspectPromptJson();
     }
 
     async function runPromptEnhancement(mode) {
-      if (isProcessing || !modelReady) return;
+      if (isProcessing || updateBlocksGpuWork() || !modelReady) return;
       if (mode === "json" && !imageLoaded) {
         showToast(
           tr(
@@ -246,7 +247,7 @@
     }
 
     function applyEnhancedPrompt(runAfter = false) {
-      if (isProcessing || !enhancedPromptPreview) return;
+      if (isProcessing || updateBlocksGpuWork() || !enhancedPromptPreview) return;
       const input = document.getElementById("promptInput");
       input.value = enhancedPromptPreview;
       enhancedPromptPreview = "";

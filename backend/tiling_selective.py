@@ -133,8 +133,11 @@ def run_global_edit_pass(
         )
     _configure_vae(engine, *work_size)
     if hasattr(engine.pipe, "text_encoder_image_size"):
-        engine.pipe.text_encoder_image_size = min(
-            768, max(256, max(work_size))
+        resolver = getattr(engine, "_resolve_text_encoder_image_size", None)
+        engine.pipe.text_encoder_image_size = (
+            resolver(max(work_size), upper_bound=768)
+            if callable(resolver)
+            else min(768, max(256, max(work_size)))
         )
     generator = None
     if seed is not None and str(seed).strip() != "":
@@ -287,8 +290,11 @@ def run_selective_hr_tiles(
             )
             _configure_vae(engine, gpu_w, gpu_h)
             if hasattr(engine.pipe, "text_encoder_image_size"):
-                engine.pipe.text_encoder_image_size = min(
-                    tile_side, max(256, max(gpu_w, gpu_h))
+                resolver = getattr(engine, "_resolve_text_encoder_image_size", None)
+                engine.pipe.text_encoder_image_size = (
+                    resolver(max(gpu_w, gpu_h), upper_bound=tile_side)
+                    if callable(resolver)
+                    else min(tile_side, max(256, max(gpu_w, gpu_h)))
                 )
             generator = None
             tile_seed = None

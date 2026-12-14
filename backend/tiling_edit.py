@@ -96,8 +96,11 @@ def run_full_resolution_edit(
                     engine._last_vae_tiling_decision = decision
 
                 if hasattr(engine.pipe, "text_encoder_image_size"):
-                    engine.pipe.text_encoder_image_size = min(
-                        tile_side, max(256, max(gpu_w, gpu_h))
+                    resolver = getattr(engine, "_resolve_text_encoder_image_size", None)
+                    engine.pipe.text_encoder_image_size = (
+                        resolver(max(gpu_w, gpu_h), upper_bound=tile_side)
+                        if callable(resolver)
+                        else min(tile_side, max(256, max(gpu_w, gpu_h)))
                     )
 
                 generator = None

@@ -550,14 +550,27 @@ def install_update():
     if not _inference_lock.acquire(blocking=False):
         raise HTTPException(
             status_code=409,
-            detail="Une retouche est déjà en cours. Installation reportée.",
+            detail="Une retouche ou une mise à jour est déjà en cours.",
         )
-    try:
+
+    def prepare_update():
         if engine.pipe is not None:
             engine.flush_vram("mise à jour Lampyre")
-        return updater.download_and_apply()
-    finally:
+
+    def finish_update(_result: dict):
         _inference_lock.release()
+
+    try:
+        result = updater.start_download_and_apply(
+            before_download=prepare_update,
+            on_finished=finish_update,
+        )
+    except Exception:
+        _inference_lock.release()
+        raise
+    if not result.get("started"):
+        _inference_lock.release()
+    return result
 
 
 @app.post("/api/update/restart")

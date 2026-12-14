@@ -66,8 +66,11 @@
 
     function updateRenderCountControls() {
       document.getElementById("renderCountLabel").textContent = String(renderCount);
-      document.getElementById("renderCountDecreaseBtn").disabled = isProcessing || renderCount <= 1;
-      document.getElementById("renderCountIncreaseBtn").disabled = isProcessing || renderCount >= 4;
+      const updateLocked = updateBlocksGpuWork();
+      document.getElementById("renderCountDecreaseBtn").disabled =
+        isProcessing || updateLocked || renderCount <= 1;
+      document.getElementById("renderCountIncreaseBtn").disabled =
+        isProcessing || updateLocked || renderCount >= 4;
     }
 
     function updateRenderCount(delta) {
@@ -89,7 +92,13 @@
     }
 
     async function runEdit() {
-      if (!modelReady || !imageLoaded || isProcessing || resolutionCheckPending) return;
+      if (
+        !modelReady ||
+        !imageLoaded ||
+        isProcessing ||
+        updateBlocksGpuWork() ||
+        resolutionCheckPending
+      ) return;
       resolutionCheckPending = true;
       const promptText = document.getElementById("promptInput").value.trim();
       const s = readSettingsFromForm();
@@ -298,7 +307,7 @@
     }
 
     function openUpscaleModal() {
-      if (!imageLoaded || isProcessing) return;
+      if (!imageLoaded || isProcessing || updateBlocksGpuWork()) return;
       const slider = document.getElementById("upscaleFactorSlider");
       slider.value = "2";
       updateUpscaleSelection();
@@ -312,7 +321,7 @@
     }
 
     function confirmUpscaleImage() {
-      if (!imageLoaded || isProcessing) return;
+      if (!imageLoaded || isProcessing || updateBlocksGpuWork()) return;
       const slider = document.getElementById("upscaleFactorSlider");
       const factor = Number(slider.value) >= 3 ? 4 : 2;
       closeUpscaleModal();
@@ -320,7 +329,7 @@
     }
 
     async function runUpscale(scaleFactor) {
-      if (!imageLoaded || isProcessing) return;
+      if (!imageLoaded || isProcessing || updateBlocksGpuWork()) return;
       const factor = Number(scaleFactor) === 4 ? 4 : 2;
       const s = readSettingsFromForm();
       if (compareActive) toggleCompare(false);

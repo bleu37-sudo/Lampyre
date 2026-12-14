@@ -10,6 +10,7 @@ import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
+from collections.abc import Callable
 from typing import Optional
 
 
@@ -503,14 +504,66 @@ class Updater:
                 ) from exc
             raise
 
-    def download_and_apply(self) -> dict:
+    def _reserve_download(self) -> dict:
         with self.lock:
             if self.downloading:
-                return {"ok": False, "error": "Une mise à jour est déjà en cours."}
+                return {"ok": False, "started": False, "error": "Une mise à jour est déjà en cours."}
             if self.pending_restart:
-                return {"ok": True, "message": "La mise à jour est prête. Redémarrage en cours."}
+                return {
+                    "ok": True,
+                    "started": False,
+                    "message": "La mise à jour est prête. Redémarrage nécessaire.",
+                    "restart_required": True,
+                }
             self.downloading = True
             self.last_error = ""
+        return {"ok": True, "started": True}
+
+    def _set_download_error(self, error: BaseException) -> dict:
+        with self.lock:
+            self.downloading = False
+            self.last_error = str(error)
+        return {"ok": False, "started": False, "error": str(error)}
+
+    def start_download_and_apply(
+        self,
+        before_download: Optional[Callable[[], None]] = None,
+        on_finished: Optional[Callable[[dict], None]] = None,
+    ) -> dict:
+        reservation = self._reserve_download()
+        if not reservation["ok"] or not reservation["started"]:
+            return reservation
+
+        def run() -> None:
+            try:
+                if before_download is not None:
+                    before_download()
+                result = self._download_and_apply_reserved()
+            except Exception as exc:
+                result = self._set_download_error(exc)
+            finally:
+                if on_finished is not None:
+                    on_finished(result)
+
+        try:
+            worker = threading.Thread(target=run, name="lampyre-updater", daemon=True)
+            worker.start()
+        except Exception as exc:
+            return self._set_download_error(exc)
+        return {
+            "ok": True,
+            "started": True,
+            "message": "Téléchargement et installation de la mise à jour démarrés en arrière-plan.",
+        }
+
+    def download_and_apply(self) -> dict:
+        reservation = self._reserve_download()
+        if not reservation["ok"] or not reservation["started"]:
+            return reservation
+        return self._download_and_apply_reserved()
+
+    def _download_and_apply_reserved(self) -> dict:
+        with self.lock:
             download_url = self.download_url
 
         if not download_url:

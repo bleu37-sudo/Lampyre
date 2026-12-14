@@ -24,6 +24,7 @@ CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "vram_profile": "auto",
+    "legacy_gtx_optimizations": "auto",
     "prompt_encoder": "qwen3-vl",
     "edit_mode": "standard",
     "max_edit_side": 0,
@@ -128,6 +129,11 @@ def normalize_settings(settings: dict | None) -> dict[str, Any]:
         value = str(source["vram_profile"]).strip().lower()
         normalized["vram_profile"] = (
             value if value in ("auto", "6gb", "8gb", "high") else "auto"
+        )
+    if "legacy_gtx_optimizations" in source:
+        value = str(source["legacy_gtx_optimizations"]).strip().lower()
+        normalized["legacy_gtx_optimizations"] = (
+            value if value in ("auto", "off") else "auto"
         )
     if "prompt_encoder" in source:
         value = str(source["prompt_encoder"]).strip().lower()

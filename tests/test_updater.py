@@ -3,6 +3,7 @@ import io
 import json
 import os
 import tempfile
+import threading
 import unittest
 import urllib.error
 import zipfile
@@ -166,6 +167,45 @@ class UpdaterTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn("déjà en cours", result["error"])
         check.assert_not_called()
+
+    def test_async_download_returns_while_background_install_is_running(self):
+        worker_started = threading.Event()
+        release_worker = threading.Event()
+        worker_finished = threading.Event()
+
+        def install():
+            worker_started.set()
+            release_worker.wait(timeout=2)
+            with self.updater.lock:
+                self.updater.downloading = False
+                self.updater.pending_restart = True
+            return {"ok": True, "restart_required": True}
+
+        with patch.object(
+            self.updater,
+            "_download_and_apply_reserved",
+            side_effect=install,
+        ):
+            result = self.updater.start_download_and_apply(
+                on_finished=lambda _result: worker_finished.set()
+            )
+            self.assertTrue(result["started"], result)
+            self.assertTrue(worker_started.wait(timeout=1))
+            self.assertTrue(self.updater.status()["downloading"])
+            release_worker.set()
+            self.assertTrue(worker_finished.wait(timeout=1))
+
+        self.assertTrue(self.updater.status()["pending_restart"])
+        self.assertFalse(self.updater.status()["downloading"])
+
+    def test_async_download_reports_thread_start_failure_and_clears_busy_state(self):
+        with patch("backend.updater.threading.Thread.start", side_effect=OSError("no thread")):
+            result = self.updater.start_download_and_apply()
+
+        self.assertFalse(result["ok"])
+        self.assertIn("no thread", result["error"])
+        self.assertFalse(self.updater.status()["downloading"])
+        self.assertEqual(self.updater.status()["error"], "no thread")
 
     def test_download_rejects_content_length_before_writing(self):
         opened = []

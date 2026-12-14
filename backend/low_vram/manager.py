@@ -24,6 +24,7 @@ from backend.low_vram.quantization import (
     inspect_checkpoint_quantization,
 )
 from backend.low_vram.pinning import resolve_pinning_budget
+from backend.offload import PinBudget, attach_qwen_layer_offload
 
 
 logger = logging.getLogger("LampyreLowVRAMManager")
@@ -70,6 +71,7 @@ class LowVRAMManager:
         cancel_check: Callable[[], None] | None = None,
         log_callback: Callable[[str], None] | None = None,
         require_text_encoder: bool = True,
+        legacy_spec: Any = None,
     ):
         self.settings = dict(settings)
         self.torch = torch_module
@@ -86,6 +88,7 @@ class LowVRAMManager:
         self.cancel_check = cancel_check
         self.log_callback = log_callback
         self.require_text_encoder = bool(require_text_encoder)
+        self.legacy_spec = legacy_spec
         self.pipe = None
         self.registry: ModelRegistry | None = None
         self.profile: MemoryProfile | None = None
@@ -95,6 +98,7 @@ class LowVRAMManager:
         self.profiler = VRAMProfiler(torch_module)
         self.current_phase = "load"
         self.managed_modules: set[str] = set()
+        self._custom_handles: list[Any] = []
         self.strategy = "none"
         self.block_streamer: CudaBlockStreamer | None = None
         self.closed = False
@@ -204,6 +208,32 @@ class LowVRAMManager:
             for name in ("text_encoder", "vae"):
                 module = getattr(self.pipe, name, None)
                 if module is None:
+                    continue
+                if name == "text_encoder" and self.legacy_spec is not None:
+                    pin_budget = (
+                        PinBudget(self.pinning_budget_bytes // 2)
+                        if (
+                            self.legacy_spec.pin_text_encoder
+                            and self.settings.get("pinned_memory") != "off"
+                            and self.pinning_budget_bytes > 0
+                        )
+                        else None
+                    )
+                    qwen_handles = attach_qwen_layer_offload(
+                        module, cuda, cpu, pin_budget=pin_budget
+                    )
+                    if qwen_handles is not None:
+                        self._custom_handles.extend(qwen_handles)
+                        self.managed_modules.add(name)
+                        self._log(
+                            f"[LowVRAM {self.legacy_spec.tier}] text_encoder en offload par couche "
+                            f"({len(qwen_handles)} blocs, épinglé="
+                            f"{(pin_budget.used_bytes / (1024 ** 2)) if pin_budget else 0.0:.0f} Mo)."
+                        )
+                        continue
+                if name == "vae" and self.legacy_spec is not None and self.legacy_spec.vae_resident_cuda:
+                    module.to(cuda)
+                    self.managed_modules.add(name)
                     continue
                 if name == "transformer":
                     offload_type = "block_level"
@@ -371,6 +401,23 @@ class LowVRAMManager:
         if self.block_streamer is not None:
             self.block_streamer.close()
             self.block_streamer = None
+        for handle in self._custom_handles:
+            try:
+                handle.remove()
+            except Exception:
+                continue
+        self._custom_handles.clear()
+        if (
+            self.legacy_spec is not None
+            and self.legacy_spec.vae_resident_cuda
+            and self.pipe is not None
+        ):
+            vae = getattr(self.pipe, "vae", None)
+            if vae is not None and hasattr(vae, "to"):
+                try:
+                    vae.to("cpu")
+                except Exception:
+                    pass
         self.unload_all()
         self.managed_modules.clear()
         self.profiler.snapshot("release", "close")

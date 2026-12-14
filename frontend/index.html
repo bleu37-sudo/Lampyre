@@ -136,7 +136,7 @@
   <div id="updateModal" aria-modal="true" role="dialog" aria-labelledby="updateModalTitle">
     <div class="update-card">
       <h3 id="updateModalTitle">Une mise à jour est disponible</h3>
-      <p>Lampyre peut installer la nouvelle version puis redémarrer automatiquement. Vos données locales et votre environnement Python portable seront conservés.</p>
+      <p>Lampyre peut télécharger et installer la nouvelle version en arrière-plan. Vous pourrez redémarrer dès que l’installation sera terminée. Vos données locales et votre environnement Python portable seront conservés.</p>
       <div class="update-version-row">
         <div><span class="kv-label">Version installée</span><strong id="popupUpdateCurrent">--</strong></div>
         <span class="update-arrow">→</span>
@@ -145,7 +145,7 @@
       <p id="popupUpdateStatus" style="color:var(--muted);"></p>
       <div class="update-actions">
         <button class="secondary" id="popupUpdateLaterBtn" data-action="closeUpdatePopup">Plus tard</button>
-        <button id="popupUpdateNowBtn" data-action="installAndRestartUpdate">Mettre à jour et relancer</button>
+        <button id="popupUpdateNowBtn" data-action="installUpdateFromPopup">Mettre à jour</button>
       </div>
     </div>
   </div>

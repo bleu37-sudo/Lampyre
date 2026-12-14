@@ -1,11 +1,197 @@
+from contextlib import contextmanager, nullcontext
+from dataclasses import asdict, dataclass
 import logging
 import os
+import re
 import shutil
 import subprocess
 from typing import Any
 
 
 logger = logging.getLogger("LampyreHardware")
+
+LEGACY_GTX_TIERS = ("gtx_1660", "gtx_1070_ti")
+_GTX_1660_PATTERN = re.compile(r"\bgtx\s*1660\b", re.IGNORECASE)
+_GTX_1070_TI_PATTERN = re.compile(r"\bgtx\s*1070\s*ti\b", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class LegacyGTXSpec:
+    tier: str
+    label: str
+    architecture: str
+    default_max_edit_side: int
+    text_encoder_image_size: int
+    vram_cap_ratio: float
+    vram_cap_max_mb: float
+    vae_resident_cuda: bool
+    transformer_blocks_per_group: int
+    transformer_blocks_min_free_mb: float
+    prefetch_blocks: int
+    pin_text_encoder: bool
+    sdpa_mode: str
+    allow_fp16_reduced_precision_reduction: bool
+    enable_attention_slicing: bool
+    supported_gpu_quantization: tuple[str, ...]
+    nf4_compute_dtype: str
+    sr_allow_fp16_baked_modulation: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["supported_gpu_quantization"] = list(self.supported_gpu_quantization)
+        return data
+
+
+LEGACY_GTX_SPECS: dict[str, LegacyGTXSpec] = {
+    "gtx_1660": LegacyGTXSpec(
+        tier="gtx_1660",
+        label="GTX 1660 (Turing 6 Go)",
+        architecture="Turing",
+        default_max_edit_side=768,
+        text_encoder_image_size=512,
+        vram_cap_ratio=0.86,
+        vram_cap_max_mb=5350.0,
+        vae_resident_cuda=False,
+        transformer_blocks_per_group=1,
+        transformer_blocks_min_free_mb=0.0,
+        prefetch_blocks=1,
+        pin_text_encoder=True,
+        sdpa_mode="mem_efficient_fp16",
+        allow_fp16_reduced_precision_reduction=True,
+        enable_attention_slicing=False,
+        supported_gpu_quantization=("bnb_nf4", "bnb_int8"),
+        nf4_compute_dtype="float16",
+        sr_allow_fp16_baked_modulation=True,
+    ),
+    "gtx_1070_ti": LegacyGTXSpec(
+        tier="gtx_1070_ti",
+        label="GTX 1070 Ti (Pascal 8 Go)",
+        architecture="Pascal",
+        default_max_edit_side=768,
+        text_encoder_image_size=512,
+        vram_cap_ratio=0.88,
+        vram_cap_max_mb=6800.0,
+        vae_resident_cuda=True,
+        transformer_blocks_per_group=2,
+        transformer_blocks_min_free_mb=6200.0,
+        prefetch_blocks=1,
+        pin_text_encoder=True,
+        sdpa_mode="pascal_fp32_accumulate",
+        allow_fp16_reduced_precision_reduction=False,
+        enable_attention_slicing=True,
+        supported_gpu_quantization=("bnb_nf4",),
+        nf4_compute_dtype="float32",
+        sr_allow_fp16_baked_modulation=True,
+    ),
+}
+
+
+def detect_legacy_gtx_tier(
+    gpu_name: str,
+    compute_capability: str = "",
+    total_vram_mb: float = 0.0,
+) -> str | None:
+    name = str(gpu_name or "").strip()
+    cc = str(compute_capability or "").strip()
+    if not name:
+        return None
+    if _GTX_1660_PATTERN.search(name):
+        if cc and cc != "7.5":
+            return None
+        if total_vram_mb > 0 and total_vram_mb > 6700.0:
+            return None
+        return "gtx_1660"
+    if _GTX_1070_TI_PATTERN.search(name):
+        if cc and cc != "6.1":
+            return None
+        if total_vram_mb > 0 and total_vram_mb > 8700.0:
+            return None
+        return "gtx_1070_ti"
+    return None
+
+
+def resolve_legacy_gtx_spec(
+    settings: dict[str, Any] | None,
+    *,
+    device: str,
+    gpu_name: str,
+    compute_capability: str = "",
+    total_vram_mb: float = 0.0,
+) -> LegacyGTXSpec | None:
+    if device != "cuda":
+        return None
+    cfg = settings if isinstance(settings, dict) else {}
+    mode = str(cfg.get("legacy_gtx_optimizations") or "auto").strip().lower()
+    if mode == "off":
+        return None
+    tier = detect_legacy_gtx_tier(gpu_name, compute_capability, total_vram_mb)
+    if tier is None:
+        return None
+    return LEGACY_GTX_SPECS[tier]
+
+
+@contextmanager
+def legacy_cuda_math_context(
+    torch_module: Any,
+    legacy_spec: LegacyGTXSpec | None,
+):
+    if legacy_spec is None:
+        yield
+        return
+
+    matmul_backend = getattr(
+        getattr(getattr(torch_module, "backends", None), "cuda", None),
+        "matmul",
+        None,
+    )
+    prev_fp16_reduction = None
+    has_fp16_reduction = (
+        matmul_backend is not None
+        and hasattr(matmul_backend, "allow_fp16_reduced_precision_reduction")
+    )
+    if has_fp16_reduction:
+        try:
+            prev_fp16_reduction = bool(
+                matmul_backend.allow_fp16_reduced_precision_reduction
+            )
+            matmul_backend.allow_fp16_reduced_precision_reduction = bool(
+                legacy_spec.allow_fp16_reduced_precision_reduction
+            )
+        except Exception as exc:
+            logger.debug("Configuration FP16 matmul ignorée: %s", exc)
+            prev_fp16_reduction = None
+
+    sdpa_ctx = nullcontext()
+    attention_mod = getattr(
+        getattr(torch_module, "nn", None), "attention", None
+    )
+    sdpa_kernel = getattr(attention_mod, "sdpa_kernel", None)
+    sdp_backend = getattr(attention_mod, "SDPBackend", None)
+    if callable(sdpa_kernel) and sdp_backend is not None:
+        try:
+            if legacy_spec.sdpa_mode == "mem_efficient_fp16":
+                backends = [
+                    sdp_backend.EFFICIENT_ATTENTION,
+                    sdp_backend.MATH,
+                ]
+            else:
+                backends = [sdp_backend.MATH]
+            sdpa_ctx = sdpa_kernel(backends)
+        except Exception as exc:
+            logger.debug("Contexte SDPA dédié ignoré: %s", exc)
+            sdpa_ctx = nullcontext()
+
+    try:
+        with sdpa_ctx:
+            yield
+    finally:
+        if has_fp16_reduction and prev_fp16_reduction is not None:
+            try:
+                matmul_backend.allow_fp16_reduced_precision_reduction = (
+                    prev_fp16_reduction
+                )
+            except Exception:
+                pass
 
 
 def has_nvidia_hardware() -> tuple[bool, str]:

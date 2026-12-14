@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import os
 from dataclasses import dataclass
@@ -5,6 +6,81 @@ from typing import Any
 
 from backend.low_vram.dtypes import is_sensitive_layer
 from backend.low_vram.exceptions import LowVRAMConfigError
+
+
+def is_bitsandbytes_available() -> bool:
+    try:
+        return importlib.util.find_spec("bitsandbytes") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def resolve_gpu_quantization_mode(
+    settings: dict[str, Any] | None,
+    legacy_spec: Any = None,
+    *,
+    bnb_available: bool | None = None,
+) -> str:
+    cfg = settings if isinstance(settings, dict) else {}
+    requested = str(cfg.get("transformer_quantization", "none")).strip().lower()
+    mode = str(cfg.get("quantization_mode", "none")).strip().lower()
+    effective = requested if requested != "none" else mode
+    if effective not in ("auto", "bnb_nf4", "bnb_int8"):
+        return "none"
+    available = is_bitsandbytes_available() if bnb_available is None else bool(bnb_available)
+    if effective == "auto":
+        if legacy_spec is None or not available:
+            return "none"
+        return "bnb_nf4"
+    if (
+        legacy_spec is not None
+        and effective not in getattr(legacy_spec, "supported_gpu_quantization", ())
+    ):
+        raise LowVRAMConfigError(
+            f"La quantification {effective} n'est pas compatible avec "
+            f"{getattr(legacy_spec, 'label', 'ce GPU')}."
+        )
+    if not available:
+        return "none"
+    return effective
+
+
+def build_bnb_quantization_config(
+    mode: str,
+    legacy_spec: Any,
+    torch_module: Any,
+) -> Any | None:
+    if mode not in ("bnb_nf4", "bnb_int8"):
+        return None
+    if (
+        legacy_spec is not None
+        and mode not in getattr(legacy_spec, "supported_gpu_quantization", ())
+    ):
+        raise LowVRAMConfigError(
+            f"La quantification {mode} n'est pas compatible avec "
+            f"{getattr(legacy_spec, 'label', 'ce GPU')}."
+        )
+    try:
+        from diffusers import BitsAndBytesConfig as DiffusersBnbConfig
+    except Exception:
+        return None
+    if mode == "bnb_int8":
+        bnb_cfg = DiffusersBnbConfig(load_in_8bit=True)
+    else:
+        compute_name = getattr(legacy_spec, "nf4_compute_dtype", "float16")
+        compute_dtype = getattr(torch_module, compute_name, torch_module.float16)
+        bnb_cfg = DiffusersBnbConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=compute_dtype,
+        )
+    try:
+        from diffusers import PipelineQuantizationConfig
+
+        return PipelineQuantizationConfig(quant_mapping={"transformer": bnb_cfg})
+    except Exception:
+        return bnb_cfg
 
 
 @dataclass(frozen=True)
@@ -162,7 +238,7 @@ def apply_quantization_policy(
     if report.quantized:
         result["applied"] = report.format
         return result
-    if requested in ("none", "auto"):
+    if requested in ("none", "auto", "bnb_nf4", "bnb_int8"):
         return result
     if requested != "qint8":
         raise LowVRAMConfigError(

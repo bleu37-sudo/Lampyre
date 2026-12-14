@@ -284,6 +284,28 @@ class ServerEndpointTests(unittest.TestCase):
         finally:
             server._inference_lock.release()
 
+    def test_update_endpoint_returns_immediately_and_keeps_gpu_lock_in_background(self):
+        callbacks = {}
+
+        def start_update(**kwargs):
+            callbacks.update(kwargs)
+            return {"ok": True, "started": True, "message": "started"}
+
+        with patch.object(
+            server.updater, "start_download_and_apply", side_effect=start_update
+        ):
+            response = self.client.post("/api/update/install")
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(response.json()["started"])
+            self.assertFalse(server._inference_lock.acquire(blocking=False))
+
+            callbacks["before_download"]()
+            server.engine.flush_vram.assert_called_once_with("mise à jour Lampyre")
+            callbacks["on_finished"]({"ok": True})
+
+        self.assertTrue(server._inference_lock.acquire(blocking=False))
+        server._inference_lock.release()
+
     def test_session_token_host_and_origin_protect_bodyless_posts(self):
         anonymous = TestClient(
             server.app,

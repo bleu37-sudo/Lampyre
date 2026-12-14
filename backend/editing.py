@@ -415,7 +415,12 @@ def edit_image(
                 logger.warning("Optimisation VAE ignorée: %s", exc)
 
         if hasattr(engine.pipe, "text_encoder_image_size"):
-            engine.pipe.text_encoder_image_size = min(768, max(256, max_dim))
+            resolver = getattr(engine, "_resolve_text_encoder_image_size", None)
+            engine.pipe.text_encoder_image_size = (
+                resolver(max_dim, upper_bound=768)
+                if callable(resolver)
+                else min(768, max(256, max_dim))
+            )
 
         generator = None
         if eff_seed is not None and str(eff_seed).strip() != "":

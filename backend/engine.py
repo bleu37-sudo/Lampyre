@@ -1,3 +1,5 @@
+from collections import OrderedDict
+import hashlib
 import os
 import json
 import inspect
@@ -6,6 +8,7 @@ import gc
 import time
 import threading
 from functools import wraps
+from typing import Any
 import numpy as np
 import torch
 from PIL import Image
@@ -33,6 +36,12 @@ from backend.low_vram.resolution import (
 )
 from backend.low_vram.manager import LowVRAMManager
 from backend.low_vram.dtypes import select_load_dtype
+from backend.low_vram.pinning import resolve_pinning_budget
+from backend.low_vram.profiler import query_system_ram_mb
+from backend.low_vram.quantization import (
+    build_bnb_quantization_config,
+    resolve_gpu_quantization_mode,
+)
 try:
     from diffusers.hooks import apply_group_offloading
 except Exception:
@@ -88,6 +97,9 @@ class FiboTurboEngine:
         self._custom_hooks = []
         self.low_vram_manager = None
         self._loaded_low_vram_signature = None
+        self._active_legacy_spec = None
+        self._gpu_quantization_applied = "none"
+        self._prompt_embeds_cache: OrderedDict[tuple, Any] = OrderedDict()
         self._operation_lock = threading.RLock()
         self.loaded_dtype = None
         self.offload_mode = "none"
@@ -121,6 +133,30 @@ class FiboTurboEngine:
     def _query_vram_mb(self) -> tuple[float, float]:
         return hardware.query_vram_mb(torch, self.device)
 
+    def _resolve_legacy_gtx_spec(
+        self,
+        settings: dict | None = None,
+        total_vram_mb: float | None = None,
+    ):
+        cfg = normalize_settings(settings) if settings is not None else {}
+        cuda_arch = self._get_cuda_arch_info()
+        vram = self.total_vram_mb if total_vram_mb is None else float(total_vram_mb)
+        return hardware.resolve_legacy_gtx_spec(
+            cfg,
+            device=self.device,
+            gpu_name=self.gpu_name,
+            compute_capability=str(cuda_arch.get("compute_capability") or ""),
+            total_vram_mb=vram,
+        )
+
+    def _resolve_text_encoder_image_size(
+        self, target_side: int, upper_bound: int = 768
+    ) -> int:
+        cap = int(upper_bound)
+        if self._active_legacy_spec is not None:
+            cap = min(cap, int(self._active_legacy_spec.text_encoder_image_size))
+        return min(cap, max(256, int(target_side)))
+
     def get_vram_and_model_info(self, settings: dict | None = None) -> dict:
         settings = normalize_settings(settings)
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -145,6 +181,7 @@ class FiboTurboEngine:
 
         self.total_vram_mb, self.free_vram_mb = total_now, free_now
         profile = self._resolve_vram_profile(settings, total_now)
+        legacy_spec = self._resolve_legacy_gtx_spec(settings, total_now)
         max_side = self._resolve_max_edit_side(settings, profile)
         hq_settings = self._resolve_hq_settings(
             settings,
@@ -197,6 +234,10 @@ class FiboTurboEngine:
             "dtype": str(self.loaded_dtype).replace("torch.", "") if self.loaded_dtype else "auto",
             "offload_mode": self.offload_mode,
             "active_profile": profile,
+            "legacy_gtx_tier": legacy_spec.tier if legacy_spec is not None else None,
+            "legacy_gtx_active": legacy_spec is not None,
+            "legacy_gtx_spec": legacy_spec.to_dict() if legacy_spec is not None else None,
+            "gpu_quantization": self._gpu_quantization_applied,
             "effective_max_edit_side": max_side,
             "effective_hq_tile_side": hq_settings["tile_side"],
             "hq_tile_mode": "auto" if hq_settings["auto"] else "manual",
@@ -405,12 +446,25 @@ class FiboTurboEngine:
             raise RuntimeError(cuda_error)
         total_vram, free_vram = self._query_vram_mb()
         profile = self._resolve_vram_profile(cfg_settings, total_vram)
+        cuda_arch = self._get_cuda_arch_info()
+        legacy_spec = self._resolve_legacy_gtx_spec(cfg_settings, total_vram)
+        sr_dtype = (
+            torch.float16
+            if (
+                legacy_spec is not None
+                and legacy_spec.sr_allow_fp16_baked_modulation
+                and not bool(cuda_arch.get("bf16_supported"))
+            )
+            else torch.bfloat16
+        )
         low_vram_signature = (
             bool(cfg_settings.get("low_vram_enabled", False)),
             str(cfg_settings.get("low_vram_profile", "auto")),
             str(cfg_settings.get("low_vram_profile_override", "auto")),
             str(cfg_settings.get("quantization_mode", "none")),
             str(cfg_settings.get("transformer_quantization", "none")),
+            legacy_spec.tier if legacy_spec is not None else None,
+            str(sr_dtype),
         )
 
         if self.sr_pipe is not None:
@@ -424,12 +478,14 @@ class FiboTurboEngine:
                 self, hf_token=hf_token, progress_callback=progress_callback
             )
 
-        notify("[SR CHARGEMENT] Instanciation du pipeline Kandinsky ImageSR 2.0 (bfloat16)...")
+        sr_dtype_label = str(sr_dtype).replace("torch.", "")
+        notify(
+            f"[SR CHARGEMENT] Instanciation du pipeline Kandinsky ImageSR 2.0 ({sr_dtype_label})..."
+        )
         self.sr_pipe = upscaling.load_sr_pipeline_from_local(
-            dtype=torch.bfloat16,
+            dtype=sr_dtype,
             local_only=True,
         )
-        cuda_arch = self._get_cuda_arch_info()
         manager, offload_mode = upscaling.apply_sr_memory_optimizations(
             self,
             self.sr_pipe,
@@ -480,6 +536,9 @@ class FiboTurboEngine:
             self.molmo_processor = None
             self.molmo_model_id = None
             had_resident_model = True
+        self._prompt_embeds_cache.clear()
+        self._active_legacy_spec = None
+        self._gpu_quantization_applied = "none"
         if self.pipe is not None:
             self.pipe = None
             self.loaded_dtype = None
@@ -602,7 +661,7 @@ class FiboTurboEngine:
     def _attach_layer_offload(self, mod: torch.nn.Module, cuda_dev: torch.device, cpu_dev: torch.device) -> list:
         return offload.attach_layer_offload(mod, cuda_dev, cpu_dev)
 
-    def _configure_vram_fraction(self, profile: str, notify=None):
+    def _configure_vram_fraction(self, profile: str, notify=None, legacy_spec=None):
         """Plafonne l'allocateur PyTorch dans la VRAM dédiée pour empêcher le basculement lent vers la RAM partagée Windows (WDDM)."""
         if self.device != "cuda" or not torch.cuda.is_available():
             return
@@ -610,7 +669,12 @@ class FiboTurboEngine:
             total_mb, free_mb = self._query_vram_mb()
             if total_mb <= 0:
                 return
-            if profile == "6gb":
+            if legacy_spec is not None:
+                cap_mb = min(
+                    free_mb * float(legacy_spec.vram_cap_ratio),
+                    float(legacy_spec.vram_cap_max_mb),
+                )
+            elif profile == "6gb":
                 cap_mb = min(free_mb * 0.88, 5530.0)
             elif profile == "8gb":
                 cap_mb = min(free_mb * 0.88, 6400.0)
@@ -619,7 +683,8 @@ class FiboTurboEngine:
             frac = max(0.35, min(0.92, cap_mb / total_mb))
             torch.cuda.set_per_process_memory_fraction(frac, 0)
             if notify:
-                notify(f"[GPU {profile.upper()}] Plafond allocateur CUDA : {cap_mb:.0f} Mo ({frac * 100:.0f}% VRAM dédiée).")
+                tag = legacy_spec.tier.upper() if legacy_spec is not None else profile.upper()
+                notify(f"[GPU {tag}] Plafond allocateur CUDA : {cap_mb:.0f} Mo ({frac * 100:.0f}% VRAM dédiée).")
         except Exception as exc:
             logger.warning("Plafond de l'allocateur CUDA ignoré: %s", exc)
 
@@ -630,7 +695,13 @@ class FiboTurboEngine:
             vae.to(dtype=torch.float32)
             self.emit_log("[GPU] VAE Flux.2 en float32 pour éviter les sorties noires en FP16.")
 
-    def _apply_memory_optimizations(self, profile: str, notify):
+    def _apply_memory_optimizations(
+        self,
+        profile: str,
+        notify,
+        legacy_spec=None,
+        settings: dict | None = None,
+    ):
         if self.device != "cuda":
             self.offload_mode = "cpu"
             notify("[CPU] Aucun GPU CUDA actif : chargement sur processeur.")
@@ -644,8 +715,19 @@ class FiboTurboEngine:
         except Exception as exc:
             logger.debug("Configuration cuDNN indisponible: %s", exc)
 
-        self._configure_vram_fraction(profile, notify=notify)
+        self._configure_vram_fraction(profile, notify=notify, legacy_spec=legacy_spec)
         self._upcast_vae_for_fp16()
+
+        if (
+            legacy_spec is not None
+            and legacy_spec.enable_attention_slicing
+            and hasattr(self.pipe, "enable_attention_slicing")
+        ):
+            try:
+                self.pipe.enable_attention_slicing("auto")
+                notify(f"[GPU {legacy_spec.tier.upper()}] Attention slicing activé (Pascal SM 6.1).")
+            except Exception as exc:
+                logger.debug("Attention slicing ignoré: %s", exc)
 
         try:
             if hasattr(self.pipe, "vae") and self.pipe.vae is not None:
@@ -658,7 +740,7 @@ class FiboTurboEngine:
 
         # Fibo-2.0-edit-turbo pèse ~23.7 Go (transformer 15.1 Go + text_encoder 8.3 Go + VAE 0.3 Go).
         # Placement direct uniquement si VRAM >= 24 Go ; sinon streaming asynchrone CUDA compatible 6 Go VRAM.
-        total_vram, _ = self._query_vram_mb()
+        total_vram, free_vram = self._query_vram_mb()
         if profile == "high" and total_vram >= 23000:
             try:
                 notify("[GPU HIGH >=24Go] Placement direct sur CUDA pour vitesse maximale...")
@@ -677,20 +759,22 @@ class FiboTurboEngine:
                 # 1. Qwen3-VL text_encoder (8.3 Go) : offload par couche (36 blocs ~185 Mo) au lieu de 713 feuilles -> ~14x plus rapide (~4.5s).
                 te = getattr(self.pipe, "text_encoder", None)
                 if te is not None:
-                    if hasattr(te, "model") and hasattr(te.model, "language_model") and hasattr(te.model.language_model, "layers"):
-                        te.to(cpu_dev)
-                        if hasattr(te.model, "visual"):
-                            self._custom_hooks += self._attach_layer_offload(te.model.visual, cuda_dev, cpu_dev)
-                        if hasattr(te.model.language_model, "embed_tokens"):
-                            self._custom_hooks += self._attach_layer_offload(te.model.language_model.embed_tokens, cuda_dev, cpu_dev)
-                        if hasattr(te.model.language_model, "norm"):
-                            self._custom_hooks += self._attach_layer_offload(te.model.language_model.norm, cuda_dev, cpu_dev)
-                        if hasattr(te, "lm_head"):
-                            self._custom_hooks += self._attach_layer_offload(te.lm_head, cuda_dev, cpu_dev)
-                        if hasattr(te.model.language_model, "rotary_emb"):
-                            te.model.language_model.rotary_emb.to(cuda_dev)
-                        for layer in te.model.language_model.layers:
-                            self._custom_hooks += self._attach_layer_offload(layer, cuda_dev, cpu_dev)
+                    pin_budget = None
+                    if legacy_spec is not None and legacy_spec.pin_text_encoder:
+                        _, ram_avail_mb = query_system_ram_mb()
+                        budget_bytes = resolve_pinning_budget(ram_avail_mb, settings)
+                        if budget_bytes > 0:
+                            pin_budget = offload.PinBudget(budget_bytes // 2)
+                    qwen_handles = offload.attach_qwen_layer_offload(
+                        te, cuda_dev, cpu_dev, pin_budget=pin_budget
+                    )
+                    if qwen_handles is not None:
+                        self._custom_hooks += qwen_handles
+                        if pin_budget is not None and pin_budget.used_bytes > 0:
+                            notify(
+                                f"[GPU {legacy_spec.tier.upper()}] Qwen3-VL épinglé en RAM : "
+                                f"{pin_budget.used_bytes / (1024 ** 2):.0f} Mo."
+                            )
                     else:
                         apply_group_offloading(
                             te,
@@ -704,13 +788,20 @@ class FiboTurboEngine:
 
                 # 2. BriaFibo2Transformer2DModel (15.1 Go, 44 blocs) : préchargement asynchrone par flux CUDA (use_stream=True).
                 # record_stream=False évite la fragmentation mémoire multi-flux tout en recouvrant transfert PCIe et calcul GPU.
+                blocks_per_group = 1
+                if (
+                    legacy_spec is not None
+                    and legacy_spec.transformer_blocks_per_group > 1
+                    and free_vram >= legacy_spec.transformer_blocks_min_free_mb
+                ):
+                    blocks_per_group = int(legacy_spec.transformer_blocks_per_group)
                 if getattr(self.pipe, "transformer", None) is not None:
                     apply_group_offloading(
                         self.pipe.transformer,
                         onload_device=cuda_dev,
                         offload_device=cpu_dev,
                         offload_type="block_level",
-                        num_blocks_per_group=1,
+                        num_blocks_per_group=blocks_per_group,
                         non_blocking=True,
                         use_stream=True,
                         record_stream=False,
@@ -719,8 +810,13 @@ class FiboTurboEngine:
 
                 # 3. VAE FLUX.2 (~310 Mo en BF16, ~620 Mo en FP32) : déchargé sur CPU en profil 6 Go
                 # pour libérer ~620 Mo de VRAM dédiée pendant Qwen3-VL et le DiT ; résident sur CUDA dès 8 Go.
+                vae_resident = (
+                    bool(legacy_spec.vae_resident_cuda)
+                    if legacy_spec is not None
+                    else profile != "6gb"
+                )
                 if getattr(self.pipe, "vae", None) is not None:
-                    if profile == "6gb":
+                    if not vae_resident:
                         apply_group_offloading(
                             self.pipe.vae,
                             onload_device=cuda_dev,
@@ -733,11 +829,12 @@ class FiboTurboEngine:
                     else:
                         self.pipe.vae.to(cuda_dev)
 
-                self.offload_mode = f"async_stream_offload ({profile})"
-                vae_note = "VAE déchargé" if profile == "6gb" else "VAE sur CUDA"
+                mode_tag = legacy_spec.tier if legacy_spec is not None else profile
+                self.offload_mode = f"async_stream_offload ({mode_tag})"
+                vae_note = "VAE sur CUDA" if vae_resident else "VAE déchargé"
                 notify(
-                    f"[GPU {profile.upper()}] Streaming asynchrone CUDA activé "
-                    f"(text_encoder=couches, transformer=stream async, {vae_note})."
+                    f"[GPU {mode_tag.upper()}] Streaming asynchrone CUDA activé "
+                    f"(text_encoder=couches, transformer=stream async x{blocks_per_group}, {vae_note})."
                 )
                 return
             except Exception as err_grp:
@@ -794,7 +891,15 @@ class FiboTurboEngine:
         add_cls(DiffusionPipeline)
         return candidates
 
-    def _call_from_pretrained_with_kwargs(self, pipe_cls, source_id: str, dtype, token: str | None, local_only: bool):
+    def _call_from_pretrained_with_kwargs(
+        self,
+        pipe_cls,
+        source_id: str,
+        dtype,
+        token: str | None,
+        local_only: bool,
+        quantization_config=None,
+    ):
         kwargs = {
             "local_files_only": local_only,
         }
@@ -802,6 +907,8 @@ class FiboTurboEngine:
             kwargs["dtype"] = dtype
         if token and not local_only:
             kwargs["token"] = token
+        if quantization_config is not None:
+            kwargs["quantization_config"] = quantization_config
 
         try:
             return pipe_cls.from_pretrained(source_id, **kwargs)
@@ -809,12 +916,20 @@ class FiboTurboEngine:
             retry_kwargs = dict(kwargs)
             if "dtype" in str(exc) and "dtype" in retry_kwargs:
                 retry_kwargs["torch_dtype"] = retry_kwargs.pop("dtype")
-            for opt_arg in ("token", "local_files_only"):
+            for opt_arg in ("token", "local_files_only", "quantization_config"):
                 if opt_arg in str(exc) and opt_arg in retry_kwargs:
                     retry_kwargs.pop(opt_arg, None)
             return pipe_cls.from_pretrained(source_id, **retry_kwargs)
 
-    def _load_pipeline_with_fallback(self, source_id: str, dtype, token: str | None, local_only: bool, notify):
+    def _load_pipeline_with_fallback(
+        self,
+        source_id: str,
+        dtype,
+        token: str | None,
+        local_only: bool,
+        notify,
+        quantization_config=None,
+    ):
         pipe_classes = self._resolve_pipeline_classes(source_id)
         last_err = None
 
@@ -823,9 +938,27 @@ class FiboTurboEngine:
             if idx > 0:
                 notify(f"[CHARGEMENT] Essai avec {cls_name}...")
             try:
-                return self._call_from_pretrained_with_kwargs(pipe_cls, source_id, dtype, token, local_only)
+                return self._call_from_pretrained_with_kwargs(
+                    pipe_cls,
+                    source_id,
+                    dtype,
+                    token,
+                    local_only,
+                    quantization_config=quantization_config,
+                )
             except Exception as exc:
                 last_err = exc
+                if quantization_config is not None:
+                    try:
+                        notify(
+                            f"[CHARGEMENT] {cls_name} : quantification GPU indisponible ({exc}), repli FP16..."
+                        )
+                        self._gpu_quantization_applied = "none"
+                        return self._call_from_pretrained_with_kwargs(
+                            pipe_cls, source_id, dtype, token, local_only
+                        )
+                    except Exception as exc_unquant:
+                        last_err = exc_unquant
                 if dtype != torch.float16 and self.device == "cuda":
                     try:
                         notify(f"[CHARGEMENT] {cls_name} : repli sur torch.float16...")
@@ -857,21 +990,27 @@ class FiboTurboEngine:
             raise RuntimeError(cuda_error)
         total_vram, free_vram = self._query_vram_mb()
         profile = self._resolve_vram_profile(cfg_settings, total_vram)
+        cuda_arch = self._get_cuda_arch_info()
+        legacy_spec = self._resolve_legacy_gtx_spec(cfg_settings, total_vram)
         if cfg_settings.get("low_vram_enabled") and self.device == "cuda":
             dtype = select_load_dtype(
                 torch,
                 cfg_settings,
                 device=self.device,
-                bf16_supported=bool(self._get_cuda_arch_info().get("bf16_supported")),
+                bf16_supported=bool(cuda_arch.get("bf16_supported")),
             )
         else:
             dtype = self._select_cuda_dtype(profile)
+        gpu_quant_mode = resolve_gpu_quantization_mode(cfg_settings, legacy_spec)
         low_vram_signature = (
             bool(cfg_settings.get("low_vram_enabled", False)),
             str(cfg_settings.get("low_vram_profile", "auto")),
             str(cfg_settings.get("low_vram_profile_override", "auto")),
             str(cfg_settings.get("quantization_mode", "none")),
             str(cfg_settings.get("transformer_quantization", "none")),
+            str(cfg_settings.get("legacy_gtx_optimizations", "auto")),
+            legacy_spec.tier if legacy_spec is not None else None,
+            gpu_quant_mode,
         )
 
         if self.sr_pipe is not None:
@@ -890,7 +1029,11 @@ class FiboTurboEngine:
 
         vram_txt = f"{total_vram:.0f} Mo total / {free_vram:.0f} Mo libres" if total_vram > 0 else "N/A"
         notify(f"[MATÉRIEL] {self.device.upper()} ({self.gpu_name}) | VRAM : {vram_txt} | Profil : {profile.upper()}")
-        cuda_arch = self._get_cuda_arch_info()
+        if legacy_spec is not None:
+            notify(
+                f"[OPTIMISATION DÉDIÉE] Profil matériel activé : {legacy_spec.label} "
+                f"(SDPA={legacy_spec.sdpa_mode}, VLM={legacy_spec.text_encoder_image_size}px)."
+            )
         if cuda_arch["compute_capability"]:
             notify(
                 f"[CUDA] PyTorch {torch.__version__} / CUDA {cuda_arch['cuda_version'] or 'inconnu'} "
@@ -906,7 +1049,12 @@ class FiboTurboEngine:
             local_ready = self.is_model_downloaded()
 
         token = self.resolve_token(hf_token)
-        notify(f"[CHARGEMENT] Instanciation du pipeline diffusers ({dtype})...")
+        quant_config = build_bnb_quantization_config(gpu_quant_mode, legacy_spec, torch)
+        self._gpu_quantization_applied = gpu_quant_mode if quant_config is not None else "none"
+        if quant_config is not None:
+            notify(f"[CHARGEMENT] Instanciation du pipeline diffusers ({dtype}, quant={gpu_quant_mode})...")
+        else:
+            notify(f"[CHARGEMENT] Instanciation du pipeline diffusers ({dtype})...")
 
         manager = None
         if cfg_settings.get("low_vram_enabled"):
@@ -920,6 +1068,7 @@ class FiboTurboEngine:
                 offloader=apply_group_offloading,
                 cancel_check=self._check_cancelled,
                 log_callback=notify,
+                legacy_spec=legacy_spec,
             ).prepare()
 
         self.pipe = self._load_pipeline_with_fallback(
@@ -928,7 +1077,10 @@ class FiboTurboEngine:
             token=token,
             local_only=local_ready,
             notify=notify,
+            quantization_config=quant_config,
         )
+        self._active_legacy_spec = legacy_spec
+        self._prompt_embeds_cache.clear()
         self.loaded_dtype = getattr(getattr(self.pipe, "dtype", None), "__name__", None) or dtype
         if manager is not None:
             self._upcast_vae_for_fp16()
@@ -936,7 +1088,12 @@ class FiboTurboEngine:
             self.low_vram_manager = manager
             self.offload_mode = manager.strategy
         else:
-            self._apply_memory_optimizations(profile=profile, notify=notify)
+            self._apply_memory_optimizations(
+                profile=profile,
+                notify=notify,
+                legacy_spec=legacy_spec,
+                settings=cfg_settings,
+            )
         self._loaded_low_vram_signature = low_vram_signature
         self.flush_vram("après chargement")
         notify(f"[PRÊT] Moteur FIBO 2.0 Edit Turbo opérationnel (profil {profile.upper()}, {self.loaded_dtype}).")
@@ -1224,6 +1381,110 @@ class FiboTurboEngine:
             if os.path.exists(os.path.join(fonts_dir, fname))
         ]
 
+    @staticmethod
+    def _prompt_embeds_cache_key(
+        prompt: str,
+        input_image: Image.Image,
+        width: int,
+        height: int,
+        reference_count: int,
+        text_encoder_image_size: Any = None,
+    ) -> tuple:
+        img_hash = hashlib.sha256(input_image.tobytes()).hexdigest()
+        return (
+            prompt,
+            int(width),
+            int(height),
+            int(reference_count),
+            text_encoder_image_size,
+            input_image.size,
+            input_image.mode,
+            img_hash,
+        )
+
+    def _try_apply_cached_prompt_embeds(
+        self,
+        kwargs: dict,
+        accepted: set[str],
+        prompt: str,
+        input_image: Image.Image,
+        width: int,
+        height: int,
+        reference_count: int,
+    ) -> None:
+        if (
+            self._active_legacy_spec is None
+            or "prompt_embeds" not in accepted
+            or not callable(getattr(self.pipe, "encode_prompt", None))
+        ):
+            return
+        cache_key = self._prompt_embeds_cache_key(
+            prompt,
+            input_image,
+            width,
+            height,
+            reference_count,
+            text_encoder_image_size=getattr(
+                self.pipe, "text_encoder_image_size", None
+            ),
+        )
+        cached = self._prompt_embeds_cache.get(cache_key)
+        if cached is not None:
+            self._prompt_embeds_cache.move_to_end(cache_key)
+            kwargs.pop("prompt", None)
+            device = torch.device(self.device)
+            kwargs["prompt_embeds"] = cached["prompt_embeds"].to(device)
+            if (
+                "prompt_embeds_mask" in accepted
+                and cached.get("prompt_embeds_mask") is not None
+            ):
+                kwargs["prompt_embeds_mask"] = cached["prompt_embeds_mask"].to(device)
+            elif (
+                "text_ids" in accepted
+                and cached.get("prompt_embeds_mask") is not None
+            ):
+                kwargs["text_ids"] = cached["prompt_embeds_mask"].to(device)
+            self.emit_log("[CACHE PROMPT] Réutilisation des embeddings Qwen3-VL (multi-variante).")
+            return
+        try:
+            encode_sig = inspect.signature(self.pipe.encode_prompt).parameters
+            encode_kwargs: dict = {}
+            if "prompt" in encode_sig:
+                encode_kwargs["prompt"] = prompt
+            if "image" in encode_sig:
+                encode_kwargs["image"] = [input_image] * max(1, int(reference_count))
+            if "device" in encode_sig:
+                encode_kwargs["device"] = torch.device(self.device)
+            if not encode_kwargs:
+                return
+            encoded = self.pipe.encode_prompt(**encode_kwargs)
+            embeds = encoded[0] if isinstance(encoded, tuple) else encoded
+            embeds_mask = (
+                encoded[1]
+                if isinstance(encoded, tuple) and len(encoded) > 1
+                and isinstance(encoded[1], torch.Tensor)
+                else None
+            )
+            if not isinstance(embeds, torch.Tensor):
+                return
+            entry = {
+                "prompt_embeds": embeds.detach().to("cpu"),
+                "prompt_embeds_mask": (
+                    embeds_mask.detach().to("cpu") if embeds_mask is not None else None
+                ),
+            }
+            self._prompt_embeds_cache[cache_key] = entry
+            while len(self._prompt_embeds_cache) > 2:
+                self._prompt_embeds_cache.popitem(last=False)
+            kwargs.pop("prompt", None)
+            kwargs["prompt_embeds"] = embeds
+            if "prompt_embeds_mask" in accepted and embeds_mask is not None:
+                kwargs["prompt_embeds_mask"] = embeds_mask
+            elif "text_ids" in accepted and embeds_mask is not None:
+                kwargs["text_ids"] = embeds_mask
+        except Exception as exc:
+            logger.debug("Cache prompt_embeds ignoré (%s), appel standard conservé.", exc)
+
     def _call_pipeline_adaptively(
         self,
         prompt: str,
@@ -1300,26 +1561,43 @@ class FiboTurboEngine:
 
         with torch.inference_mode():
             self._check_cancelled()
+            self._try_apply_cached_prompt_embeds(
+                kwargs=kwargs,
+                accepted=accepted,
+                prompt=prompt,
+                input_image=input_image,
+                width=width,
+                height=height,
+                reference_count=max(1, min(4, int(reference_count))),
+            )
             def invoke_pipeline():
-                try:
-                    return self.pipe(**kwargs)
-                except TypeError as exc:
-                    retry_kwargs = dict(kwargs)
-                    changed = False
-                    if (
-                        "image" in retry_kwargs
-                        and isinstance(retry_kwargs["image"], Image.Image)
-                        and "list" in str(exc).lower()
-                    ):
-                        retry_kwargs["image"] = [retry_kwargs["image"]]
-                        changed = True
-                    for opt_key in ("width", "height", "fonts"):
-                        if opt_key in retry_kwargs and opt_key in str(exc):
-                            retry_kwargs.pop(opt_key, None)
+                with hardware.legacy_cuda_math_context(torch, self._active_legacy_spec):
+                    try:
+                        return self.pipe(**kwargs)
+                    except TypeError as exc:
+                        retry_kwargs = dict(kwargs)
+                        changed = False
+                        if "prompt_embeds" in retry_kwargs and "prompt_embeds" in str(exc):
+                            retry_kwargs.pop("prompt_embeds", None)
+                            retry_kwargs.pop("prompt_embeds_mask", None)
+                            retry_kwargs.pop("text_ids", None)
+                            if "prompt" in accepted:
+                                retry_kwargs["prompt"] = prompt
                             changed = True
-                    if not changed:
-                        raise
-                    return self.pipe(**retry_kwargs)
+                        if (
+                            "image" in retry_kwargs
+                            and isinstance(retry_kwargs["image"], Image.Image)
+                            and "list" in str(exc).lower()
+                        ):
+                            retry_kwargs["image"] = [retry_kwargs["image"]]
+                            changed = True
+                        for opt_key in ("width", "height", "fonts"):
+                            if opt_key in retry_kwargs and opt_key in str(exc):
+                                retry_kwargs.pop(opt_key, None)
+                                changed = True
+                        if not changed:
+                            raise
+                        return self.pipe(**retry_kwargs)
 
             if self.low_vram_manager is not None:
                 out = self.low_vram_manager.run_pipeline_call(invoke_pipeline)

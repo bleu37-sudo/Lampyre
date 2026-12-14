@@ -334,12 +334,12 @@ class KandinskyImageSRBakedTransformer3DModel(ModelMixin, ConfigMixin):
             device_type = hidden_states.device.type
             if (
                 device_type not in ("cpu", "cuda", "mps")
-                or hidden_states.dtype != torch.bfloat16
+                or hidden_states.dtype not in (torch.bfloat16, torch.float16)
                 or not torch.is_autocast_enabled(device_type)
-                or torch.get_autocast_dtype(device_type) != torch.bfloat16
+                or torch.get_autocast_dtype(device_type) != hidden_states.dtype
             ):
                 raise ValueError(
-                    "The baked modulation bundle requires BF16 autocast on CPU, CUDA, or MPS"
+                    "The baked modulation bundle requires matching BF16 or FP16 autocast on CPU, CUDA, or MPS"
                 )
             if hidden_states.shape[0] != 1:
                 raise ValueError(
@@ -523,6 +523,10 @@ class KandinskyImageSRPipeline(DiffusionPipeline):
         elif hasattr(prediction, "sample"):
             prediction = prediction.sample
         prediction = prediction.squeeze(1).permute(0, 3, 1, 2).float()
+        if model_dtype == torch.float16 and not bool(torch.isfinite(prediction).all()):
+            raise RuntimeError(
+                "Instabilité numérique FP16 détectée dans Kandinsky ImageSR."
+            )
         corrected = lq - timestep * prediction
         return self._decode(corrected)
 
@@ -767,10 +771,24 @@ def apply_sr_memory_optimizations(
     except Exception as exc:
         logger.debug("Configuration cuDNN indisponible: %s", exc)
 
-    engine._configure_vram_fraction(profile, notify=notify)
+    legacy_spec = (
+        engine._resolve_legacy_gtx_spec(settings, total_vram)
+        if hasattr(engine, "_resolve_legacy_gtx_spec")
+        else None
+    )
+    try:
+        engine._configure_vram_fraction(
+            profile, notify=notify, legacy_spec=legacy_spec
+        )
+    except TypeError:
+        engine._configure_vram_fraction(profile, notify=notify)
 
     try:
         if getattr(pipe, "vae", None) is not None:
+            first_vae_param = next(pipe.vae.parameters(), None)
+            if first_vae_param is not None and first_vae_param.dtype == torch.float16:
+                pipe.vae.to(dtype=torch.float32)
+                notify("[SR GPU] VAE Kandinsky ImageSR en float32 pour éviter les artefacts FP16.")
             if hasattr(pipe.vae, "enable_tiling"):
                 pipe.vae.enable_tiling()
             if hasattr(pipe.vae, "enable_slicing"):
@@ -781,7 +799,7 @@ def apply_sr_memory_optimizations(
     pipe._lampyre_execution_device = torch.device("cuda")
 
     if settings.get("low_vram_enabled"):
-        # Keep visual_embeddings in BF16 as required by baked_visual_modulation.
+        # Keep visual_embeddings in its loaded dtype as required by baked_visual_modulation.
         sr_low_vram_settings = dict(settings)
         sr_low_vram_settings["preserve_sensitive_layers"] = False
         manager = LowVRAMManager(
@@ -795,6 +813,7 @@ def apply_sr_memory_optimizations(
             cancel_check=engine._check_cancelled,
             log_callback=notify,
             require_text_encoder=False,
+            legacy_spec=legacy_spec,
         ).prepare()
         manager.attach(pipe).apply_load_strategy()
         return manager, manager.strategy

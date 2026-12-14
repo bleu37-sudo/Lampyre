@@ -97,6 +97,17 @@ class FrontendContractTests(unittest.TestCase):
             self.assertIn(f'src="/{module}"', self.html)
         self.assertLess(len(SCRIPT.read_text(encoding="utf-8")), 70000)
 
+    def test_update_runs_non_blocking_and_does_not_restart_automatically(self):
+        install_start = self.script.index("async function installUpdateFromPopup()")
+        poll_start = self.script.index("async function pollStatus()", install_start)
+        update_flow = self.script[install_start:poll_start]
+        self.assertIn('await api("/api/update/install"', update_flow)
+        self.assertIn("closeUpdatePopup()", update_flow)
+        self.assertNotIn('"/api/update/restart"', update_flow)
+        self.assertIn("updateInProgress", self.script)
+        self.assertIn("updatePendingRestart", self.script)
+        self.assertIn("start_download_and_apply", Path(ROOT / "backend" / "server.py").read_text(encoding="utf-8"))
+
     def test_prompt_editor_expands_collapses_and_preserves_json_workflows(self):
         self.assertIn('id="promptEditorShell"', self.html)
         self.assertIn('id="collapsePromptBtn"', self.html)
