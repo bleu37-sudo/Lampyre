@@ -202,6 +202,8 @@
               "VHR global pass before HR restoration",
               "Passe globale VHR avant restauration HR"
             ),
+            width: Array.isArray(event.history_size) ? Number(event.history_size[0]) : null,
+            height: Array.isArray(event.history_size) ? Number(event.history_size[1]) : null,
             createdAt: new Date().toLocaleTimeString(
               language === "en" ? "en-US" : "fr-FR",
               { hour: "2-digit", minute: "2-digit" }
@@ -623,6 +625,8 @@
                 "VHR global pass before HR restoration",
                 "Passe globale VHR avant restauration HR"
               ),
+              width: Array.isArray(data.vhr_global_size) ? Number(data.vhr_global_size[0]) : null,
+              height: Array.isArray(data.vhr_global_size) ? Number(data.vhr_global_size[1]) : null,
               createdAt: new Date().toLocaleTimeString(
                 language === "en" ? "en-US" : "fr-FR",
                 { hour: "2-digit", minute: "2-digit" }
@@ -653,6 +657,8 @@
             id: newId,
             label: newLabel,
             prompt: promptText || tr("AI erase / fill", "Effacement / remplissage IA"),
+            width: outImg.width,
+            height: outImg.height,
             createdAt: new Date().toLocaleTimeString(language === "en" ? "en-US" : "fr-FR", { hour: "2-digit", minute: "2-digit" }),
             durationMs: data.telemetry ? data.telemetry.last_inference_ms : null,
             region: data.telemetry ? data.telemetry.last_edit_region : null,
@@ -847,6 +853,8 @@
             `Upscale ×${factor} (${outWidth}×${outHeight} px)`,
             `Agrandissement ×${factor} (${outWidth}×${outHeight} px)`
           ),
+          width: outWidth,
+          height: outHeight,
           createdAt: new Date().toLocaleTimeString(language === "en" ? "en-US" : "fr-FR", { hour: "2-digit", minute: "2-digit" }),
           durationMs: data.telemetry ? data.telemetry.last_inference_ms : null,
           region: data.telemetry ? data.telemetry.last_edit_region : null,

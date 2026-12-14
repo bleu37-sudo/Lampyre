@@ -1,5 +1,6 @@
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
+import importlib.util
 import logging
 import os
 import re
@@ -10,9 +11,12 @@ from typing import Any
 
 logger = logging.getLogger("LampyreHardware")
 
-LEGACY_GTX_TIERS = ("gtx_1660", "gtx_1070_ti")
+LEGACY_GTX_TIERS = ("gtx_1660", "gtx_1070", "gtx_1070_ti")
+MIB = 1024 ** 2
 _GTX_1660_PATTERN = re.compile(r"\bgtx\s*1660\b", re.IGNORECASE)
-_GTX_1070_TI_PATTERN = re.compile(r"\bgtx\s*1070\s*ti\b", re.IGNORECASE)
+_GTX_1070_PATTERN = re.compile(
+    r"\bgtx\s*1070(?P<ti>\s*ti)?\b", re.IGNORECASE
+)
 
 
 @dataclass(frozen=True)
@@ -41,6 +45,23 @@ class LegacyGTXSpec:
         data = asdict(self)
         data["supported_gpu_quantization"] = list(self.supported_gpu_quantization)
         return data
+
+
+@dataclass(frozen=True)
+class SmallVRAMTuning:
+    active: bool
+    profile: str
+    enable_prompt_cache: bool
+    pin_text_encoder: bool
+    qwen_async_prefetch: bool
+    qwen_resident_vram_mb: float
+    transformer_pin_mode: str
+    transformer_weight_format: str
+    transformer_placement: str
+    text_encoder_image_size: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 LEGACY_GTX_SPECS: dict[str, LegacyGTXSpec] = {
@@ -86,7 +107,213 @@ LEGACY_GTX_SPECS: dict[str, LegacyGTXSpec] = {
         sr_allow_fp16_baked_modulation=True,
         qwen_resident_vram_mb=5200.0,
     ),
+    "gtx_1070": LegacyGTXSpec(
+        tier="gtx_1070",
+        label="GTX 1070 (Pascal 8 Go)",
+        architecture="Pascal",
+        default_max_edit_side=1024,
+        text_encoder_image_size=512,
+        vram_cap_ratio=0.92,
+        vram_cap_max_mb=7200.0,
+        vae_resident_cuda=False,
+        transformer_blocks_per_group=1,
+        transformer_blocks_min_free_mb=0.0,
+        prefetch_blocks=1,
+        pin_text_encoder=True,
+        sdpa_mode="pascal_fp32_accumulate",
+        allow_fp16_reduced_precision_reduction=False,
+        enable_attention_slicing=True,
+        supported_gpu_quantization=("bnb_nf4",),
+        nf4_compute_dtype="float32",
+        sr_allow_fp16_baked_modulation=True,
+        qwen_resident_vram_mb=4800.0,
+    ),
 }
+
+
+def package_available(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def resolve_transformer_weight_format(
+    requested: str,
+    *,
+    profile: str,
+    bnb_available: bool | None = None,
+    torchao_available: bool | None = None,
+) -> str:
+    value = str(requested or "auto").strip().lower()
+    bnb = package_available("bitsandbytes") if bnb_available is None else bnb_available
+    torchao = (
+        package_available("torchao") if torchao_available is None else torchao_available
+    )
+    if value == "nf4":
+        return "nf4" if bnb else "fp8_storage"
+    if value == "int8_wo":
+        return "int8_wo" if torchao else "fp8_storage"
+    if value != "auto":
+        return (
+            value
+            if value in ("native", "fp8_storage")
+            else "fp8_storage"
+        )
+    if profile not in ("6gb", "8gb"):
+        return "native"
+    if profile == "8gb" and bnb:
+        return "nf4"
+    if torchao:
+        return "int8_wo"
+    return "fp8_storage"
+
+
+def resolve_small_vram_tuning(
+    settings: dict[str, Any] | None,
+    *,
+    device: str,
+    profile: str,
+    total_vram_mb: float = 0.0,
+    legacy_spec: LegacyGTXSpec | None = None,
+    bnb_available: bool | None = None,
+    torchao_available: bool | None = None,
+) -> SmallVRAMTuning | None:
+    cfg = settings if isinstance(settings, dict) else {}
+    if (
+        device != "cuda"
+        or profile not in ("6gb", "8gb")
+        or float(total_vram_mb or 0.0) <= 0
+        or float(total_vram_mb or 0.0) > 9200.0
+        or str(cfg.get("small_vram_optimizations", "auto")).strip().lower() == "off"
+    ):
+        return None
+
+    weight_format = resolve_transformer_weight_format(
+        str(cfg.get("transformer_weight_format", "auto")),
+        profile=profile,
+        bnb_available=bnb_available,
+        torchao_available=torchao_available,
+    )
+    if profile == "6gb" and weight_format == "nf4":
+        weight_format = "fp8_storage"
+    pin_mode = str(cfg.get("transformer_pinning", "auto")).strip().lower()
+    if pin_mode not in ("auto", "prepin", "partial", "off"):
+        pin_mode = "auto"
+    placement = str(cfg.get("transformer_placement", "auto")).strip().lower()
+    if placement not in ("auto", "stream", "resident"):
+        placement = "auto"
+    if placement == "auto":
+        placement = "resident" if weight_format == "nf4" and profile == "8gb" else "stream"
+    if placement == "resident" and weight_format != "nf4":
+        placement = "stream"
+
+    if legacy_spec is not None:
+        text_encoder_image_size = int(legacy_spec.text_encoder_image_size)
+        qwen_resident_vram_mb = float(legacy_spec.qwen_resident_vram_mb)
+        pin_text_encoder = bool(legacy_spec.pin_text_encoder)
+    else:
+        text_encoder_image_size = 512 if profile == "6gb" else 768
+        qwen_resident_vram_mb = 3000.0 if profile == "6gb" else 5000.0
+        pin_text_encoder = True
+
+    return SmallVRAMTuning(
+        active=True,
+        profile=profile,
+        enable_prompt_cache=True,
+        pin_text_encoder=pin_text_encoder,
+        qwen_async_prefetch=True,
+        qwen_resident_vram_mb=qwen_resident_vram_mb,
+        transformer_pin_mode=pin_mode,
+        transformer_weight_format=weight_format,
+        transformer_placement=placement,
+        text_encoder_image_size=text_encoder_image_size,
+    )
+
+
+def resolve_transformer_pin_mode(
+    requested: str,
+    *,
+    transformer_bytes: int,
+    pin_budget_bytes: int,
+) -> str:
+    requested_mode = str(requested or "auto").strip().lower()
+    if requested_mode == "off":
+        return "on_the_fly"
+    if requested_mode in ("prepin", "partial"):
+        if requested_mode == "prepin" and transformer_bytes > pin_budget_bytes:
+            return "partial" if pin_budget_bytes > 0 else "on_the_fly"
+        return requested_mode if pin_budget_bytes > 0 else "on_the_fly"
+    if transformer_bytes <= 0 or pin_budget_bytes <= 0:
+        return "on_the_fly"
+    return "prepin" if transformer_bytes <= pin_budget_bytes else "partial"
+
+
+def estimate_dit_activation_mb(
+    width: int,
+    height: int,
+    reference_count: int = 1,
+    *,
+    multiplier: float = 14.0,
+) -> float:
+    spatial_tokens = (max(16, int(width)) // 16) * (
+        max(16, int(height)) // 16
+    )
+    reference_tokens = spatial_tokens * max(1, int(reference_count))
+    total_tokens = reference_tokens + 512
+    bytes_per_token = 3584 * 2 * float(multiplier)
+    return round(total_tokens * bytes_per_token / MIB, 1)
+
+
+def cuda_float8_storage_supported(
+    torch_module: Any,
+    compute_dtype: Any,
+) -> bool:
+    if (
+        not torch_module.cuda.is_available()
+        or not hasattr(torch_module, "float8_e4m3fn")
+    ):
+        return False
+    try:
+        probe = torch_module.empty(16, device="cuda")
+        probe = probe.to(torch_module.float8_e4m3fn).to(compute_dtype)
+        if probe.device.type != "cuda" or probe.dtype != compute_dtype:
+            return False
+        del probe
+        return True
+    except (MemoryError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def resolve_transformer_placement(
+    requested: str,
+    *,
+    weight_format: str,
+    transformer_bytes: int,
+    free_vram_mb: float,
+    activation_mb: float,
+    margin_mb: float = 600.0,
+) -> str:
+    mode = str(requested or "auto").strip().lower()
+    if mode == "stream" or weight_format != "nf4":
+        return "stream"
+    required = transformer_bytes / MIB + float(activation_mb) + float(margin_mb)
+    if mode == "resident" and float(free_vram_mb) >= required:
+        return "resident"
+    if mode == "auto" and float(free_vram_mb) >= required:
+        return "resident"
+    return "stream"
+
+
+def vram_before_transformer_mb(
+    free_vram_mb: float,
+    transformer_bytes: int,
+    *,
+    already_resident: bool,
+) -> float:
+    if not already_resident:
+        return float(free_vram_mb)
+    return float(free_vram_mb) + max(0, int(transformer_bytes)) / MIB
 
 
 def detect_legacy_gtx_tier(
@@ -104,12 +331,13 @@ def detect_legacy_gtx_tier(
         if total_vram_mb > 0 and total_vram_mb > 6700.0:
             return None
         return "gtx_1660"
-    if _GTX_1070_TI_PATTERN.search(name):
+    match_1070 = _GTX_1070_PATTERN.search(name)
+    if match_1070:
         if cc and cc != "6.1":
             return None
         if total_vram_mb > 0 and total_vram_mb > 8700.0:
             return None
-        return "gtx_1070_ti"
+        return "gtx_1070_ti" if match_1070.group("ti") else "gtx_1070"
     return None
 
 
@@ -301,6 +529,40 @@ def has_nvidia_hardware() -> tuple[bool, str]:
         except (OSError, subprocess.SubprocessError) as exc:
             logger.debug("Détection NVIDIA PowerShell indisponible: %s", exc)
     return False, ""
+
+
+def query_pcie_link() -> dict[str, int] | None:
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return None
+    try:
+        output = subprocess.check_output(
+            [
+                smi,
+                "--query-gpu=pcie.link.gen.current,pcie.link.width.current,"
+                "pcie.link.gen.max,pcie.link.width.max",
+                "--format=csv,noheader,nounits",
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=4,
+        ).strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("Lien PCIe NVIDIA indisponible: %s", exc)
+        return None
+    values = [value.strip() for value in output.splitlines()[0].split(",")]
+    if len(values) != 4:
+        return None
+    try:
+        current_gen, current_width, max_gen, max_width = map(int, values)
+    except ValueError:
+        return None
+    return {
+        "current_gen": current_gen,
+        "current_width": current_width,
+        "max_gen": max_gen,
+        "max_width": max_width,
+    }
 
 
 def resolve_gpu_name(torch_module: Any) -> str:

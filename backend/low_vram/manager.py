@@ -4,6 +4,7 @@ import time
 from contextlib import contextmanager
 from typing import Any, Callable
 
+from backend import hardware
 from backend.low_vram.budgets import (
     MemoryBudget,
     build_placement_plan,
@@ -72,6 +73,7 @@ class LowVRAMManager:
         log_callback: Callable[[str], None] | None = None,
         require_text_encoder: bool = True,
         legacy_spec: Any = None,
+        tuning: Any = None,
     ):
         self.settings = dict(settings)
         self.torch = torch_module
@@ -89,6 +91,7 @@ class LowVRAMManager:
         self.log_callback = log_callback
         self.require_text_encoder = bool(require_text_encoder)
         self.legacy_spec = legacy_spec
+        self.tuning = tuning
         self.pipe = None
         self.registry: ModelRegistry | None = None
         self.profile: MemoryProfile | None = None
@@ -100,6 +103,7 @@ class LowVRAMManager:
         self.managed_modules: set[str] = set()
         self._custom_handles: list[Any] = []
         self.strategy = "none"
+        self.transformer_pin_mode = "on_the_fly"
         self.block_streamer: CudaBlockStreamer | None = None
         self.closed = False
         self.quantization_status = {
@@ -199,6 +203,17 @@ class LowVRAMManager:
                 )
             cuda = self.torch.device("cuda")
             cpu = self.torch.device("cpu")
+            transformer = getattr(self.pipe, "transformer", None)
+            if transformer is not None and self.tuning is not None:
+                transformer_bytes = sum(
+                    int(parameter.numel()) * int(parameter.element_size())
+                    for parameter in transformer.parameters()
+                )
+                self.transformer_pin_mode = hardware.resolve_transformer_pin_mode(
+                    self.tuning.transformer_pin_mode,
+                    transformer_bytes=transformer_bytes,
+                    pin_budget_bytes=self.pinning_budget_bytes,
+                )
             use_custom_stream = (
                 self.profile.index >= 4
                 and bool(self.settings.get("block_streaming", True))
@@ -218,12 +233,21 @@ class LowVRAMManager:
                 ):
                     self.managed_modules.add(name)
                     continue
-                if name == "text_encoder" and self.legacy_spec is not None:
+                if (
+                    name == "text_encoder"
+                    and (
+                        (
+                            self.tuning is not None
+                            and self.tuning.pin_text_encoder
+                        )
+                        or self.legacy_spec is not None
+                    )
+                ):
+                    effective_tuning = self.tuning or self.legacy_spec
                     pin_budget = (
                         PinBudget(self.pinning_budget_bytes // 2)
                         if (
-                            self.legacy_spec.pin_text_encoder
-                            and self.settings.get("pinned_memory") != "off"
+                            self.settings.get("pinned_memory") != "off"
                             and self.pinning_budget_bytes > 0
                         )
                         else None
@@ -233,13 +257,21 @@ class LowVRAMManager:
                         cuda,
                         cpu,
                         pin_budget=pin_budget,
-                        enable_async_prefetch=True,
+                        enable_async_prefetch=bool(
+                            getattr(
+                                effective_tuning,
+                                "qwen_async_prefetch",
+                                True,
+                            )
+                        ),
                     )
                     if qwen_handles is not None:
                         self._custom_handles.extend(qwen_handles)
                         self.managed_modules.add(name)
                         self._log(
-                            f"[LowVRAM {self.legacy_spec.tier}] text_encoder en offload par couche "
+                            f"[LowVRAM "
+                            f"{getattr(effective_tuning, 'profile', self.legacy_spec.tier if self.legacy_spec else 'auto')}] "
+                            f"text_encoder en offload par couche "
                             f"({len(qwen_handles)} blocs, épinglé="
                             f"{(pin_budget.used_bytes / (1024 ** 2)) if pin_budget else 0.0:.0f} Mo)."
                         )
@@ -304,25 +336,83 @@ class LowVRAMManager:
                 self.managed_modules.add("transformer")
                 self.strategy = f"block_stream_profile_{self.profile.index}"
             elif transformer is not None:
-                group_size = max(1, self.profile.resident_transformer_blocks or 1)
-                if self.legacy_spec is not None:
-                    group_size = min(
-                        group_size,
-                        max(1, int(self.legacy_spec.transformer_blocks_per_group)),
-                    )
-                self.offloader(
-                    transformer,
-                    onload_device=cuda,
-                    offload_device=cpu,
-                    offload_type="block_level",
-                    num_blocks_per_group=group_size,
-                    non_blocking=True,
-                    use_stream=self.profile.block_streaming,
-                    record_stream=bool(self.settings.get("record_stream", False)),
-                    low_cpu_mem_usage=True,
+                transformer_quantized = bool(
+                    getattr(transformer, "is_loaded_in_4bit", False)
+                    or getattr(transformer, "is_loaded_in_8bit", False)
                 )
-                self.managed_modules.add("transformer")
-                self.strategy = f"group_offload_profile_{self.profile.index}"
+                if transformer_quantized:
+                    placement = "stream"
+                    if self.tuning is not None:
+                        transformer_bytes = sum(
+                            int(parameter.data.numel())
+                            * int(parameter.data.element_size())
+                            for parameter in transformer.parameters()
+                        )
+                        max_side = hardware.resolve_max_edit_side(
+                            self.settings,
+                            self.tuning.profile,
+                            legacy_spec=self.legacy_spec,
+                        )
+                        placement = hardware.resolve_transformer_placement(
+                            self.tuning.transformer_placement,
+                            weight_format=self.tuning.transformer_weight_format,
+                            transformer_bytes=transformer_bytes,
+                            free_vram_mb=self.free_vram_mb,
+                            activation_mb=hardware.estimate_dit_activation_mb(
+                                max_side, max_side
+                            ),
+                        )
+                    if placement == "resident":
+                        transformer.to(cuda)
+                        self.managed_modules.add("transformer")
+                        self.strategy = "transformer_resident_quantized"
+                    else:
+                        raise LowVRAMConfigError(
+                            "Le transformer quantifié ne peut pas être streamé par blocs."
+                        )
+                else:
+                    group_size = max(1, self.profile.resident_transformer_blocks or 1)
+                    if self.tuning is not None and hasattr(
+                        transformer, "parameters"
+                    ):
+                        transformer_bytes = sum(
+                            int(parameter.numel()) * int(parameter.element_size())
+                            for parameter in transformer.parameters()
+                        )
+                        self.transformer_pin_mode = hardware.resolve_transformer_pin_mode(
+                            self.tuning.transformer_pin_mode,
+                            transformer_bytes=transformer_bytes,
+                            pin_budget_bytes=self.pinning_budget_bytes,
+                        )
+                    else:
+                        self.transformer_pin_mode = "on_the_fly"
+                    if self.legacy_spec is not None:
+                        group_size = min(
+                            group_size,
+                            max(
+                                1,
+                                int(
+                                    self.legacy_spec.transformer_blocks_per_group
+                                ),
+                            ),
+                        )
+                    self.offloader(
+                        transformer,
+                        onload_device=cuda,
+                        offload_device=cpu,
+                        offload_type="block_level",
+                        num_blocks_per_group=group_size,
+                        non_blocking=True,
+                        use_stream=self.profile.block_streaming,
+                        record_stream=bool(
+                            self.settings.get("record_stream", False)
+                        ),
+                        low_cpu_mem_usage=(
+                            self.transformer_pin_mode != "prepin"
+                        ),
+                    )
+                    self.managed_modules.add("transformer")
+                    self.strategy = f"group_offload_profile_{self.profile.index}"
         self._log(f"[LowVRAM] Stratégie de placement exclusive: {self.strategy}.")
         self.profiler.snapshot("load", "strategy_applied")
         return self
@@ -455,6 +545,7 @@ class LowVRAMManager:
             "placement": self.placement.to_dict() if self.placement else None,
             "strategy": self.strategy,
             "managed_modules": sorted(self.managed_modules),
+            "transformer_pin_mode": self.transformer_pin_mode,
             "block_streaming": {
                 "active": self.block_streamer is not None,
                 "blocks": (

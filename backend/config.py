@@ -25,6 +25,10 @@ CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 DEFAULT_SETTINGS: dict[str, Any] = {
     "vram_profile": "auto",
     "legacy_gtx_optimizations": "auto",
+    "small_vram_optimizations": "auto",
+    "transformer_weight_format": "auto",
+    "transformer_pinning": "auto",
+    "transformer_placement": "auto",
     "prompt_encoder": "qwen3-vl",
     "edit_mode": "standard",
     "max_edit_side": 0,
@@ -134,6 +138,32 @@ def normalize_settings(settings: dict | None) -> dict[str, Any]:
         value = str(source["legacy_gtx_optimizations"]).strip().lower()
         normalized["legacy_gtx_optimizations"] = (
             value if value in ("auto", "off") else "auto"
+        )
+    if "small_vram_optimizations" in source:
+        value = str(source["small_vram_optimizations"]).strip().lower()
+        normalized["small_vram_optimizations"] = (
+            value if value in ("auto", "off") else "auto"
+        )
+    if "transformer_weight_format" in source:
+        value = str(source["transformer_weight_format"]).strip().lower()
+        normalized["transformer_weight_format"] = (
+            value
+            if value in ("auto", "native", "fp8_storage", "int8_wo", "nf4")
+            else "auto"
+        )
+    if "transformer_pinning" in source:
+        value = str(source["transformer_pinning"]).strip().lower()
+        normalized["transformer_pinning"] = (
+            value
+            if value in ("auto", "prepin", "partial", "off")
+            else "auto"
+        )
+    if "transformer_placement" in source:
+        value = str(source["transformer_placement"]).strip().lower()
+        normalized["transformer_placement"] = (
+            value
+            if value in ("auto", "stream", "resident")
+            else "auto"
         )
     if "prompt_encoder" in source:
         value = str(source["prompt_encoder"]).strip().lower()

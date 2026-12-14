@@ -31,6 +31,22 @@ Lampyre détecte automatiquement la carte NVIDIA et sélectionne une distributio
 
 Les profils 6 Go / 8 Go utilisent l'offload par blocs, le streaming asynchrone, le recadrage intelligent, les tuiles et les politiques anti-dépassement WDDM. Les performances réelles dépendent du pilote, de la VRAM réellement disponible et du modèle chargé.
 
+Sur toutes les cartes 6–8 Go, l'optimisation dédiée réduit le coût de transfert
+du transformer FIBO :
+
+- stockage FP8 avec calcul FP16/BF16 (`fp8_storage`) ;
+- INT8 weight-only via TorchAO lorsqu'il est disponible ;
+- NF4 via `bitsandbytes` sur 8 Go lorsqu'il peut rester résident en VRAM ;
+- épinglage persistant ou partiel des poids CPU selon la RAM libre ;
+- cache des embeddings Qwen3-VL pour les multi-rendus ;
+- diagnostics PCIe, format des poids, placement et temps par phase.
+
+Les formats sont sélectionnables dans **Réglages & VRAM > Options Low-VRAM
+avancées**. Le mode `Automatique` conserve les cartes ≥ 12 Go en comportement
+natif. Les changements de format ou de placement exigent **Appliquer & recharger
+le modèle**. Le format `NF4` est replié vers FP8 si le backend n'est pas
+disponible ou si la VRAM estimée ne suffit pas pour le placement résident.
+
 ## Prérequis
 - Windows 10 / 11 (64 bits)
 - Carte graphique NVIDIA compatible CUDA (**6 Go de VRAM visé ; validation matérielle recommandée selon le modèle**)

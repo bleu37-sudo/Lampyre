@@ -198,6 +198,8 @@ class ServerEndpointTests(unittest.TestCase):
         encoded = response.json()["vhr_global_b64"].split(",", 1)[1]
         with Image.open(io.BytesIO(base64.b64decode(encoded))) as saved:
             self.assertEqual(saved.getpixel((0, 0)), (10, 20, 30))
+            self.assertEqual(saved.size, (2, 2))
+        self.assertEqual(response.json()["vhr_global_size"], [2, 2])
         server.engine.last_vhr_global_image = None
 
     def test_vhr_mask_proposals_are_serialized_and_can_be_approved(self):

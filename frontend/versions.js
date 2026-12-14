@@ -17,9 +17,12 @@ function getActiveVersion() {
         .map((v) => {
           const isActive = v.id === activeVersionId;
           const isOrig = v.id === "v0";
+          const sizeMeta = Number.isFinite(v.width) && Number.isFinite(v.height)
+            ? `${v.width}×${v.height}px`
+            : "";
           const metaSub = isOrig
             ? `${imgCanvas.width}×${imgCanvas.height}px • ${v.createdAt}`
-            : `${v.durationMs ? (v.durationMs / 1000).toFixed(1) + "s • " : ""}${v.createdAt}`;
+            : `${sizeMeta ? sizeMeta + " • " : ""}${v.durationMs ? (v.durationMs / 1000).toFixed(1) + "s • " : ""}${v.createdAt}`;
           const promptTitle = isOrig
             ? tr("Original image", "Image originale")
             : (v.prompt || tr("AI erase / fill", "Effacement / remplissage IA"));

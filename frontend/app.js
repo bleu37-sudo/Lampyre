@@ -911,6 +911,8 @@
               id: "v0",
               label: tr("Original", "Originale"),
               prompt: tr("Original image", "Image originale"),
+              width: imgCanvas.width,
+              height: imgCanvas.height,
               createdAt: new Date().toLocaleTimeString(language === "en" ? "en-US" : "fr-FR", { hour: "2-digit", minute: "2-digit" }),
               durationMs: null,
               region: null,

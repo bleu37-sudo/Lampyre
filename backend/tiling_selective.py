@@ -195,7 +195,8 @@ def run_global_edit_pass(
         "label": global_stage_label + " terminée",
         "box": list(crop_box),
         "image": edited_crop.copy(),
-        "history_image": edited_hr.copy(),
+        "history_image": edited_work.copy(),
+        "history_size": list(work_size),
     })
     scale_factor = max(
         crop_w / float(max(1, work_size[0])),
@@ -608,7 +609,7 @@ def run_global_then_hr_edit(
             )
             for proposal in work_proposals
         ]
-    engine.last_vhr_global_image = global_result.edited_hr.copy()
+    engine.last_vhr_global_image = global_result.edited_work.copy()
     proposal_events = []
     for index, (proposal, projected_masks) in enumerate(projected_proposals):
         preview_bbox = projected_masks.raw.getbbox() or (0, 0, 1, 1)

@@ -364,6 +364,8 @@
         <div class="kv-row"><span class="kv-label">Précision (dtype)</span><span class="kv-val" id="telDtype">--</span></div>
         <div class="kv-row"><span class="kv-label">Offload / Placement</span><span class="kv-val" id="telOffload">--</span></div>
         <div class="kv-row"><span class="kv-label">Profil actif</span><span class="kv-val" id="telProfile">--</span></div>
+        <div class="kv-row"><span class="kv-label">Lien PCIe</span><span class="kv-val" id="telPcie">--</span></div>
+        <div class="kv-row"><span class="kv-label">Format poids</span><span class="kv-val" id="telWeightFormat">--</span></div>
         <div class="kv-row"><span class="kv-label">Taille max zone</span><span class="kv-val" id="telMaxSide">--</span></div>
         <div class="kv-row"><span class="kv-label">Dernier mode Tuiles</span><span class="kv-val" id="telHQ">Inactif</span></div>
         <div class="kv-row"><span class="kv-label">Dernière zone</span><span class="kv-val" id="telRegion">--</span></div>
@@ -573,6 +575,37 @@
               <option value="none">Aucune</option>
               <option value="auto">Auto / checkpoint existant</option>
               <option value="qint8">QINT8 à la volée</option>
+            </select>
+          </div>
+          <label class="checkbox-row">
+            <input type="checkbox" id="optSmallVramOptimizations" />
+            <span>Optimisations dédiées aux cartes 6/8 Go</span>
+          </label>
+          <div class="field-group">
+            <label for="optTransformerWeightFormat">Format des poids FIBO</label>
+            <select id="optTransformerWeightFormat">
+              <option value="auto">Automatique</option>
+              <option value="native">FP16 / BF16 natif</option>
+              <option value="fp8_storage">FP8 stockage, calcul FP16/BF16</option>
+              <option value="int8_wo">INT8 weight-only (TorchAO)</option>
+              <option value="nf4">NF4 4 bits (8 Go, bitsandbytes)</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="optTransformerPinning">Épinglage RAM du transformer</label>
+            <select id="optTransformerPinning">
+              <option value="auto">Automatique</option>
+              <option value="prepin">Tout pré-épingle</option>
+              <option value="partial">Partiel</option>
+              <option value="off">Désactivé</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="optTransformerPlacement">Placement du transformer</label>
+            <select id="optTransformerPlacement">
+              <option value="auto">Automatique</option>
+              <option value="stream">Streaming CPU/GPU</option>
+              <option value="resident">Résident VRAM (NF4 uniquement)</option>
             </select>
           </div>
           <div class="field-group">

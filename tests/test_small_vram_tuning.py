@@ -1,0 +1,427 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+
+from backend import hardware
+from backend.config import normalize_settings
+from backend.engine import FiboTurboEngine
+from backend.low_vram.quantization import resolve_gpu_quantization_mode
+
+
+class SmallVRAMTuningTests(unittest.TestCase):
+    def test_config_normalizes_small_vram_settings(self):
+        settings = normalize_settings(
+            {
+                "small_vram_optimizations": "off",
+                "transformer_weight_format": "int8_wo",
+                "transformer_pinning": "prepin",
+                "transformer_placement": "resident",
+            }
+        )
+        self.assertEqual(settings["small_vram_optimizations"], "off")
+        self.assertEqual(settings["transformer_weight_format"], "int8_wo")
+        self.assertEqual(settings["transformer_pinning"], "prepin")
+        self.assertEqual(settings["transformer_placement"], "resident")
+
+        invalid = normalize_settings(
+            {
+                "small_vram_optimizations": "bad",
+                "transformer_weight_format": "bad",
+                "transformer_pinning": "bad",
+                "transformer_placement": "bad",
+            }
+        )
+        self.assertEqual(invalid["small_vram_optimizations"], "auto")
+        self.assertEqual(invalid["transformer_weight_format"], "auto")
+        self.assertEqual(invalid["transformer_pinning"], "auto")
+        self.assertEqual(invalid["transformer_placement"], "auto")
+
+    def test_capacitary_gating_targets_only_6gb_and_8gb_gpus(self):
+        tuning = hardware.resolve_small_vram_tuning(
+            {"small_vram_optimizations": "auto"},
+            device="cuda",
+            profile="8gb",
+            total_vram_mb=8192,
+            bnb_available=False,
+            torchao_available=False,
+        )
+        self.assertIsNotNone(tuning)
+        self.assertEqual(tuning.profile, "8gb")
+        self.assertEqual(tuning.transformer_weight_format, "fp8_storage")
+
+        for profile, total in (("high", 12288), ("8gb", 32768)):
+            with self.subTest(profile=profile, total=total):
+                self.assertIsNone(
+                    hardware.resolve_small_vram_tuning(
+                        {},
+                        device="cuda",
+                        profile=profile,
+                        total_vram_mb=total,
+                    )
+                )
+        self.assertIsNone(
+            hardware.resolve_small_vram_tuning(
+                {"small_vram_optimizations": "off"},
+                device="cuda",
+                profile="8gb",
+                total_vram_mb=8192,
+            )
+        )
+        self.assertIsNone(
+            hardware.resolve_small_vram_tuning(
+                {},
+                device="cpu",
+                profile="6gb",
+                total_vram_mb=6144,
+            )
+        )
+
+    def test_legacy_values_override_generic_defaults(self):
+        for tier, residency_mb in (
+            ("gtx_1070_ti", 5200.0),
+            ("gtx_1070", 4800.0),
+        ):
+            with self.subTest(tier=tier):
+                spec = hardware.LEGACY_GTX_SPECS[tier]
+                tuning = hardware.resolve_small_vram_tuning(
+                    {},
+                    device="cuda",
+                    profile="8gb",
+                    total_vram_mb=8192,
+                    legacy_spec=spec,
+                    bnb_available=False,
+                    torchao_available=False,
+                )
+                self.assertIsNotNone(tuning)
+                self.assertEqual(tuning.text_encoder_image_size, 512)
+                self.assertEqual(
+                    tuning.qwen_resident_vram_mb, residency_mb
+                )
+
+    def test_weight_format_resolution_and_fallbacks(self):
+        self.assertEqual(
+            hardware.resolve_transformer_weight_format(
+                "auto",
+                profile="8gb",
+                bnb_available=True,
+                torchao_available=True,
+            ),
+            "nf4",
+        )
+        self.assertEqual(
+            hardware.resolve_transformer_weight_format(
+                "auto",
+                profile="6gb",
+                bnb_available=True,
+                torchao_available=True,
+            ),
+            "int8_wo",
+        )
+        self.assertEqual(
+            hardware.resolve_transformer_weight_format(
+                "nf4",
+                profile="8gb",
+                bnb_available=False,
+                torchao_available=False,
+            ),
+            "fp8_storage",
+        )
+        self.assertEqual(
+            hardware.resolve_transformer_weight_format(
+                "auto",
+                profile="high",
+                bnb_available=True,
+                torchao_available=True,
+            ),
+            "native",
+        )
+
+    def test_nf4_tuning_drives_gpu_quantization_config(self):
+        tuning = hardware.resolve_small_vram_tuning(
+            {},
+            device="cuda",
+            profile="8gb",
+            total_vram_mb=8192,
+            bnb_available=True,
+            torchao_available=False,
+        )
+        self.assertIsNotNone(tuning)
+        self.assertEqual(tuning.transformer_weight_format, "nf4")
+        self.assertEqual(
+            resolve_gpu_quantization_mode(
+                {},
+                None,
+                tuning=tuning,
+                bnb_available=True,
+            ),
+            "bnb_nf4",
+        )
+
+    def test_first_run_plans_are_valid_for_gtx_1070_and_1660(self):
+        cases = (
+            (
+                "NVIDIA GeForce GTX 1070",
+                "6.1",
+                8192,
+                "gtx_1070",
+                "8gb",
+                "nf4",
+                torch.float32,
+            ),
+            (
+                "NVIDIA GeForce GTX 1660",
+                "7.5",
+                6144,
+                "gtx_1660",
+                "6gb",
+                "fp8_storage",
+                None,
+            ),
+        )
+        for name, cc, vram, tier, profile, weight_format, nf4_dtype in cases:
+            with self.subTest(gpu=name):
+                legacy_spec = hardware.resolve_legacy_gtx_spec(
+                    {},
+                    device="cuda",
+                    gpu_name=name,
+                    compute_capability=cc,
+                    total_vram_mb=vram,
+                )
+                self.assertIsNotNone(legacy_spec)
+                self.assertEqual(legacy_spec.tier, tier)
+                tuning = hardware.resolve_small_vram_tuning(
+                    {},
+                    device="cuda",
+                    profile=profile,
+                    total_vram_mb=vram,
+                    legacy_spec=legacy_spec,
+                    bnb_available=True,
+                    torchao_available=False,
+                )
+                self.assertIsNotNone(tuning)
+                self.assertEqual(
+                    tuning.transformer_weight_format, weight_format
+                )
+                if nf4_dtype is not None:
+                    self.assertEqual(
+                        resolve_gpu_quantization_mode(
+                            {},
+                            legacy_spec,
+                            tuning=tuning,
+                            bnb_available=True,
+                        ),
+                        "bnb_nf4",
+                    )
+                    from backend.low_vram.quantization import (
+                        build_bnb_quantization_config,
+                    )
+
+                    config = build_bnb_quantization_config(
+                        "bnb_nf4", legacy_spec, torch
+                    )
+                    self.assertEqual(
+                        config.quant_mapping[
+                            "transformer"
+                        ].bnb_4bit_compute_dtype,
+                        nf4_dtype,
+                    )
+                else:
+                    self.assertEqual(
+                        resolve_gpu_quantization_mode(
+                            {},
+                            legacy_spec,
+                            tuning=tuning,
+                            bnb_available=True,
+                        ),
+                        "none",
+                    )
+
+    def test_transformer_pinning_and_placement_are_budgeted(self):
+        self.assertEqual(
+            hardware.vram_before_transformer_mb(
+                2000,
+                4 * 1024 ** 3,
+                already_resident=True,
+            ),
+            6096.0,
+        )
+        self.assertEqual(
+            hardware.resolve_transformer_pin_mode(
+                "auto",
+                transformer_bytes=7 * 1024 ** 3,
+                pin_budget_bytes=8 * 1024 ** 3,
+            ),
+            "prepin",
+        )
+        self.assertEqual(
+            hardware.resolve_transformer_pin_mode(
+                "auto",
+                transformer_bytes=9 * 1024 ** 3,
+                pin_budget_bytes=8 * 1024 ** 3,
+            ),
+            "partial",
+        )
+        self.assertEqual(
+            hardware.resolve_transformer_pin_mode(
+                "prepin",
+                transformer_bytes=9 * 1024 ** 3,
+                pin_budget_bytes=2 * 1024 ** 3,
+            ),
+            "partial",
+        )
+        self.assertEqual(
+            hardware.resolve_transformer_placement(
+                "auto",
+                weight_format="nf4",
+                transformer_bytes=int(4.2 * 1024 ** 3),
+                free_vram_mb=6200,
+                activation_mb=350,
+            ),
+            "resident",
+        )
+        self.assertEqual(
+            hardware.resolve_transformer_placement(
+                "auto",
+                weight_format="fp8_storage",
+                transformer_bytes=7 * 1024 ** 3,
+                free_vram_mb=7000,
+                activation_mb=350,
+            ),
+            "stream",
+        )
+
+    def test_engine_uses_generic_tuning_for_prompt_cache(self):
+        engine = FiboTurboEngine()
+        engine.device = "cpu"
+        engine._active_legacy_spec = None
+        engine._small_vram_tuning = hardware.resolve_small_vram_tuning(
+            {},
+            device="cuda",
+            profile="8gb",
+            total_vram_mb=8192,
+            bnb_available=False,
+            torchao_available=False,
+        )
+        class _PromptPipe:
+            text_encoder_image_size = 768
+
+            def __init__(self):
+                self.encode_calls = 0
+
+            def encode_prompt(self, prompt=None, image=None, device=None):
+                self.encode_calls += 1
+                return torch.ones(1, 2, 3)
+
+        pipe = _PromptPipe()
+        engine.pipe = pipe
+        kwargs = {"prompt": "test"}
+        image = SimpleNamespace(
+            tobytes=lambda: b"same-image",
+            size=(64, 64),
+            mode="RGB",
+        )
+        engine._try_apply_cached_prompt_embeds(
+            kwargs,
+            {"prompt", "prompt_embeds"},
+            "test",
+            image,
+            64,
+            64,
+            1,
+        )
+        second_kwargs = {"prompt": "test"}
+        engine._try_apply_cached_prompt_embeds(
+            second_kwargs,
+            {"prompt", "prompt_embeds"},
+            "test",
+            image,
+            64,
+            64,
+            1,
+        )
+        self.assertEqual(pipe.encode_calls, 1)
+        self.assertIn("prompt_embeds", second_kwargs)
+
+    @patch("backend.hardware.cuda_float8_storage_supported", return_value=True)
+    def test_engine_enables_fp8_layerwise_storage(self, _fp8_supported):
+        class _Transformer:
+            def __init__(self):
+                self.calls = []
+
+            def enable_layerwise_casting(self, **kwargs):
+                self.calls.append(kwargs)
+
+        class _Pipe:
+            def __init__(self):
+                self.transformer = _Transformer()
+
+        tuning = hardware.resolve_small_vram_tuning(
+            {},
+            device="cuda",
+            profile="6gb",
+            total_vram_mb=6144,
+            bnb_available=False,
+            torchao_available=False,
+        )
+        engine = FiboTurboEngine()
+        engine.pipe = _Pipe()
+        messages = []
+        applied = engine._apply_transformer_weight_format(
+            tuning, torch.float16, messages.append
+        )
+        self.assertEqual(applied, "fp8_storage")
+        self.assertEqual(engine._transformer_weight_format_applied, "fp8_storage")
+        self.assertEqual(
+            engine.pipe.transformer.calls[0]["storage_dtype"],
+            torch.float8_e4m3fn,
+        )
+        self.assertEqual(
+            engine.pipe.transformer.calls[0]["compute_dtype"], torch.float16
+        )
+
+    @patch("backend.hardware.cuda_float8_storage_supported", return_value=False)
+    def test_engine_falls_back_when_fp8_storage_is_unsupported(
+        self, _fp8_supported
+    ):
+        class _Transformer:
+            def enable_layerwise_casting(self, **_kwargs):
+                raise AssertionError("do not install casting without preflight")
+
+        tuning = hardware.resolve_small_vram_tuning(
+            {},
+            device="cuda",
+            profile="6gb",
+            total_vram_mb=6144,
+            bnb_available=False,
+            torchao_available=False,
+        )
+        engine = FiboTurboEngine()
+        engine.pipe = type(
+            "_Pipe", (), {"transformer": _Transformer()}
+        )()
+        applied = engine._apply_transformer_weight_format(
+            tuning, torch.float16, lambda _message: None
+        )
+        self.assertEqual(applied, "native")
+
+    @patch(
+        "backend.hardware.subprocess.check_output",
+        return_value="3, 8, 4, 16\n",
+    )
+    @patch("backend.hardware.shutil.which", return_value="nvidia-smi")
+    def test_query_pcie_link(self, _which, _check_output):
+        self.assertEqual(
+            hardware.query_pcie_link(),
+            {
+                "current_gen": 3,
+                "current_width": 8,
+                "max_gen": 4,
+                "max_width": 16,
+            },
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

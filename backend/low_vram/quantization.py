@@ -20,16 +20,33 @@ def resolve_gpu_quantization_mode(
     legacy_spec: Any = None,
     *,
     bnb_available: bool | None = None,
+    tuning: Any = None,
 ) -> str:
     cfg = settings if isinstance(settings, dict) else {}
     requested = str(cfg.get("transformer_quantization", "none")).strip().lower()
     mode = str(cfg.get("quantization_mode", "none")).strip().lower()
     effective = requested if requested != "none" else mode
+    if (
+        effective == "none"
+        and tuning is not None
+        and getattr(tuning, "transformer_weight_format", None) == "nf4"
+    ):
+        effective = "auto"
     if effective not in ("auto", "bnb_nf4", "bnb_int8"):
         return "none"
     available = is_bitsandbytes_available() if bnb_available is None else bool(bnb_available)
     if effective == "auto":
-        if legacy_spec is None or not available:
+        if (
+            not available
+            or (
+                tuning is None
+                and legacy_spec is None
+            )
+            or (
+                tuning is not None
+                and getattr(tuning, "transformer_weight_format", None) != "nf4"
+            )
+        ):
             return "none"
         return "bnb_nf4"
     if (
@@ -79,25 +96,23 @@ def build_bnb_quantization_config(
         from diffusers import PipelineQuantizationConfig
 
         mapping = {"transformer": bnb_cfg}
-        try:
-            from transformers import BitsAndBytesConfig as TransformersBnbConfig
-
-            if mode == "bnb_int8":
-                mapping["text_encoder"] = TransformersBnbConfig(load_in_8bit=True)
-            else:
-                compute_name = getattr(legacy_spec, "nf4_compute_dtype", "float16")
-                compute_dtype = getattr(torch_module, compute_name, torch_module.float16)
-                mapping["text_encoder"] = TransformersBnbConfig(
-                    load_in_4bit=True,
-                    bnb_4bit_quant_type="nf4",
-                    bnb_4bit_use_double_quant=True,
-                    bnb_4bit_compute_dtype=compute_dtype,
-                )
-        except Exception:
-            pass
         return PipelineQuantizationConfig(quant_mapping=mapping)
     except Exception:
         return bnb_cfg
+
+
+def build_torchao_quantization_config() -> Any | None:
+    try:
+        from diffusers import PipelineQuantizationConfig, TorchAoConfig
+        from torchao.quantization import Int8WeightOnlyConfig
+    except Exception:
+        return None
+    try:
+        return PipelineQuantizationConfig(
+            quant_mapping={"transformer": TorchAoConfig(Int8WeightOnlyConfig())}
+        )
+    except Exception:
+        return None
 
 
 @dataclass(frozen=True)

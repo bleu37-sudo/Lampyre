@@ -51,13 +51,16 @@ class LegacyGTXGatingTests(unittest.TestCase):
             hardware.detect_legacy_gtx_tier("NVIDIA GeForce GTX 1070 Ti", "6.1", 8192),
             "gtx_1070_ti",
         )
+        self.assertEqual(
+            hardware.detect_legacy_gtx_tier("NVIDIA GeForce GTX 1070", "6.1", 8192),
+            "gtx_1070",
+        )
         # Non-target cards MUST return None
         for name, cc, vram in (
             ("NVIDIA GeForce RTX 2060", "7.5", 6144),
             ("NVIDIA GeForce RTX 3060", "8.6", 12288),
             ("NVIDIA GeForce RTX 4070", "8.9", 12288),
             ("NVIDIA GeForce RTX 5090", "12.0", 32768),
-            ("NVIDIA GeForce GTX 1070", "6.1", 8192),
             ("NVIDIA GeForce GTX 1080", "6.1", 8192),
             ("NVIDIA GeForce GTX 1650", "7.5", 4096),
             ("Processeur (CPU)", "", 0),
@@ -82,6 +85,12 @@ class LegacyGTXGatingTests(unittest.TestCase):
         self.assertEqual(
             FiboTurboEngine._auto_hq_tile_side(
                 6200.0, 1024, legacy_spec=hardware.LEGACY_GTX_SPECS["gtx_1070_ti"]
+            ),
+            1024,
+        )
+        self.assertEqual(
+            FiboTurboEngine._auto_hq_tile_side(
+                6200.0, 1024, legacy_spec=hardware.LEGACY_GTX_SPECS["gtx_1070"]
             ),
             1024,
         )
@@ -164,6 +173,13 @@ class LegacyGTXMathAndOffloadTests(unittest.TestCase):
         with hardware.legacy_cuda_math_context(fake_torch, spec_1660):
             self.assertTrue(matmul.allow_fp16_reduced_precision_reduction)
         self.assertEqual(entered_backends, [["efficient", "math"]])
+
+        entered_backends.clear()
+        spec_1070 = hardware.LEGACY_GTX_SPECS["gtx_1070"]
+        with hardware.legacy_cuda_math_context(fake_torch, spec_1070):
+            self.assertFalse(matmul.allow_fp16_reduced_precision_reduction)
+        self.assertTrue(matmul.allow_fp16_reduced_precision_reduction)
+        self.assertEqual(entered_backends, [["math"]])
 
     def test_pascal_chunked_sdpa_matches_reference_and_restores_original(self):
         spec_1070ti = hardware.LEGACY_GTX_SPECS["gtx_1070_ti"]
@@ -276,6 +292,7 @@ class LegacyGTXMathAndOffloadTests(unittest.TestCase):
 
 class LegacyGTXQuantizationAndEngineTests(unittest.TestCase):
     def test_quantization_resolution_rejects_int8_on_pascal_1070_ti(self):
+        spec_1070 = hardware.LEGACY_GTX_SPECS["gtx_1070"]
         spec_1070ti = hardware.LEGACY_GTX_SPECS["gtx_1070_ti"]
         spec_1660 = hardware.LEGACY_GTX_SPECS["gtx_1660"]
 
@@ -300,29 +317,33 @@ class LegacyGTXQuantizationAndEngineTests(unittest.TestCase):
                 {"quantization_mode": "bnb_int8"}, spec_1070ti, bnb_available=True
             )
         with self.assertRaises(LowVRAMConfigError):
+            resolve_gpu_quantization_mode(
+                {"quantization_mode": "bnb_int8"}, spec_1070, bnb_available=True
+            )
+        with self.assertRaises(LowVRAMConfigError):
             build_bnb_quantization_config("bnb_int8", spec_1070ti, torch)
 
         cfg_nf4_1660 = build_bnb_quantization_config("bnb_nf4", spec_1660, torch)
         self.assertIsNotNone(cfg_nf4_1660)
         self.assertIn("transformer", cfg_nf4_1660.quant_mapping)
-        self.assertIn("text_encoder", cfg_nf4_1660.quant_mapping)
+        self.assertNotIn("text_encoder", cfg_nf4_1660.quant_mapping)
         self.assertEqual(
             cfg_nf4_1660.quant_mapping["transformer"].bnb_4bit_compute_dtype,
             torch.float16,
         )
-        self.assertEqual(
-            cfg_nf4_1660.quant_mapping["text_encoder"].bnb_4bit_compute_dtype,
-            torch.float16,
-        )
         cfg_nf4_1070ti = build_bnb_quantization_config("bnb_nf4", spec_1070ti, torch)
         self.assertIsNotNone(cfg_nf4_1070ti)
-        self.assertIn("text_encoder", cfg_nf4_1070ti.quant_mapping)
+        self.assertNotIn("text_encoder", cfg_nf4_1070ti.quant_mapping)
         self.assertEqual(
             cfg_nf4_1070ti.quant_mapping["transformer"].bnb_4bit_compute_dtype,
             torch.float32,
         )
+        cfg_nf4_1070 = build_bnb_quantization_config(
+            "bnb_nf4", spec_1070, torch
+        )
+        self.assertIsNotNone(cfg_nf4_1070)
         self.assertEqual(
-            cfg_nf4_1070ti.quant_mapping["text_encoder"].bnb_4bit_compute_dtype,
+            cfg_nf4_1070.quant_mapping["transformer"].bnb_4bit_compute_dtype,
             torch.float32,
         )
 

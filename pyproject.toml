@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.11,<3.12"
 dependencies = [
     "accelerate>=1.0.0",
+    "bitsandbytes>=0.45.0; platform_system == 'Windows' or platform_system == 'Linux'",
     "decord2",
     "diffusers>=0.42.0",
     "einops",

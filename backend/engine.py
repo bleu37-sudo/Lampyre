@@ -7,6 +7,7 @@ import logging
 import gc
 import time
 import threading
+from dataclasses import replace
 from functools import wraps
 from typing import Any
 import numpy as np
@@ -40,6 +41,7 @@ from backend.low_vram.pinning import resolve_pinning_budget
 from backend.low_vram.profiler import query_system_ram_mb
 from backend.low_vram.quantization import (
     build_bnb_quantization_config,
+    build_torchao_quantization_config,
     resolve_gpu_quantization_mode,
 )
 try:
@@ -98,12 +100,17 @@ class FiboTurboEngine:
         self.low_vram_manager = None
         self._loaded_low_vram_signature = None
         self._active_legacy_spec = None
+        self._small_vram_tuning = None
+        self._transformer_weight_format_applied = "native"
+        self._transformer_pin_mode_applied = "on_the_fly"
+        self._transformer_placement_applied = "stream"
         self._gpu_quantization_applied = "none"
         self._prompt_embeds_cache: OrderedDict[tuple, Any] = OrderedDict()
         self._operation_lock = threading.RLock()
         self.loaded_dtype = None
         self.offload_mode = "none"
         self.last_inference_ms = None
+        self.last_phase_timings_ms = None
         self.last_peak_vram_mb = None
         self.last_edit_region = None
         self.last_hq_stats = None
@@ -178,10 +185,31 @@ class FiboTurboEngine:
         self, target_side: int, upper_bound: int = 768
     ) -> int:
         cap = int(upper_bound)
-        legacy_spec = getattr(self, "_active_legacy_spec", None)
-        if legacy_spec is not None:
-            cap = min(cap, int(legacy_spec.text_encoder_image_size))
+        tuning = getattr(self, "_small_vram_tuning", None)
+        if tuning is not None:
+            cap = min(cap, int(tuning.text_encoder_image_size))
+        else:
+            legacy_spec = getattr(self, "_active_legacy_spec", None)
+            if legacy_spec is not None:
+                cap = min(cap, int(legacy_spec.text_encoder_image_size))
         return min(cap, max(256, int(target_side)))
+
+    def _resolve_small_vram_tuning(
+        self,
+        settings: dict,
+        profile: str,
+        total_vram_mb: float,
+        legacy_spec=None,
+    ):
+        return hardware.resolve_small_vram_tuning(
+            settings,
+            device=self.device,
+            profile=profile,
+            total_vram_mb=total_vram_mb,
+            legacy_spec=legacy_spec,
+            bnb_available=hardware.package_available("bitsandbytes"),
+            torchao_available=hardware.package_available("torchao"),
+        )
 
     def get_vram_and_model_info(self, settings: dict | None = None) -> dict:
         settings = normalize_settings(settings)
@@ -208,6 +236,10 @@ class FiboTurboEngine:
         self.total_vram_mb, self.free_vram_mb = total_now, free_now
         profile = self._resolve_vram_profile(settings, total_now)
         legacy_spec = self._resolve_legacy_gtx_spec(settings, total_now)
+        tuning = self._resolve_small_vram_tuning(
+            settings, profile, total_now, legacy_spec
+        )
+        pcie_link = hardware.query_pcie_link() if self.device == "cuda" else None
         max_side = self._resolve_max_edit_side(settings, profile)
         hq_settings = self._resolve_hq_settings(
             settings,
@@ -264,6 +296,16 @@ class FiboTurboEngine:
             "legacy_gtx_tier": legacy_spec.tier if legacy_spec is not None else None,
             "legacy_gtx_active": legacy_spec is not None,
             "legacy_gtx_spec": legacy_spec.to_dict() if legacy_spec is not None else None,
+            "small_vram_tuning": tuning.to_dict() if tuning is not None else None,
+            "transformer_weight_format_applied": self._transformer_weight_format_applied,
+            "transformer_pin_mode_applied": self._transformer_pin_mode_applied,
+            "transformer_placement_applied": self._transformer_placement_applied,
+            "available_weight_formats": {
+                "fp8_storage": True,
+                "int8_wo": hardware.package_available("torchao"),
+                "nf4": hardware.package_available("bitsandbytes"),
+            },
+            "pcie_link": pcie_link,
             "gpu_quantization": self._gpu_quantization_applied,
             "effective_max_edit_side": max_side,
             "effective_hq_tile_side": hq_settings["tile_side"],
@@ -273,6 +315,7 @@ class FiboTurboEngine:
             "vram_allocated_mb": allocated_mb,
             "vram_reserved_mb": reserved_mb,
             "last_inference_ms": self.last_inference_ms,
+            "last_phase_timings_ms": self.last_phase_timings_ms,
             "last_peak_vram_mb": self.last_peak_vram_mb,
             "last_edit_region": self.last_edit_region,
             "last_hq_stats": self.last_hq_stats,
@@ -375,7 +418,7 @@ class FiboTurboEngine:
         if direct_cuda and total_vram_mb >= 23000:
             return min(1024, model_max_side)
         if legacy_spec is not None and free_vram_mb > 0:
-            if legacy_spec.tier == "gtx_1070_ti" and free_vram_mb >= 5400.0:
+            if legacy_spec.tier in ("gtx_1070", "gtx_1070_ti") and free_vram_mb >= 5400.0:
                 return min(1024, model_max_side)
             if legacy_spec.tier == "gtx_1660" and free_vram_mb >= 4200.0:
                 return min(896, model_max_side)
@@ -576,11 +619,16 @@ class FiboTurboEngine:
             had_resident_model = True
         self._prompt_embeds_cache.clear()
         self._active_legacy_spec = None
+        self._small_vram_tuning = None
         self._gpu_quantization_applied = "none"
+        self._transformer_weight_format_applied = "native"
+        self._transformer_pin_mode_applied = "on_the_fly"
+        self._transformer_placement_applied = "stream"
         if self.pipe is not None:
             self.pipe = None
             self.loaded_dtype = None
             self.offload_mode = "none"
+            self.last_phase_timings_ms = None
             self._loaded_low_vram_signature = None
             had_resident_model = True
         if had_resident_model:
@@ -734,12 +782,73 @@ class FiboTurboEngine:
             vae.to(dtype=torch.float32)
             self.emit_log("[GPU] VAE Flux.2 en float32 pour éviter les sorties noires en FP16.")
 
+    def _apply_transformer_weight_format(
+        self,
+        tuning,
+        compute_dtype,
+        notify,
+    ) -> str:
+        if tuning is None:
+            self._transformer_weight_format_applied = "native"
+            return "native"
+        requested = str(tuning.transformer_weight_format)
+        transformer = getattr(self.pipe, "transformer", None)
+        if transformer is None:
+            self._transformer_weight_format_applied = "native"
+            return "native"
+        if (
+            bool(getattr(transformer, "is_loaded_in_4bit", False))
+            or bool(getattr(transformer, "is_loaded_in_8bit", False))
+            or self._gpu_quantization_applied in ("bnb_nf4", "bnb_int8")
+        ):
+            self._transformer_weight_format_applied = "nf4"
+            return "nf4"
+        if requested == "nf4":
+            notify("[FORMAT] NF4 non appliqué au chargement ; repli FP8 stockage.")
+            requested = "fp8_storage"
+        if requested == "int8_wo":
+            if self._gpu_quantization_applied == "int8_wo":
+                self._transformer_weight_format_applied = "int8_wo"
+                return "int8_wo"
+            notify("[FORMAT] TorchAO INT8 indisponible ; repli FP8 stockage.")
+            requested = "fp8_storage"
+        if requested == "fp8_storage":
+            enable_casting = getattr(transformer, "enable_layerwise_casting", None)
+            storage_dtype = getattr(torch, "float8_e4m3fn", None)
+            if (
+                not callable(enable_casting)
+                or storage_dtype is None
+                or not hardware.cuda_float8_storage_supported(
+                    torch, compute_dtype
+                )
+            ):
+                notify("[FORMAT] Layerwise casting indisponible ; poids FP16/BF16 conservés.")
+                self._transformer_weight_format_applied = "native"
+                return "native"
+            try:
+                enable_casting(
+                    storage_dtype=storage_dtype,
+                    compute_dtype=compute_dtype,
+                    non_blocking=False,
+                )
+            except (MemoryError, RuntimeError, TypeError, ValueError) as exc:
+                logger.warning("Activation du stockage FP8 impossible: %s", exc)
+                notify(f"[FORMAT] Stockage FP8 indisponible ({exc}) ; repli natif.")
+                self._transformer_weight_format_applied = "native"
+                return "native"
+            self._transformer_weight_format_applied = "fp8_storage"
+            notify(f"[FORMAT] Transformer FIBO stocké en FP8 (calcul {compute_dtype}).")
+            return "fp8_storage"
+        self._transformer_weight_format_applied = "native"
+        return "native"
+
     def _apply_memory_optimizations(
         self,
         profile: str,
         notify,
         legacy_spec=None,
         settings: dict | None = None,
+        tuning=None,
     ):
         if self.device != "cuda":
             self.offload_mode = "cpu"
@@ -803,7 +912,7 @@ class FiboTurboEngine:
                 )
                 if te is not None and not te_bnb_quantized:
                     pin_budget = None
-                    if legacy_spec is not None and legacy_spec.pin_text_encoder:
+                    if tuning is not None and tuning.pin_text_encoder:
                         _, ram_avail_mb = query_system_ram_mb()
                         budget_bytes = resolve_pinning_budget(ram_avail_mb, settings)
                         if budget_bytes > 0:
@@ -813,13 +922,20 @@ class FiboTurboEngine:
                         cuda_dev,
                         cpu_dev,
                         pin_budget=pin_budget,
-                        enable_async_prefetch=legacy_spec is not None,
+                        enable_async_prefetch=bool(
+                            tuning is not None and tuning.qwen_async_prefetch
+                        ),
                     )
                     if qwen_handles is not None:
                         self._custom_hooks += qwen_handles
                         if pin_budget is not None and pin_budget.used_bytes > 0:
+                            mode_tag = (
+                                tuning.profile
+                                if tuning is not None
+                                else profile
+                            )
                             notify(
-                                f"[GPU {legacy_spec.tier.upper()}] Qwen3-VL épinglé en RAM : "
+                                f"[GPU {mode_tag.upper()}] Qwen3-VL épinglé en RAM : "
                                 f"{pin_budget.used_bytes / (1024 ** 2):.0f} Mo."
                             )
                     else:
@@ -842,18 +958,86 @@ class FiboTurboEngine:
                     and free_vram >= legacy_spec.transformer_blocks_min_free_mb
                 ):
                     blocks_per_group = int(legacy_spec.transformer_blocks_per_group)
-                if getattr(self.pipe, "transformer", None) is not None:
-                    apply_group_offloading(
-                        self.pipe.transformer,
-                        onload_device=cuda_dev,
-                        offload_device=cpu_dev,
-                        offload_type="block_level",
-                        num_blocks_per_group=blocks_per_group,
-                        non_blocking=True,
-                        use_stream=True,
-                        record_stream=False,
-                        low_cpu_mem_usage=True,
+                transformer = getattr(self.pipe, "transformer", None)
+                if transformer is not None:
+                    transformer_quantized = bool(
+                        getattr(transformer, "is_loaded_in_4bit", False)
+                        or getattr(transformer, "is_loaded_in_8bit", False)
                     )
+                    if transformer_quantized:
+                        if tuning is None:
+                            raise RuntimeError(
+                                "Le transformer quantifié ne peut pas être streamé par blocs."
+                            )
+                        transformer_bytes = sum(
+                            int(parameter.data.numel())
+                            * int(parameter.data.element_size())
+                            for parameter in transformer.parameters()
+                        )
+                        max_side = hardware.resolve_max_edit_side(
+                            settings or {}, profile, legacy_spec=legacy_spec
+                        )
+                        activation_mb = hardware.estimate_dit_activation_mb(
+                            max_side, max_side
+                        )
+                        _, current_free_vram = self._query_vram_mb()
+                        transformer_already_resident = any(
+                            getattr(
+                                getattr(parameter, "device", None),
+                                "type",
+                                "cpu",
+                            )
+                            != "cpu"
+                            for parameter in transformer.parameters()
+                        )
+                        placement = hardware.resolve_transformer_placement(
+                            tuning.transformer_placement,
+                            weight_format=tuning.transformer_weight_format,
+                            transformer_bytes=transformer_bytes,
+                            free_vram_mb=hardware.vram_before_transformer_mb(
+                                current_free_vram,
+                                transformer_bytes,
+                                already_resident=transformer_already_resident,
+                            ),
+                            activation_mb=activation_mb,
+                        )
+                        if placement != "resident":
+                            raise RuntimeError(
+                                "VRAM insuffisante pour un transformer NF4 résident ; "
+                                "sélectionnez FP8 stockage ou réduisez la taille de retouche."
+                            )
+                        transformer.to(cuda_dev)
+                        self._transformer_placement_applied = "resident"
+                        notify("[GPU] Transformer quantifié résident en VRAM.")
+                        blocks_per_group = 0
+                    else:
+                        self._transformer_placement_applied = "stream"
+                    _, ram_available_mb = query_system_ram_mb()
+                    pin_budget_bytes = resolve_pinning_budget(
+                        ram_available_mb, settings
+                    )
+                    transformer_bytes = sum(
+                        int(parameter.numel()) * int(parameter.element_size())
+                        for parameter in transformer.parameters()
+                    )
+                    pin_mode = hardware.resolve_transformer_pin_mode(
+                        tuning.transformer_pin_mode if tuning is not None else "off",
+                        transformer_bytes=transformer_bytes,
+                        pin_budget_bytes=pin_budget_bytes,
+                    )
+                    self._transformer_pin_mode_applied = pin_mode
+                    if not transformer_quantized:
+                        apply_group_offloading(
+                            transformer,
+                            onload_device=cuda_dev,
+                            offload_device=cpu_dev,
+                            offload_type="block_level",
+                            num_blocks_per_group=blocks_per_group,
+                            non_blocking=True,
+                            use_stream=True,
+                            record_stream=False,
+                            low_cpu_mem_usage=pin_mode != "prepin",
+                        )
 
                 # 3. VAE FLUX.2 (~310 Mo en BF16, ~620 Mo en FP32) : déchargé sur CPU en profil 6 Go
                 # pour libérer ~620 Mo de VRAM dédiée pendant Qwen3-VL et le DiT ; résident sur CUDA dès 8 Go.
@@ -1039,6 +1223,32 @@ class FiboTurboEngine:
         profile = self._resolve_vram_profile(cfg_settings, total_vram)
         cuda_arch = self._get_cuda_arch_info()
         legacy_spec = self._resolve_legacy_gtx_spec(cfg_settings, total_vram)
+        tuning = self._resolve_small_vram_tuning(
+            cfg_settings, profile, total_vram, legacy_spec
+        )
+        if tuning is not None and tuning.transformer_weight_format == "nf4":
+            max_side = hardware.resolve_max_edit_side(
+                cfg_settings, profile, legacy_spec=legacy_spec
+            )
+            placement = hardware.resolve_transformer_placement(
+                tuning.transformer_placement,
+                weight_format="nf4",
+                transformer_bytes=int(4.4 * (1024 ** 3)),
+                free_vram_mb=free_vram,
+                activation_mb=hardware.estimate_dit_activation_mb(
+                    max_side, max_side
+                ),
+            )
+            if placement != "resident":
+                tuning = replace(
+                    tuning,
+                    transformer_weight_format="fp8_storage",
+                    transformer_placement="stream",
+                )
+                notify(
+                    "[FORMAT] NF4 trop volumineux pour la VRAM disponible ; "
+                    "repli automatique en FP8 stockage."
+                )
         if cfg_settings.get("low_vram_enabled") and self.device == "cuda":
             dtype = select_load_dtype(
                 torch,
@@ -1048,7 +1258,9 @@ class FiboTurboEngine:
             )
         else:
             dtype = self._select_cuda_dtype(profile)
-        gpu_quant_mode = resolve_gpu_quantization_mode(cfg_settings, legacy_spec)
+        gpu_quant_mode = resolve_gpu_quantization_mode(
+            cfg_settings, legacy_spec, tuning=tuning
+        )
         low_vram_signature = (
             bool(cfg_settings.get("low_vram_enabled", False)),
             str(cfg_settings.get("low_vram_profile", "auto")),
@@ -1056,7 +1268,12 @@ class FiboTurboEngine:
             str(cfg_settings.get("quantization_mode", "none")),
             str(cfg_settings.get("transformer_quantization", "none")),
             str(cfg_settings.get("legacy_gtx_optimizations", "auto")),
+            str(cfg_settings.get("small_vram_optimizations", "auto")),
+            str(cfg_settings.get("transformer_weight_format", "auto")),
+            str(cfg_settings.get("transformer_pinning", "auto")),
+            str(cfg_settings.get("transformer_placement", "auto")),
             legacy_spec.tier if legacy_spec is not None else None,
+            tuning.to_dict() if tuning is not None else None,
             gpu_quant_mode,
         )
 
@@ -1076,10 +1293,22 @@ class FiboTurboEngine:
 
         vram_txt = f"{total_vram:.0f} Mo total / {free_vram:.0f} Mo libres" if total_vram > 0 else "N/A"
         notify(f"[MATÉRIEL] {self.device.upper()} ({self.gpu_name}) | VRAM : {vram_txt} | Profil : {profile.upper()}")
+        pcie_link = hardware.query_pcie_link() if self.device == "cuda" else None
+        if pcie_link is not None:
+            notify(
+                f"[PCIe] Gen {pcie_link['current_gen']} x{pcie_link['current_width']} "
+                f"(max Gen {pcie_link['max_gen']} x{pcie_link['max_width']})."
+            )
         if legacy_spec is not None:
             notify(
                 f"[OPTIMISATION DÉDIÉE] Profil matériel activé : {legacy_spec.label} "
                 f"(SDPA={legacy_spec.sdpa_mode}, VLM={legacy_spec.text_encoder_image_size}px)."
+            )
+        if tuning is not None:
+            notify(
+                f"[OPTIMISATION 6/8 GO] poids={tuning.transformer_weight_format}, "
+                f"placement={tuning.transformer_placement}, "
+                f"VLM={tuning.text_encoder_image_size}px."
             )
         if cuda_arch["compute_capability"]:
             notify(
@@ -1096,8 +1325,19 @@ class FiboTurboEngine:
             local_ready = self.is_model_downloaded()
 
         token = self.resolve_token(hf_token)
-        quant_config = build_bnb_quantization_config(gpu_quant_mode, legacy_spec, torch)
-        self._gpu_quantization_applied = gpu_quant_mode if quant_config is not None else "none"
+        quant_config = None
+        if tuning is not None and tuning.transformer_weight_format == "int8_wo":
+            quant_config = build_torchao_quantization_config()
+            self._gpu_quantization_applied = (
+                "int8_wo" if quant_config is not None else "none"
+            )
+        elif gpu_quant_mode != "none":
+            quant_config = build_bnb_quantization_config(
+                gpu_quant_mode, legacy_spec, torch
+            )
+            self._gpu_quantization_applied = (
+                gpu_quant_mode if quant_config is not None else "none"
+            )
         if quant_config is not None:
             notify(f"[CHARGEMENT] Instanciation du pipeline diffusers ({dtype}, quant={gpu_quant_mode})...")
         else:
@@ -1116,6 +1356,7 @@ class FiboTurboEngine:
                 cancel_check=self._check_cancelled,
                 log_callback=notify,
                 legacy_spec=legacy_spec,
+                tuning=tuning,
             ).prepare()
 
         self.pipe = self._load_pipeline_with_fallback(
@@ -1127,8 +1368,10 @@ class FiboTurboEngine:
             quantization_config=quant_config,
         )
         self._active_legacy_spec = legacy_spec
+        self._small_vram_tuning = tuning
         self._prompt_embeds_cache.clear()
         self.loaded_dtype = getattr(getattr(self.pipe, "dtype", None), "__name__", None) or dtype
+        self._apply_transformer_weight_format(tuning, dtype, notify)
         if manager is not None:
             self._upcast_vae_for_fp16()
             manager.attach(self.pipe).apply_load_strategy()
@@ -1140,6 +1383,7 @@ class FiboTurboEngine:
                 notify=notify,
                 legacy_spec=legacy_spec,
                 settings=cfg_settings,
+                tuning=tuning,
             )
         self._loaded_low_vram_signature = low_vram_signature
         self.flush_vram("après chargement")
@@ -1459,8 +1703,14 @@ class FiboTurboEngine:
         height: int,
         reference_count: int,
     ) -> None:
+        tuning = getattr(self, "_small_vram_tuning", None)
+        cache_enabled = (
+            tuning is not None and tuning.enable_prompt_cache
+        ) or (
+            tuning is None and getattr(self, "_active_legacy_spec", None) is not None
+        )
         if (
-            self._active_legacy_spec is None
+            not cache_enabled
             or "prompt_embeds" not in accepted
             or not callable(getattr(self.pipe, "encode_prompt", None))
         ):
@@ -1599,20 +1849,33 @@ class FiboTurboEngine:
         if "generator" in accepted and generator is not None:
             kwargs["generator"] = generator
 
+        step_timings_ms: list[float] = []
+        step_started_at = time.perf_counter()
         if "callback_on_step_end" in accepted:
             def cancel_callback(*_args, **_kwargs):
+                nonlocal step_started_at
+                step_timings_ms.append(
+                    round((time.perf_counter() - step_started_at) * 1000.0, 1)
+                )
+                step_started_at = time.perf_counter()
                 self._check_cancelled()
                 return {}
 
             kwargs["callback_on_step_end"] = cancel_callback
         elif "callback" in accepted:
             def cancel_callback(*_args, **_kwargs):
+                nonlocal step_started_at
+                step_timings_ms.append(
+                    round((time.perf_counter() - step_started_at) * 1000.0, 1)
+                )
+                step_started_at = time.perf_counter()
                 self._check_cancelled()
 
             kwargs["callback"] = cancel_callback
 
         with torch.inference_mode():
             self._check_cancelled()
+            prompt_started_at = time.perf_counter()
             self._try_apply_cached_prompt_embeds(
                 kwargs=kwargs,
                 accepted=accepted,
@@ -1621,6 +1884,9 @@ class FiboTurboEngine:
                 width=width,
                 height=height,
                 reference_count=max(1, min(4, int(reference_count))),
+            )
+            prompt_prepare_ms = round(
+                (time.perf_counter() - prompt_started_at) * 1000.0, 1
             )
             def invoke_pipeline():
                 with hardware.legacy_cuda_math_context(torch, self._active_legacy_spec):
@@ -1651,11 +1917,30 @@ class FiboTurboEngine:
                             raise
                         return self.pipe(**retry_kwargs)
 
+            pipeline_started_at = time.perf_counter()
+            step_started_at = pipeline_started_at
             if self.low_vram_manager is not None:
                 out = self.low_vram_manager.run_pipeline_call(invoke_pipeline)
             else:
                 out = invoke_pipeline()
             self._check_cancelled()
+            pipeline_ms = round(
+                (time.perf_counter() - pipeline_started_at) * 1000.0, 1
+            )
+            self.last_phase_timings_ms = {
+                "prompt_prepare_ms": prompt_prepare_ms,
+                "pipeline_ms": pipeline_ms,
+                "steps_ms": step_timings_ms,
+            }
+            self.emit_log(
+                f"[TEMPS] prompt={prompt_prepare_ms:.0f} ms | "
+                f"pipeline={pipeline_ms:.0f} ms"
+                + (
+                    f" | étapes={','.join(f'{value:.0f}' for value in step_timings_ms)} ms"
+                    if step_timings_ms
+                    else ""
+                )
+            )
 
         return self._extract_output_image(out)
 
@@ -2002,13 +2287,21 @@ class FiboTurboEngine:
             te_params = set()
         cache_kw = "cache" if "cache" in te_params else "past_key_values"
 
+        tuning = getattr(self, "_small_vram_tuning", None)
         legacy_spec = getattr(self, "_active_legacy_spec", None)
         qwen_streamer = getattr(te, "_lampyre_qwen_streamer", None)
+        qwen_resident_vram_mb = (
+            tuning.qwen_resident_vram_mb
+            if tuning is not None
+            else legacy_spec.qwen_resident_vram_mb
+            if legacy_spec is not None
+            else 0.0
+        )
         residency_ctx = (
             qwen_streamer.temporary_vram_residency(
-                legacy_spec.qwen_resident_vram_mb
+                qwen_resident_vram_mb
             )
-            if (legacy_spec is not None and qwen_streamer is not None)
+            if (qwen_resident_vram_mb > 0 and qwen_streamer is not None)
             else hardware.nullcontext(0)
         )
         with (
@@ -2215,13 +2508,21 @@ class FiboTurboEngine:
             )
         cache_kw = "cache" if "cache" in te_params else "past_key_values"
 
+        tuning = getattr(self, "_small_vram_tuning", None)
         legacy_spec = getattr(self, "_active_legacy_spec", None)
         qwen_streamer = getattr(te, "_lampyre_qwen_streamer", None)
+        qwen_resident_vram_mb = (
+            tuning.qwen_resident_vram_mb
+            if tuning is not None
+            else legacy_spec.qwen_resident_vram_mb
+            if legacy_spec is not None
+            else 0.0
+        )
         residency_ctx = (
             qwen_streamer.temporary_vram_residency(
-                legacy_spec.qwen_resident_vram_mb
+                qwen_resident_vram_mb
             )
-            if (legacy_spec is not None and qwen_streamer is not None)
+            if (qwen_resident_vram_mb > 0 and qwen_streamer is not None)
             else hardware.nullcontext(0)
         )
         with (

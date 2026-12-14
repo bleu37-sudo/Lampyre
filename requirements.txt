@@ -5,6 +5,7 @@ huggingface_hub>=0.28.0
 sentencepiece
 protobuf
 safetensors
+bitsandbytes>=0.45.0; platform_system == "Windows" or platform_system == "Linux"
 einops
 molmo_utils
 decord2

@@ -32,6 +32,14 @@ function applySettingsToForm(s) {
       document.getElementById("optPinnedMemory").value = s.pinned_memory || "partial";
       document.getElementById("optPinnedPercent").value = Math.round((s.perc_reserved_mem_max == null ? 0.4 : s.perc_reserved_mem_max) * 100);
       document.getElementById("optQuantization").value = s.transformer_quantization || "none";
+      document.getElementById("optSmallVramOptimizations").checked =
+        s.small_vram_optimizations !== "off";
+      document.getElementById("optTransformerWeightFormat").value =
+        s.transformer_weight_format || "auto";
+      document.getElementById("optTransformerPinning").value =
+        s.transformer_pinning || "auto";
+      document.getElementById("optTransformerPlacement").value =
+        s.transformer_placement || "auto";
       document.getElementById("optPrefetchBlocks").value = s.prefetch_blocks == null ? 1 : s.prefetch_blocks;
       document.getElementById("optBlockStreaming").checked = s.block_streaming !== false;
       document.getElementById("optAsyncPrefetch").checked = s.async_prefetch !== false;
@@ -80,6 +88,10 @@ function applySettingsToForm(s) {
         perc_reserved_mem_max: Number(document.getElementById("optPinnedPercent").value || 40) / 100,
         transformer_quantization: document.getElementById("optQuantization").value,
         quantization_mode: "none",
+        small_vram_optimizations: document.getElementById("optSmallVramOptimizations").checked ? "auto" : "off",
+        transformer_weight_format: document.getElementById("optTransformerWeightFormat").value,
+        transformer_pinning: document.getElementById("optTransformerPinning").value,
+        transformer_placement: document.getElementById("optTransformerPlacement").value,
         prefetch_blocks: Number(document.getElementById("optPrefetchBlocks").value || 0),
         block_streaming: document.getElementById("optBlockStreaming").checked,
         async_prefetch: document.getElementById("optAsyncPrefetch").checked,
@@ -117,6 +129,12 @@ function applySettingsToForm(s) {
       document.getElementById("telDtype").textContent = t.dtype || "--";
       document.getElementById("telOffload").textContent = t.offload_mode || "--";
       document.getElementById("telProfile").textContent = (t.active_profile || "auto").toUpperCase();
+      const pcie = t.pcie_link;
+      document.getElementById("telPcie").textContent = pcie
+        ? `Gen ${pcie.current_gen} x${pcie.current_width} / max Gen ${pcie.max_gen} x${pcie.max_width}`
+        : "--";
+      document.getElementById("telWeightFormat").textContent =
+        `${t.transformer_weight_format_applied || "native"} / ${t.transformer_placement_applied || "stream"}`;
       document.getElementById("telMaxSide").textContent =
         `${t.effective_max_edit_side || 768} px` +
         (t.effective_hq_tile_side

@@ -957,7 +957,9 @@ def _edit_decoded_images(
     )
     vhr_global_b64 = ""
     vhr_global_image = getattr(engine, "last_vhr_global_image", None)
+    vhr_global_size = None
     if vhr_global_image is not None:
+        vhr_global_size = [vhr_global_image.width, vhr_global_image.height]
         vhr_buffer = io.BytesIO()
         vhr_global_image.save(
             vhr_buffer,
@@ -978,6 +980,8 @@ def _edit_decoded_images(
     }
     if vhr_global_b64:
         response["vhr_global_b64"] = vhr_global_b64
+    if vhr_global_size:
+        response["vhr_global_size"] = vhr_global_size
     return response
 
 
