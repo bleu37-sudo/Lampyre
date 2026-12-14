@@ -261,7 +261,11 @@ def _build_masks_from_raw(
     stats: dict[str, Any],
 ) -> ChangeMasks:
     raw = Image.fromarray(raw_bool.astype(np.uint8) * 255, mode="L")
-    selection = _dilate_mask_image(raw, max(0, int(dilation_px)))
+    dilated = _dilate_mask_image(raw, max(0, int(dilation_px)))
+    selection = Image.new("L", raw.size, 0)
+    region_box = dilated.getbbox()
+    if region_box is not None:
+        selection.paste(255, region_box)
     if feather_px > 0:
         alpha_source = _dilate_mask_image(selection, max(0, int(feather_px)))
         alpha = alpha_source.filter(

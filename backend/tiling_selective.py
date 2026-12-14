@@ -612,12 +612,12 @@ def run_global_then_hr_edit(
     engine.last_vhr_global_image = global_result.edited_work.copy()
     proposal_events = []
     for index, (proposal, projected_masks) in enumerate(projected_proposals):
-        preview_bbox = projected_masks.raw.getbbox() or (0, 0, 1, 1)
+        preview_bbox = projected_masks.selection.getbbox() or (0, 0, 1, 1)
         preview_base = global_result.edited_hr.crop(preview_bbox)
         preview = Image.composite(
             Image.new("RGB", preview_base.size, (244, 63, 94)),
             preview_base,
-            projected_masks.raw.crop(preview_bbox),
+            projected_masks.selection.crop(preview_bbox),
         )
         proposal_events.append({
             "index": index,
@@ -629,11 +629,11 @@ def run_global_then_hr_edit(
         })
     selected_proposal = engine.request_vhr_mask_selection(proposal_events)
     masks = projected_proposals[selected_proposal][1]
-    mask_bbox = masks.raw.getbbox()
+    mask_bbox = masks.selection.getbbox()
     if mask_bbox:
         mx0, my0, mx1, my1 = mask_bbox
         mask_preview_base = global_result.edited_hr.crop(mask_bbox)
-        mask_preview_mask = masks.raw.crop(mask_bbox)
+        mask_preview_mask = masks.selection.crop(mask_bbox)
         mask_preview = Image.composite(
             Image.new("RGB", mask_preview_base.size, (244, 63, 94)),
             mask_preview_base,

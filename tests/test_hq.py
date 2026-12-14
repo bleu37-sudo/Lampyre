@@ -349,6 +349,30 @@ class HQGridTests(unittest.TestCase):
         self.assertLessEqual(coverages[0], coverages[1])
         self.assertLessEqual(coverages[1], coverages[2])
 
+    def test_structural_mask_proposals_fill_each_detected_region(self):
+        source = Image.new("RGB", (256, 192), (100, 120, 140))
+        edited = source.copy()
+        edited.paste((20, 30, 40), (70, 60, 125, 75))
+        edited.paste((20, 30, 40), (70, 60, 85, 135))
+
+        proposals = compute_change_mask_proposals(
+            source,
+            edited,
+            diff_threshold=24,
+            dilation_px=0,
+            feather_px=0,
+        )
+
+        nonempty = [
+            proposal for proposal in proposals
+            if proposal.masks.selection.getbbox() is not None
+        ]
+        self.assertTrue(nonempty)
+        for proposal in nonempty:
+            region = np.asarray(proposal.masks.selection) > 0
+            self.assertTrue(region[110, 100])
+            self.assertFalse(np.asarray(proposal.masks.raw)[110, 100])
+
     def test_structural_mask_proposals_remove_resolution_scaled_micro_details(self):
         source = Image.new("RGB", (1024, 688), (80, 100, 120))
         edited_array = np.asarray(source, dtype=np.int16).copy()
