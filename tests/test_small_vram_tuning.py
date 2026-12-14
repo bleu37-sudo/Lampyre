@@ -1,4 +1,5 @@
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -158,6 +159,87 @@ class SmallVRAMTuningTests(unittest.TestCase):
             ),
             "bnb_nf4",
         )
+
+    def test_resident_nf4_size_cap_and_estimator_match_measurements(self):
+        # Pics mesurés hors poids sur NF4 résident, VAE tuilé : 768 px -> 1110 Mo, 1024 px -> 1359 Mo.
+        self.assertAlmostEqual(hardware.estimate_dit_activation_mb(768, 768), 1110.0, delta=80)
+        self.assertAlmostEqual(hardware.estimate_dit_activation_mb(1024, 1024), 1359.0, delta=80)
+        nf4 = int(hardware.NF4_TRANSFORMER_MB * 1024 ** 2)
+        # Beaucoup de marge : la taille complète tient.
+        self.assertEqual(hardware.max_resident_side(7700, nf4, 1024), 1024)
+        # Bureau à 1,5 Go sur 8 Go : taille réduite plutôt qu'un OOM.
+        reduced = hardware.max_resident_side(6692, nf4, 1024)
+        self.assertGreaterEqual(reduced, 640)
+        self.assertLess(reduced, 1024)
+        # Trop peu de VRAM : repli FP8.
+        self.assertIsNone(hardware.max_resident_side(6000, nf4, 1024))
+
+    def test_vae_tile_size_is_lowered_so_tiling_really_applies(self):
+        class _Vae:
+            tile_sample_min_size = 1024
+            tile_latent_min_size = 128
+
+        engine = FiboTurboEngine()
+        engine.pipe = type("_Pipe", (), {"vae": _Vae()})()
+        self.assertTrue(engine._configure_vae_tile_size(512))
+        self.assertEqual(engine.pipe.vae.tile_sample_min_size, 512)
+        self.assertEqual(engine.pipe.vae.tile_latent_min_size, 64)
+        self.assertFalse(engine._configure_vae_tile_size(512))
+
+    def test_auto_max_edit_side_is_capped_by_resident_nf4_only_when_auto(self):
+        engine = FiboTurboEngine()
+        engine._small_vram_tuning = hardware.resolve_small_vram_tuning(
+            {},
+            device="cuda",
+            profile="8gb",
+            total_vram_mb=8192,
+            bnb_available=True,
+            torchao_available=False,
+        )
+        engine._small_vram_tuning = replace(
+            engine._small_vram_tuning, resident_max_side=704
+        )
+        self.assertEqual(engine._resolve_max_edit_side({"max_edit_side": 0}, "8gb"), 704)
+        self.assertEqual(engine._resolve_max_edit_side({"max_edit_side": 1024}, "8gb"), 1024)
+
+    def test_nf4_compute_dtype_follows_model_dtype_without_legacy_spec(self):
+        from backend.low_vram.quantization import build_bnb_quantization_config
+
+        generic = build_bnb_quantization_config(
+            "bnb_nf4", None, torch, load_dtype=torch.bfloat16
+        )
+        self.assertEqual(
+            generic.quant_mapping["transformer"].bnb_4bit_compute_dtype,
+            torch.bfloat16,
+        )
+        pascal = build_bnb_quantization_config(
+            "bnb_nf4",
+            hardware.LEGACY_GTX_SPECS["gtx_1070"],
+            torch,
+            load_dtype=torch.float16,
+        )
+        self.assertEqual(
+            pascal.quant_mapping["transformer"].bnb_4bit_compute_dtype,
+            torch.float32,
+        )
+
+    def test_timestep_embedder_is_realigned_when_compute_dtype_differs(self):
+        class Linear4bit(torch.nn.Linear):
+            compute_dtype = torch.float32
+
+        class _Transformer(torch.nn.Module):
+            dtype = torch.float16
+
+            def __init__(self):
+                super().__init__()
+                self.t_embedder = torch.nn.Sequential(Linear4bit(2, 2), Linear4bit(2, 2))
+
+        engine = FiboTurboEngine()
+        engine.pipe = type("_Pipe", (), {"transformer": _Transformer()})()
+        self.assertEqual(engine._align_quantized_timestep_embedder(), 2)
+        for layer in engine.pipe.transformer.t_embedder:
+            self.assertEqual(layer.compute_dtype, torch.float16)
+        self.assertEqual(engine._align_quantized_timestep_embedder(), 0)
 
     def test_first_run_plans_are_valid_for_gtx_1070_and_1660(self):
         cases = (

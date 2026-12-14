@@ -1,5 +1,6 @@
 import io
 import json
+import logging
 import os
 import time
 import base64
@@ -61,6 +62,7 @@ HF_MODEL_URL = f"https://huggingface.co/{MODEL_ID}"
 HF_TOKENS_URL = "https://huggingface.co/settings/tokens"
 
 log_buffer = deque(maxlen=300)
+logger = logging.getLogger("LampyreServer")
 _log_lock = threading.Lock()
 MAX_REQUEST_BYTES = int(os.environ.get("LAMPYRE_MAX_REQUEST_BYTES", 512 * 1024 * 1024))
 MAX_IMAGE_PIXELS = int(os.environ.get("LAMPYRE_MAX_IMAGE_PIXELS", 64_000_000))
@@ -75,6 +77,19 @@ def push_log(msg: str):
     with _log_lock:
         log_buffer.append(line)
     print(line, flush=True)
+
+
+def _report_failure(endpoint: str, exc: BaseException) -> str:
+    """Journalise une erreur d'endpoint (UI + fichier) et renvoie le détail HTTP."""
+    detail = f"{type(exc).__name__}: {exc}"
+    is_oom = engine._is_cuda_oom(exc)
+    push_log(f"[{endpoint} ERREUR] {detail}")
+    if is_oom:
+        engine.log_oom_diagnostics(exc, endpoint)
+        detail += " — Diagnostic détaillé dans les journaux (balise [OOM])."
+    else:
+        logger.error("%s : échec de la requête", endpoint, exc_info=exc)
+    return detail
 
 
 engine = FiboTurboEngine(log_callback=push_log)
@@ -426,8 +441,7 @@ def _run_init_worker(explicit_token: str = "", force_reload: bool = False):
             )
             push_log(f"[INIT OK] Application prête sur {engine.gpu_name}.")
         except Exception as exc:
-            err_text = f"{type(exc).__name__}: {exc}"
-            push_log(f"[ERREUR] {err_text}")
+            err_text = _report_failure("INIT", exc)
             if _is_auth_error(exc):
                 _set_status(
                     state="needs_auth",
@@ -884,8 +898,7 @@ def edit_image_endpoint(req: EditRequest):
         push_log(f"[API /edit AVERTISSEMENT] {err_text}")
         raise HTTPException(status_code=400, detail=err_text)
     except Exception as exc:
-        err_text = f"{type(exc).__name__}: {exc}"
-        push_log(f"[API /edit ERREUR] {err_text}")
+        err_text = _report_failure("API /edit", exc)
         raise HTTPException(status_code=500, detail=err_text)
     finally:
         _set_status(processing=False)
@@ -1037,7 +1050,7 @@ async def edit_image_multipart_endpoint(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(
-            status_code=500, detail=f"{type(exc).__name__}: {exc}"
+            status_code=500, detail=_report_failure("API /edit-multipart", exc)
         ) from exc
     finally:
         _set_status(processing=False)
@@ -1066,7 +1079,7 @@ def estimate_edit_resolution(req: ResolutionEstimateRequest):
     except Exception as exc:
         raise HTTPException(
             status_code=500,
-            detail=f"{type(exc).__name__}: {exc}",
+            detail=_report_failure("API /edit/estimate-resolution", exc),
         )
 
 
@@ -1129,7 +1142,7 @@ async def estimate_edit_resolution_multipart_endpoint(
     except Exception as exc:
         raise HTTPException(
             status_code=500,
-            detail=f"{type(exc).__name__}: {exc}",
+            detail=_report_failure("API /edit/estimate-resolution-multipart", exc),
         )
 
 
@@ -1202,8 +1215,7 @@ def upscale_image_endpoint(req: UpscaleRequest):
         push_log(f"[API /upscale AVERTISSEMENT] {err_text}")
         raise HTTPException(status_code=400, detail=err_text)
     except Exception as exc:
-        err_text = f"{type(exc).__name__}: {exc}"
-        push_log(f"[API /upscale ERREUR] {err_text}")
+        err_text = _report_failure("API /upscale", exc)
         raise HTTPException(status_code=500, detail=err_text)
     finally:
         _set_status(processing=False)
@@ -1247,8 +1259,7 @@ async def upscale_image_multipart_endpoint(
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        err_text = f"{type(exc).__name__}: {exc}"
-        push_log(f"[API /upscale ERREUR] {err_text}")
+        err_text = _report_failure("API /upscale-multipart", exc)
         raise HTTPException(status_code=500, detail=err_text)
     finally:
         _set_status(processing=False)
@@ -1298,8 +1309,7 @@ def describe_region_endpoint(req: DescribeRequest):
         push_log(f"[API /describe-region AVERTISSEMENT] {err_text}")
         raise HTTPException(status_code=400, detail=err_text)
     except Exception as exc:
-        err_text = f"{type(exc).__name__}: {exc}"
-        push_log(f"[API /describe-region ERREUR] {err_text}")
+        err_text = _report_failure("API /describe-region", exc)
         raise HTTPException(status_code=500, detail=err_text)
 
 
@@ -1338,7 +1348,8 @@ async def describe_region_multipart_endpoint(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(
-            status_code=500, detail=f"{type(exc).__name__}: {exc}"
+            status_code=500,
+            detail=_report_failure("API /describe-region-multipart", exc),
         ) from exc
     finally:
         _set_status(processing=False)
@@ -1413,8 +1424,7 @@ def enhance_prompt_endpoint(req: EnhancePromptRequest):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        err_text = f"{type(exc).__name__}: {exc}"
-        push_log(f"[API /enhance-prompt] ERREUR {err_text}")
+        err_text = _report_failure("API /enhance-prompt", exc)
         raise HTTPException(status_code=500, detail=err_text) from exc
 
 
@@ -1473,8 +1483,7 @@ async def enhance_prompt_multipart_endpoint(
     except HTTPException:
         raise
     except Exception as exc:
-        err_text = f"{type(exc).__name__}: {exc}"
-        push_log(f"[API /enhance-prompt-multipart] ERREUR {err_text}")
+        err_text = _report_failure("API /enhance-prompt-multipart", exc)
         raise HTTPException(status_code=500, detail=err_text) from exc
     finally:
         _set_status(processing=False)

@@ -134,6 +134,7 @@ Lampyre nécessite une carte NVIDIA compatible avec CUDA. Pour les cartes RTX 50
 - Si l'application ne s'ouvre pas automatiquement, ouvrez l'adresse locale affichée dans la fenêtre Lampyre.
 - Pour une réinstallation de l'environnement Python/CUDA sans lancer l'interface : `Lancer_Lampyre.bat --setup-only`.
 - Les journaux techniques rotatifs sont enregistrés dans `data\lampyre.log`.
+- En cas d'erreur de mémoire GPU (`CUDA out of memory`), le panneau de journaux affiche un bloc `[OOM]` : message PyTorch, VRAM libre/allouée/réservée, plafond de l'allocateur, configuration (format des poids, placement, offload), taille de chaque composant et cause probable. Si le plafond de l'allocateur est en cause alors que de la VRAM reste libre, Lampyre le relève automatiquement et relance la retouche une fois (`[OOM RÉCUPÉRATION]`).
 
 ## Sécurité locale
 - Le serveur écoute uniquement sur `127.0.0.1`.

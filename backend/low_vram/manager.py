@@ -348,7 +348,7 @@ class LowVRAMManager:
                             * int(parameter.data.element_size())
                             for parameter in transformer.parameters()
                         )
-                        max_side = hardware.resolve_max_edit_side(
+                        max_side = self.tuning.resident_max_side or hardware.resolve_max_edit_side(
                             self.settings,
                             self.tuning.profile,
                             legacy_spec=self.legacy_spec,

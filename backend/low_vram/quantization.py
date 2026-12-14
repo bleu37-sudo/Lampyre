@@ -66,6 +66,7 @@ def build_bnb_quantization_config(
     mode: str,
     legacy_spec: Any,
     torch_module: Any,
+    load_dtype: Any = None,
 ) -> Any | None:
     if mode not in ("bnb_nf4", "bnb_int8"):
         return None
@@ -84,8 +85,15 @@ def build_bnb_quantization_config(
     if mode == "bnb_int8":
         bnb_cfg = DiffusersBnbConfig(load_in_8bit=True)
     else:
-        compute_name = getattr(legacy_spec, "nf4_compute_dtype", "float16")
-        compute_dtype = getattr(torch_module, compute_name, torch_module.float16)
+        if legacy_spec is not None:
+            compute_name = getattr(legacy_spec, "nf4_compute_dtype", "float16")
+            compute_dtype = getattr(torch_module, compute_name, torch_module.float16)
+        elif load_dtype is not None:
+            # Un calcul NF4 en FP16 sur un modèle BF16 (ou l'inverse) fait promouvoir
+            # les activations en FP32 et casse l'attention du DiT.
+            compute_dtype = load_dtype
+        else:
+            compute_dtype = torch_module.float16
         bnb_cfg = DiffusersBnbConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",

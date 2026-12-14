@@ -10,6 +10,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from huggingface_hub.errors import GatedRepoError, HfHubHTTPError, RepositoryNotFoundError
 from PIL import Image
+import torch
 
 from backend import server
 from backend.low_vram.exceptions import ResolutionPolicyRequiredError
@@ -153,6 +154,40 @@ class ServerEndpointTests(unittest.TestCase):
             )
         self.assertEqual(response.status_code, 200)
         self.assertIn("result_b64", response.json())
+
+    def test_multipart_edit_oom_is_logged_with_diagnostics(self):
+        message = (
+            "CUDA out of memory. Tried to allocate 742.00 MiB. GPU 0 has a total capacity "
+            "of 8.00 GiB of which 2.87 GiB is free. 2.80 GiB allowed; Of the allocated "
+            "memory 3.95 GiB is allocated by PyTorch, and 186.22 MiB is reserved by "
+            "PyTorch but unallocated."
+        )
+        snapshot = {
+            "total_mb": 8192.0,
+            "free_mb": 2939.0,
+            "allocated_mb": 4045.0,
+            "reserved_mb": 4231.0,
+            "peak_mb": 4100.0,
+        }
+        with server._log_lock:
+            server.log_buffer.clear()
+        with patch.object(
+            server, "_edit_decoded_images", side_effect=torch.cuda.OutOfMemoryError(message)
+        ), patch("backend.hardware.cuda_memory_snapshot", return_value=snapshot):
+            response = self.client.post(
+                "/api/edit-multipart",
+                files={
+                    "image": ("image.png", image_bytes(), "image/png"),
+                    "mask": ("mask.png", image_bytes(), "image/png"),
+                },
+                data={"prompt": "modifier", "settings": "{}"},
+            )
+        self.assertEqual(response.status_code, 500)
+        self.assertIn("[OOM]", response.json()["detail"])
+        with server._log_lock:
+            logs = "\n".join(server.log_buffer)
+        self.assertIn("[API /edit-multipart ERREUR]", logs)
+        self.assertIn("[OOM] Diagnostic : Plafond de l'allocateur atteint", logs)
 
     def test_edit_api_forwards_global_hr_settings(self):
         request = self.edit_payload()

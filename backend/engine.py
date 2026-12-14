@@ -101,6 +101,8 @@ class FiboTurboEngine:
         self._loaded_low_vram_signature = None
         self._active_legacy_spec = None
         self._small_vram_tuning = None
+        self._vram_cap_mb = None
+        self._vram_fraction = None
         self._transformer_weight_format_applied = "native"
         self._transformer_pin_mode_applied = "on_the_fly"
         self._transformer_placement_applied = "stream"
@@ -461,9 +463,17 @@ class FiboTurboEngine:
 
     def _resolve_max_edit_side(self, settings: dict, profile: str) -> int:
         legacy_spec = self._resolve_legacy_gtx_spec(settings)
-        return hardware.resolve_max_edit_side(
+        side = hardware.resolve_max_edit_side(
             settings, profile, legacy_spec=legacy_spec
         )
+        tuning = getattr(self, "_small_vram_tuning", None)
+        try:
+            user_side = int((settings or {}).get("max_edit_side") or 0) >= 256
+        except (TypeError, ValueError):
+            user_side = False
+        if tuning is not None and tuning.resident_max_side and not user_side:
+            side = min(side, int(tuning.resident_max_side))
+        return side
 
     def _select_cuda_dtype(self, profile: str = "auto"):
         return hardware.select_cuda_dtype(torch, self.device, profile)
@@ -755,25 +765,149 @@ class FiboTurboEngine:
             total_mb, free_mb = self._query_vram_mb()
             if total_mb <= 0:
                 return
+            # Les poids déjà placés sur le GPU (ex. transformer NF4 chargé par bitsandbytes)
+            # ne figurent pas dans la VRAM libre : ils doivent compter dans le budget.
+            reserved_mb = torch.cuda.memory_reserved(0) / (1024 ** 2)
             if legacy_spec is not None:
-                cap_mb = min(
-                    free_mb * float(legacy_spec.vram_cap_ratio),
-                    float(legacy_spec.vram_cap_max_mb),
-                )
+                ratio, max_mb = float(legacy_spec.vram_cap_ratio), float(legacy_spec.vram_cap_max_mb)
             elif profile == "6gb":
-                cap_mb = min(free_mb * 0.88, 5530.0)
+                ratio, max_mb = 0.88, 5530.0
             elif profile == "8gb":
-                cap_mb = min(free_mb * 0.88, 6400.0)
+                ratio, max_mb = 0.88, 6400.0
             else:
-                cap_mb = free_mb * 0.90
-            frac_cap = 0.94 if legacy_spec is not None else 0.92
-            frac = max(0.35, min(frac_cap, cap_mb / total_mb))
+                ratio, max_mb = 0.90, None
+            cap_mb, frac = hardware.resolve_vram_fraction(
+                total_mb,
+                free_mb,
+                reserved_mb,
+                ratio=ratio,
+                max_mb=max_mb,
+                frac_cap=0.94 if legacy_spec is not None else 0.92,
+            )
             torch.cuda.set_per_process_memory_fraction(frac, 0)
+            self._vram_cap_mb = cap_mb
+            self._vram_fraction = frac
             if notify:
                 tag = legacy_spec.tier.upper() if legacy_spec is not None else profile.upper()
-                notify(f"[GPU {tag}] Plafond allocateur CUDA : {cap_mb:.0f} Mo ({frac * 100:.0f}% VRAM dédiée).")
+                notify(
+                    f"[GPU {tag}] Plafond allocateur CUDA : {cap_mb:.0f} Mo "
+                    f"({frac * 100:.0f}% VRAM dédiée) | libre={free_mb:.0f} Mo, "
+                    f"déjà réservé par Lampyre={reserved_mb:.0f} Mo."
+                )
         except Exception as exc:
             logger.warning("Plafond de l'allocateur CUDA ignoré: %s", exc)
+
+    def _component_memory_report(self) -> list[str]:
+        """Taille et emplacement (cuda/cpu) de chaque composant du pipeline."""
+        report: list[str] = []
+        for name in ("text_encoder", "transformer", "vae"):
+            module = getattr(self.pipe, name, None) if self.pipe is not None else None
+            if module is None or not hasattr(module, "parameters"):
+                continue
+            by_device: dict[str, int] = {}
+            try:
+                for parameter in module.parameters():
+                    device = getattr(getattr(parameter, "device", None), "type", "?")
+                    size = int(parameter.numel()) * int(parameter.element_size())
+                    by_device[device] = by_device.get(device, 0) + size
+            except Exception as exc:
+                logger.debug("Rapport mémoire du composant %s indisponible: %s", name, exc)
+                continue
+            parts = ", ".join(
+                f"{device}={size / (1024 ** 2):.0f} Mo" for device, size in sorted(by_device.items())
+            )
+            report.append(f"{name}: {parts or 'vide'}")
+        return report
+
+    def log_oom_diagnostics(self, exc: BaseException, context: str = "") -> None:
+        """Journalise (UI + fichier) un diagnostic détaillé d'un OOM CUDA, une seule fois par exception."""
+        if getattr(exc, "_lampyre_oom_logged", False):
+            return
+        try:
+            exc._lampyre_oom_logged = True
+        except Exception as mark_exc:
+            logger.debug("Marquage de l'exception OOM impossible: %s", mark_exc)
+        try:
+            message = " ".join(str(exc).split())
+            snapshot = hardware.cuda_memory_snapshot(torch) if self.device == "cuda" else {}
+            where = f" pendant {context}" if context else ""
+            self.emit_log(f"[OOM] Mémoire GPU insuffisante{where}.")
+            self.emit_log(f"[OOM] PyTorch : {message[:400]}")
+            if snapshot:
+                reserved = snapshot.get("reserved_mb", 0.0)
+                allocated = snapshot.get("allocated_mb", 0.0)
+                cap = f"{self._vram_cap_mb:.0f} Mo" if self._vram_cap_mb else "non défini"
+                self.emit_log(
+                    f"[OOM] VRAM : total={snapshot.get('total_mb', 0):.0f} Mo | "
+                    f"libre={snapshot.get('free_mb', 0):.0f} Mo | allouée={allocated:.0f} Mo | "
+                    f"réservée={reserved:.0f} Mo (inutilisée={reserved - allocated:.0f} Mo) | "
+                    f"pic={snapshot.get('peak_mb', 0):.0f} Mo | plafond allocateur={cap}."
+                )
+            tuning = getattr(self, "_small_vram_tuning", None)
+            self.emit_log(
+                f"[OOM] Configuration : offload={self.offload_mode} | dtype={self.loaded_dtype} | "
+                f"poids={self._transformer_weight_format_applied} | "
+                f"placement={self._transformer_placement_applied} | "
+                f"épinglage={self._transformer_pin_mode_applied} | "
+                f"profil 6/8 Go={'actif' if tuning is not None else 'inactif'}."
+            )
+            components = self._component_memory_report()
+            if components:
+                self.emit_log("[OOM] Composants : " + " | ".join(components))
+            for hint in hardware.diagnose_oom(message, snapshot, self._vram_cap_mb):
+                self.emit_log(f"[OOM] Diagnostic : {hint}")
+            logger.error("CUDA OOM%s", where, exc_info=exc)
+        except Exception as report_exc:
+            logger.warning("Diagnostic OOM incomplet: %s", report_exc)
+
+    def _relax_vram_cap_after_oom(self, exc: BaseException) -> bool:
+        """Relève le plafond de l'allocateur si c'est lui, et non la VRAM, qui a provoqué l'OOM."""
+        if self.device != "cuda" or self._vram_cap_mb is None:
+            return False
+        snapshot = hardware.cuda_memory_snapshot(torch)
+        if not hardware.is_cap_induced_oom(str(exc), snapshot):
+            return False
+        total_mb = snapshot.get("total_mb", 0.0)
+        if total_mb <= 0:
+            return False
+        reserved_mb = snapshot.get("reserved_mb", 0.0)
+        request_mb = hardware.parse_oom_request_mb(str(exc)) or 0.0
+        new_cap_mb = min(
+            total_mb * 0.94,
+            reserved_mb + snapshot.get("free_mb", 0.0) * 0.90,
+        )
+        if new_cap_mb <= self._vram_cap_mb + request_mb * 0.5:
+            return False
+        try:
+            torch.cuda.set_per_process_memory_fraction(new_cap_mb / total_mb, 0)
+        except Exception as set_exc:
+            logger.warning("Relèvement du plafond CUDA impossible: %s", set_exc)
+            return False
+        self.emit_log(
+            f"[OOM RÉCUPÉRATION] Plafond allocateur relevé de {self._vram_cap_mb:.0f} Mo à "
+            f"{new_cap_mb:.0f} Mo (VRAM libre={snapshot.get('free_mb', 0):.0f} Mo) ; "
+            f"nouvelle tentative."
+        )
+        self._vram_cap_mb = new_cap_mb
+        self._vram_fraction = new_cap_mb / total_mb
+        return True
+
+    def _qwen_residency_budget_mb(self) -> float:
+        """Budget de couches Qwen3-VL gardées en VRAM, borné par le plafond de l'allocateur."""
+        tuning = getattr(self, "_small_vram_tuning", None)
+        legacy_spec = getattr(self, "_active_legacy_spec", None)
+        if tuning is not None:
+            configured_mb = float(tuning.qwen_resident_vram_mb)
+        elif legacy_spec is not None:
+            configured_mb = float(legacy_spec.qwen_resident_vram_mb)
+        else:
+            return 0.0
+        if self.device != "cuda" or self._vram_cap_mb is None:
+            return configured_mb
+        reserved_mb = torch.cuda.memory_reserved(0) / (1024 ** 2)
+        # 700 Mo : tour visuel de Qwen3-VL (~742 Mo) et activations restent à charger.
+        headroom_mb = self._vram_cap_mb - reserved_mb - 700.0
+        return max(0.0, min(configured_mb, headroom_mb))
 
     def _upcast_vae_for_fp16(self):
         vae = getattr(self.pipe, "vae", None)
@@ -781,6 +915,54 @@ class FiboTurboEngine:
         if first_param is not None and first_param.dtype == torch.float16:
             vae.to(dtype=torch.float32)
             self.emit_log("[GPU] VAE Flux.2 en float32 pour éviter les sorties noires en FP16.")
+
+    def _configure_vae_tile_size(self, side: int = 512) -> bool:
+        """Abaisse la taille de tuile du VAE pour que `enable_tiling()` agisse réellement.
+
+        Le VAE FLUX.2 ne tuile que si le latent dépasse `sample_size / 8` (1024 px par défaut) :
+        jusqu'à 1024 px, `enable_tiling()` est sans effet et le décodage FP32 se fait d'un bloc
+        (~650 Mo de pic sur les GPU FP16). Un seuil à 512 px réduit ce pic d'environ 4x.
+        """
+        vae = getattr(self.pipe, "vae", None)
+        sample_min = getattr(vae, "tile_sample_min_size", None)
+        latent_min = getattr(vae, "tile_latent_min_size", None)
+        if not sample_min or not latent_min or int(sample_min) <= int(side):
+            return False
+        ratio = max(1, int(sample_min) // int(latent_min))
+        vae.tile_sample_min_size = int(side)
+        vae.tile_latent_min_size = max(1, int(side) // ratio)
+        self.emit_log(
+            f"[GPU] VAE : tuiles de décodage {side}px (au lieu de {int(sample_min)}px) "
+            f"pour limiter le pic mémoire."
+        )
+        return True
+
+    def _align_quantized_timestep_embedder(self) -> int:
+        """Aligne le calcul NF4 du `t_embedder` sur le dtype du modèle.
+
+        `BriaFibo2TimestepEmbedder` caste l'embedding de timestep vers `compute_dtype` du
+        `Linear4bit` quand ses poids ne sont pas flottants. Si ce dtype diffère de celui du
+        modèle (ex. FP32 voulu sur Pascal), BF16/FP16 + FP32 est promu en FP32 et l'attention
+        reçoit des dtypes mélangés (« query/key/value dtype »).
+        """
+        transformer = getattr(self.pipe, "transformer", None)
+        embedder = getattr(transformer, "t_embedder", None)
+        model_dtype = getattr(transformer, "dtype", None)
+        if embedder is None or model_dtype is None or not model_dtype.is_floating_point:
+            return 0
+        aligned = 0
+        for module in embedder.modules():
+            if type(module).__name__ != "Linear4bit":
+                continue
+            if getattr(module, "compute_dtype", None) not in (None, model_dtype):
+                module.compute_dtype = model_dtype
+                aligned += 1
+        if aligned:
+            self.emit_log(
+                f"[FORMAT] {aligned} couche(s) NF4 du t_embedder alignées sur {model_dtype} "
+                f"(évite la promotion FP32 des activations)."
+            )
+        return aligned
 
     def _apply_transformer_weight_format(
         self,
@@ -974,7 +1156,7 @@ class FiboTurboEngine:
                             * int(parameter.data.element_size())
                             for parameter in transformer.parameters()
                         )
-                        max_side = hardware.resolve_max_edit_side(
+                        max_side = tuning.resident_max_side or hardware.resolve_max_edit_side(
                             settings or {}, profile, legacy_spec=legacy_spec
                         )
                         activation_mb = hardware.estimate_dit_activation_mb(
@@ -1002,9 +1184,10 @@ class FiboTurboEngine:
                             activation_mb=activation_mb,
                         )
                         if placement != "resident":
-                            raise RuntimeError(
-                                "VRAM insuffisante pour un transformer NF4 résident ; "
-                                "sélectionnez FP8 stockage ou réduisez la taille de retouche."
+                            notify(
+                                "[GPU] Avertissement : marge VRAM faible pour le transformer NF4 résident "
+                                f"(libre={current_free_vram:.0f} Mo) ; en cas d'OOM, passez au format FP8 "
+                                "ou réduisez la taille de retouche."
                             )
                         transformer.to(cuda_dev)
                         self._transformer_placement_applied = "resident"
@@ -1227,27 +1410,38 @@ class FiboTurboEngine:
             cfg_settings, profile, total_vram, legacy_spec
         )
         if tuning is not None and tuning.transformer_weight_format == "nf4":
-            max_side = hardware.resolve_max_edit_side(
+            default_side = hardware.resolve_max_edit_side(
                 cfg_settings, profile, legacy_spec=legacy_spec
             )
-            placement = hardware.resolve_transformer_placement(
-                tuning.transformer_placement,
-                weight_format="nf4",
-                transformer_bytes=int(4.4 * (1024 ** 3)),
-                free_vram_mb=free_vram,
-                activation_mb=hardware.estimate_dit_activation_mb(
-                    max_side, max_side
-                ),
+            user_side = int(cfg_settings.get("max_edit_side") or 0) >= 256
+            resident_side = (
+                None
+                if tuning.transformer_placement == "stream"
+                else hardware.max_resident_side(
+                    free_vram,
+                    int(hardware.NF4_TRANSFORMER_MB * (1024 ** 2)),
+                    default_side,
+                )
             )
-            if placement != "resident":
+            # Une taille choisie par l'utilisateur est respectée : si elle ne tient pas, on bascule en FP8.
+            if resident_side is not None and user_side and resident_side != default_side:
+                resident_side = None
+            if resident_side is None:
                 tuning = replace(
                     tuning,
                     transformer_weight_format="fp8_storage",
                     transformer_placement="stream",
                 )
                 notify(
-                    "[FORMAT] NF4 trop volumineux pour la VRAM disponible ; "
-                    "repli automatique en FP8 stockage."
+                    "[FORMAT] NF4 résident trop volumineux pour la VRAM disponible "
+                    f"({free_vram:.0f} Mo libres) ; repli automatique en FP8 stockage."
+                )
+            elif resident_side < default_side:
+                tuning = replace(tuning, resident_max_side=resident_side)
+                notify(
+                    f"[FORMAT] NF4 résident : taille de retouche automatique limitée à "
+                    f"{resident_side}px (au lieu de {default_side}px) pour tenir dans "
+                    f"{free_vram:.0f} Mo de VRAM libre."
                 )
         if cfg_settings.get("low_vram_enabled") and self.device == "cuda":
             dtype = select_load_dtype(
@@ -1333,7 +1527,7 @@ class FiboTurboEngine:
             )
         elif gpu_quant_mode != "none":
             quant_config = build_bnb_quantization_config(
-                gpu_quant_mode, legacy_spec, torch
+                gpu_quant_mode, legacy_spec, torch, load_dtype=dtype
             )
             self._gpu_quantization_applied = (
                 gpu_quant_mode if quant_config is not None else "none"
@@ -1372,6 +1566,9 @@ class FiboTurboEngine:
         self._prompt_embeds_cache.clear()
         self.loaded_dtype = getattr(getattr(self.pipe, "dtype", None), "__name__", None) or dtype
         self._apply_transformer_weight_format(tuning, dtype, notify)
+        self._align_quantized_timestep_embedder()
+        if tuning is not None:
+            self._configure_vae_tile_size()
         if manager is not None:
             self._upcast_vae_for_fp16()
             manager.attach(self.pipe).apply_load_strategy()
@@ -1785,6 +1982,8 @@ class FiboTurboEngine:
                 except Exception:
                     pass
         except Exception as exc:
+            if self._is_cuda_oom(exc):
+                raise
             logger.debug("Cache prompt_embeds ignoré (%s), appel standard conservé.", exc)
 
     def _call_pipeline_adaptively(
@@ -1873,56 +2072,69 @@ class FiboTurboEngine:
 
             kwargs["callback"] = cancel_callback
 
+        def invoke_pipeline():
+            with hardware.legacy_cuda_math_context(torch, self._active_legacy_spec):
+                try:
+                    return self.pipe(**kwargs)
+                except TypeError as exc:
+                    retry_kwargs = dict(kwargs)
+                    changed = False
+                    if "prompt_embeds" in retry_kwargs and "prompt_embeds" in str(exc):
+                        retry_kwargs.pop("prompt_embeds", None)
+                        retry_kwargs.pop("prompt_embeds_mask", None)
+                        retry_kwargs.pop("text_ids", None)
+                        if "prompt" in accepted:
+                            retry_kwargs["prompt"] = prompt
+                        changed = True
+                    if (
+                        "image" in retry_kwargs
+                        and isinstance(retry_kwargs["image"], Image.Image)
+                        and "list" in str(exc).lower()
+                    ):
+                        retry_kwargs["image"] = [retry_kwargs["image"]]
+                        changed = True
+                    for opt_key in ("width", "height", "fonts"):
+                        if opt_key in retry_kwargs and opt_key in str(exc):
+                            retry_kwargs.pop(opt_key, None)
+                            changed = True
+                    if not changed:
+                        raise
+                    return self.pipe(**retry_kwargs)
+
         with torch.inference_mode():
             self._check_cancelled()
-            prompt_started_at = time.perf_counter()
-            self._try_apply_cached_prompt_embeds(
-                kwargs=kwargs,
-                accepted=accepted,
-                prompt=prompt,
-                input_image=input_image,
-                width=width,
-                height=height,
-                reference_count=max(1, min(4, int(reference_count))),
-            )
-            prompt_prepare_ms = round(
-                (time.perf_counter() - prompt_started_at) * 1000.0, 1
-            )
-            def invoke_pipeline():
-                with hardware.legacy_cuda_math_context(torch, self._active_legacy_spec):
-                    try:
-                        return self.pipe(**kwargs)
-                    except TypeError as exc:
-                        retry_kwargs = dict(kwargs)
-                        changed = False
-                        if "prompt_embeds" in retry_kwargs and "prompt_embeds" in str(exc):
-                            retry_kwargs.pop("prompt_embeds", None)
-                            retry_kwargs.pop("prompt_embeds_mask", None)
-                            retry_kwargs.pop("text_ids", None)
-                            if "prompt" in accepted:
-                                retry_kwargs["prompt"] = prompt
-                            changed = True
-                        if (
-                            "image" in retry_kwargs
-                            and isinstance(retry_kwargs["image"], Image.Image)
-                            and "list" in str(exc).lower()
-                        ):
-                            retry_kwargs["image"] = [retry_kwargs["image"]]
-                            changed = True
-                        for opt_key in ("width", "height", "fonts"):
-                            if opt_key in retry_kwargs and opt_key in str(exc):
-                                retry_kwargs.pop(opt_key, None)
-                                changed = True
-                        if not changed:
-                            raise
-                        return self.pipe(**retry_kwargs)
-
-            pipeline_started_at = time.perf_counter()
-            step_started_at = pipeline_started_at
-            if self.low_vram_manager is not None:
-                out = self.low_vram_manager.run_pipeline_call(invoke_pipeline)
-            else:
-                out = invoke_pipeline()
+            for attempt in range(2):
+                try:
+                    prompt_started_at = time.perf_counter()
+                    self._try_apply_cached_prompt_embeds(
+                        kwargs=kwargs,
+                        accepted=accepted,
+                        prompt=prompt,
+                        input_image=input_image,
+                        width=width,
+                        height=height,
+                        reference_count=max(1, min(4, int(reference_count))),
+                    )
+                    prompt_prepare_ms = round(
+                        (time.perf_counter() - prompt_started_at) * 1000.0, 1
+                    )
+                    pipeline_started_at = time.perf_counter()
+                    step_started_at = pipeline_started_at
+                    if self.low_vram_manager is not None:
+                        out = self.low_vram_manager.run_pipeline_call(invoke_pipeline)
+                    else:
+                        out = invoke_pipeline()
+                    break
+                except Exception as exc:
+                    if not self._is_cuda_oom(exc):
+                        raise
+                    if attempt == 0 and self._relax_vram_cap_after_oom(exc):
+                        step_timings_ms.clear()
+                        gc.collect()
+                        torch.cuda.empty_cache()
+                        continue
+                    self.log_oom_diagnostics(exc, "la retouche (inférence)")
+                    raise
             self._check_cancelled()
             pipeline_ms = round(
                 (time.perf_counter() - pipeline_started_at) * 1000.0, 1
@@ -2287,16 +2499,9 @@ class FiboTurboEngine:
             te_params = set()
         cache_kw = "cache" if "cache" in te_params else "past_key_values"
 
-        tuning = getattr(self, "_small_vram_tuning", None)
         legacy_spec = getattr(self, "_active_legacy_spec", None)
         qwen_streamer = getattr(te, "_lampyre_qwen_streamer", None)
-        qwen_resident_vram_mb = (
-            tuning.qwen_resident_vram_mb
-            if tuning is not None
-            else legacy_spec.qwen_resident_vram_mb
-            if legacy_spec is not None
-            else 0.0
-        )
+        qwen_resident_vram_mb = self._qwen_residency_budget_mb()
         residency_ctx = (
             qwen_streamer.temporary_vram_residency(
                 qwen_resident_vram_mb
@@ -2508,16 +2713,9 @@ class FiboTurboEngine:
             )
         cache_kw = "cache" if "cache" in te_params else "past_key_values"
 
-        tuning = getattr(self, "_small_vram_tuning", None)
         legacy_spec = getattr(self, "_active_legacy_spec", None)
         qwen_streamer = getattr(te, "_lampyre_qwen_streamer", None)
-        qwen_resident_vram_mb = (
-            tuning.qwen_resident_vram_mb
-            if tuning is not None
-            else legacy_spec.qwen_resident_vram_mb
-            if legacy_spec is not None
-            else 0.0
-        )
+        qwen_resident_vram_mb = self._qwen_residency_budget_mb()
         residency_ctx = (
             qwen_streamer.temporary_vram_residency(
                 qwen_resident_vram_mb

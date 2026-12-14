@@ -59,6 +59,7 @@ class SmallVRAMTuning:
     transformer_weight_format: str
     transformer_placement: str
     text_encoder_image_size: int
+    resident_max_side: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -249,20 +250,55 @@ def resolve_transformer_pin_mode(
     return "prepin" if transformer_bytes <= pin_budget_bytes else "partial"
 
 
+RESIDENT_ACTIVATION_BASE_MB = 800.0
+RESIDENT_ACTIVATION_MB_PER_PIXEL = 0.0006
+RESIDENT_FRAGMENTATION_MB = 1300.0
+DIT_MB_PER_TOKEN = 0.04
+NF4_TRANSFORMER_MB = 4150.0
+
+
 def estimate_dit_activation_mb(
     width: int,
     height: int,
     reference_count: int = 1,
-    *,
-    multiplier: float = 14.0,
 ) -> float:
-    spatial_tokens = (max(16, int(width)) // 16) * (
-        max(16, int(height)) // 16
+    """Pic de VRAM hors poids du transformer pour une retouche (NF4 résident, VAE tuilé 512 px).
+
+    Ajusté sur deux mesures réelles : 768 px -> 1110 Mo, 1024 px -> 1359 Mo (marge de ~5 %).
+    Chaque image de référence supplémentaire ajoute des tokens au DiT.
+    """
+    pixels = max(256, int(width)) * max(256, int(height))
+    spatial_tokens = (max(16, int(width)) // 16) * (max(16, int(height)) // 16)
+    extra_reference_tokens = spatial_tokens * max(0, int(reference_count) - 1)
+    return round(
+        RESIDENT_ACTIVATION_BASE_MB
+        + pixels * RESIDENT_ACTIVATION_MB_PER_PIXEL
+        + extra_reference_tokens * DIT_MB_PER_TOKEN,
+        1,
     )
-    reference_tokens = spatial_tokens * max(1, int(reference_count))
-    total_tokens = reference_tokens + 512
-    bytes_per_token = 3584 * 2 * float(multiplier)
-    return round(total_tokens * bytes_per_token / MIB, 1)
+
+
+def max_resident_side(
+    free_vram_mb: float,
+    transformer_bytes: int,
+    default_side: int,
+    *,
+    min_side: int = 640,
+    reference_count: int = 1,
+    margin_mb: float = RESIDENT_FRAGMENTATION_MB,
+) -> int | None:
+    """Plus grand côté de retouche (multiple de 64) compatible avec un transformer résident."""
+    side = (int(default_side) // 64) * 64
+    while side >= int(min_side):
+        required = (
+            transformer_bytes / MIB
+            + estimate_dit_activation_mb(side, side, reference_count)
+            + float(margin_mb)
+        )
+        if float(free_vram_mb) >= required:
+            return side
+        side -= 64
+    return None
 
 
 def cuda_float8_storage_supported(
@@ -292,7 +328,7 @@ def resolve_transformer_placement(
     transformer_bytes: int,
     free_vram_mb: float,
     activation_mb: float,
-    margin_mb: float = 600.0,
+    margin_mb: float = RESIDENT_FRAGMENTATION_MB,
 ) -> str:
     mode = str(requested or "auto").strip().lower()
     if mode == "stream" or weight_format != "nf4":
@@ -314,6 +350,127 @@ def vram_before_transformer_mb(
     if not already_resident:
         return float(free_vram_mb)
     return float(free_vram_mb) + max(0, int(transformer_bytes)) / MIB
+
+
+def resolve_vram_fraction(
+    total_mb: float,
+    free_mb: float,
+    reserved_mb: float,
+    *,
+    ratio: float,
+    max_mb: float | None,
+    frac_cap: float,
+    floor: float = 0.35,
+    headroom_mb: float = 768.0,
+) -> tuple[float, float]:
+    """Calcule le plafond de l'allocateur CUDA : (cap_mb, fraction).
+
+    La VRAM libre ne contient pas ce que ce processus détient déjà (poids NF4
+    résidents, cache de l'allocateur). Le budget est donc libre + réservé, et le
+    plafond ne descend jamais sous le réservé + une marge de travail : sinon
+    toute nouvelle allocation échoue alors que le GPU a encore de la VRAM libre.
+    """
+    total = max(1.0, float(total_mb))
+    reserved = max(0.0, float(reserved_mb))
+    budget = max(0.0, float(free_mb)) + reserved
+    cap_mb = budget * float(ratio)
+    if max_mb is not None:
+        cap_mb = min(cap_mb, float(max_mb))
+    cap_mb = max(cap_mb, reserved + float(headroom_mb))
+    cap_mb = min(cap_mb, total * float(frac_cap))
+    fraction = max(float(floor), min(float(frac_cap), cap_mb / total))
+    return round(cap_mb, 1), fraction
+
+
+def cuda_memory_snapshot(torch_module: Any) -> dict[str, float]:
+    """Instantané mémoire du GPU 0 en Mo (vide si CUDA indisponible)."""
+    if not torch_module.cuda.is_available():
+        return {}
+    snapshot: dict[str, float] = {}
+    try:
+        free_bytes, total_bytes = torch_module.cuda.mem_get_info()
+        snapshot["total_mb"] = round(total_bytes / MIB, 1)
+        snapshot["free_mb"] = round(free_bytes / MIB, 1)
+        snapshot["allocated_mb"] = round(torch_module.cuda.memory_allocated(0) / MIB, 1)
+        snapshot["reserved_mb"] = round(torch_module.cuda.memory_reserved(0) / MIB, 1)
+        snapshot["peak_mb"] = round(torch_module.cuda.max_memory_allocated(0) / MIB, 1)
+    except Exception as exc:
+        logger.debug("Instantané mémoire CUDA incomplet: %s", exc)
+    return snapshot
+
+
+_ALLOC_REQUEST_PATTERN = re.compile(
+    r"tried to allocate\s+([\d.]+)\s*(kib|mib|gib)", re.IGNORECASE
+)
+_ALLOWED_PATTERN = re.compile(r"([\d.]+)\s*(kib|mib|gib)\s+allowed", re.IGNORECASE)
+_UNIT_TO_MB = {"kib": 1 / 1024, "mib": 1.0, "gib": 1024.0}
+
+
+def _parse_size_mb(pattern: re.Pattern[str], message: str) -> float | None:
+    match = pattern.search(message or "")
+    if match is None:
+        return None
+    try:
+        return float(match.group(1)) * _UNIT_TO_MB[match.group(2).lower()]
+    except (ValueError, KeyError):
+        return None
+
+
+def parse_oom_request_mb(message: str) -> float | None:
+    return _parse_size_mb(_ALLOC_REQUEST_PATTERN, message)
+
+
+def parse_oom_allowed_mb(message: str) -> float | None:
+    return _parse_size_mb(_ALLOWED_PATTERN, message)
+
+
+def is_cap_induced_oom(message: str, snapshot: dict[str, float]) -> bool:
+    """Vrai si l'allocation échoue à cause du plafond PyTorch et non de la VRAM physique."""
+    request_mb = parse_oom_request_mb(message)
+    allowed_mb = parse_oom_allowed_mb(message)
+    free_mb = snapshot.get("free_mb")
+    if request_mb is None or allowed_mb is None or free_mb is None:
+        return False
+    return free_mb >= request_mb
+
+
+def diagnose_oom(
+    message: str,
+    snapshot: dict[str, float],
+    cap_mb: float | None,
+) -> list[str]:
+    """Explique la cause probable d'un OOM CUDA à partir des mesures disponibles."""
+    hints: list[str] = []
+    request_mb = parse_oom_request_mb(message)
+    allowed_mb = parse_oom_allowed_mb(message)
+    free_mb = snapshot.get("free_mb")
+    allocated_mb = snapshot.get("allocated_mb", 0.0)
+    reserved_mb = snapshot.get("reserved_mb", 0.0)
+    if is_cap_induced_oom(message, snapshot):
+        hints.append(
+            f"Plafond de l'allocateur atteint ({allowed_mb:.0f} Mo autorisés, "
+            f"{allocated_mb:.0f} Mo déjà alloués) alors que {free_mb:.0f} Mo restent "
+            f"libres sur le GPU : le plafond est mal dimensionné, pas la VRAM."
+        )
+    elif request_mb is not None and free_mb is not None and request_mb > free_mb:
+        hints.append(
+            f"VRAM physique insuffisante : {request_mb:.0f} Mo demandés pour "
+            f"{free_mb:.0f} Mo libres. Réduisez la taille max de retouche, passez au "
+            f"format FP8 ou fermez les applications qui utilisent le GPU."
+        )
+    if reserved_mb - allocated_mb > max(512.0, 0.15 * reserved_mb):
+        hints.append(
+            f"Fragmentation probable : {reserved_mb - allocated_mb:.0f} Mo réservés "
+            f"mais inutilisés (expandable_segments n'est pas pris en charge sous Windows)."
+        )
+    if cap_mb is not None and allocated_mb > cap_mb:
+        hints.append(
+            f"Mémoire allouée ({allocated_mb:.0f} Mo) supérieure au plafond configuré "
+            f"({cap_mb:.0f} Mo)."
+        )
+    if not hints:
+        hints.append("Cause non déterminée : consultez les mesures VRAM ci-dessus.")
+    return hints
 
 
 def detect_legacy_gtx_tier(
