@@ -474,15 +474,19 @@ class FiboTurboEngine:
             self.low_vram_manager.close()
             self.low_vram_manager = None
         self._remove_custom_hooks()
+        had_resident_model = False
         if getattr(self, "molmo_model", None) is not None:
             self.molmo_model = None
             self.molmo_processor = None
             self.molmo_model_id = None
+            had_resident_model = True
         if self.pipe is not None:
             self.pipe = None
             self.loaded_dtype = None
             self.offload_mode = "none"
             self._loaded_low_vram_signature = None
+            had_resident_model = True
+        if had_resident_model:
             self.flush_vram("déchargement modèle")
 
     def resolve_token(self, explicit_token: str = "") -> str | None:

@@ -902,84 +902,139 @@ def upscale_image(
         **normalize_settings(settings or {}),
     }
 
-    # Release Fibo2 before loading Kandinsky ImageSR so both models never compete for VRAM.
-    if engine.pipe is not None:
-        engine.emit_log(
-            "[SR VRAM] Déchargement temporaire de FIBO 2.0 pour libérer la VRAM avant l'agrandissement..."
-        )
-        engine.unload_model()
+    fibo_was_loaded = engine.pipe is not None
+    molmo_model_id = getattr(engine, "molmo_model_id", None)
+    molmo_was_loaded = getattr(engine, "molmo_model", None) is not None
+    primary_error = None
 
-    engine.load_sr_model(settings=cfg_settings, progress_callback=progress_callback)
-    engine._check_cancelled()
-
-    png_metadata = {
-        key: image.info[key]
-        for key in ("icc_profile", "exif", "dpi")
-        if key in image.info
-    }
-    alpha_channel = image.getchannel("A") if "A" in image.getbands() else None
-    rgb_image = image.convert("RGB")
-
-    if engine.device == "cuda" and torch.cuda.is_available():
-        try:
-            torch.cuda.reset_peak_memory_stats()
-        except Exception:
-            pass
-
-    def on_tile_progress(tile_index: int, total_tiles: int):
-        msg = (
-            f"[SR] Agrandissement ×{factor} ({orig_w}×{orig_h} → {target_w}×{target_h} px) "
-            f"— tuile {tile_index}/{total_tiles}..."
-        )
-        engine.emit_log(msg)
-        if progress_callback:
-            progress_callback(msg)
-
-    def run_call():
-        return engine.sr_pipe(
-            rgb_image,
-            upscale_factor=factor,
-            cancel_check=engine._check_cancelled,
-            progress_callback=on_tile_progress,
-        )
-
-    if engine.sr_low_vram_manager is not None:
-        result = engine.sr_low_vram_manager.run_pipeline_call(run_call)
-    else:
-        result = run_call()
-
-    engine._check_cancelled()
-    out_img = result.images[0]
-
-    if alpha_channel is not None:
-        resized_alpha = alpha_channel.resize(
-            out_img.size, Image.Resampling.BICUBIC
-        )
-        out_img = out_img.convert("RGBA")
-        out_img.putalpha(resized_alpha)
-
-    for key, val in png_metadata.items():
-        out_img.info[key] = val
-
-    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-    engine.last_inference_ms = elapsed_ms
-    engine.last_edit_region = (
-        f"Agrandissement ×{factor} ({orig_w}×{orig_h} → {out_img.size[0]}×{out_img.size[1]} px)"
-    )
-    if engine.device == "cuda" and torch.cuda.is_available():
-        try:
-            engine.last_peak_vram_mb = round(
-                torch.cuda.max_memory_allocated(0) / (1024 ** 2), 1
+    try:
+        if fibo_was_loaded or molmo_was_loaded:
+            engine.emit_log(
+                "[SR VRAM] Déchargement temporaire des modèles actifs avant l'agrandissement..."
             )
-        except Exception:
-            pass
+            engine.unload_model()
 
-    engine.flush_vram("après agrandissement Kandinsky ImageSR")
-    if cfg_settings.get("auto_unload_idle"):
-        engine.unload_sr_model()
+        engine.load_sr_model(settings=cfg_settings, progress_callback=progress_callback)
+        engine._check_cancelled()
 
-    engine.emit_log(
-        f"[SR OK] Image agrandie ×{factor} en {elapsed_ms / 1000.0:.2f}s "
-        f"({out_img.size[0]}×{out_img.size[1]} px)."
-    )
-    return out_img
+        png_metadata = {
+            key: image.info[key]
+            for key in ("icc_profile", "exif", "dpi")
+            if key in image.info
+        }
+        alpha_channel = image.getchannel("A") if "A" in image.getbands() else None
+        rgb_image = image.convert("RGB")
+
+        if engine.device == "cuda" and torch.cuda.is_available():
+            try:
+                torch.cuda.reset_peak_memory_stats()
+            except Exception:
+                pass
+
+        def on_tile_progress(tile_index: int, total_tiles: int):
+            msg = (
+                f"[SR] Agrandissement ×{factor} "
+                f"({orig_w}×{orig_h} → {target_w}×{target_h} px) "
+                f"— tuile {tile_index}/{total_tiles}..."
+            )
+            engine.emit_log(msg)
+            if progress_callback:
+                progress_callback(msg)
+
+        def run_call():
+            return engine.sr_pipe(
+                rgb_image,
+                upscale_factor=factor,
+                cancel_check=engine._check_cancelled,
+                progress_callback=on_tile_progress,
+            )
+
+        if engine.sr_low_vram_manager is not None:
+            result = engine.sr_low_vram_manager.run_pipeline_call(run_call)
+        else:
+            result = run_call()
+
+        engine._check_cancelled()
+        out_img = result.images[0]
+
+        if alpha_channel is not None:
+            resized_alpha = alpha_channel.resize(
+                out_img.size, Image.Resampling.BICUBIC
+            )
+            out_img = out_img.convert("RGBA")
+            out_img.putalpha(resized_alpha)
+
+        for key, val in png_metadata.items():
+            out_img.info[key] = val
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        engine.last_inference_ms = elapsed_ms
+        engine.last_edit_region = (
+            f"Agrandissement ×{factor} "
+            f"({orig_w}×{orig_h} → {out_img.size[0]}×{out_img.size[1]} px)"
+        )
+        if engine.device == "cuda" and torch.cuda.is_available():
+            try:
+                engine.last_peak_vram_mb = round(
+                    torch.cuda.max_memory_allocated(0) / (1024 ** 2), 1
+                )
+            except Exception:
+                pass
+
+        engine.flush_vram("après agrandissement Kandinsky ImageSR")
+        engine.emit_log(
+            f"[SR OK] Image agrandie ×{factor} en {elapsed_ms / 1000.0:.2f}s "
+            f"({out_img.size[0]}×{out_img.size[1]} px)."
+        )
+        return out_img
+    except BaseException as exc:
+        primary_error = exc
+        raise
+    finally:
+        cleanup_errors = []
+        try:
+            engine.unload_sr_model()
+        except Exception as exc:
+            cleanup_errors.append(exc)
+            engine.emit_log(
+                f"[SR ERREUR] Échec du déchargement de Kandinsky ImageSR : {exc}"
+            )
+
+        if fibo_was_loaded:
+            try:
+                engine.emit_log(
+                    "[SR VRAM] Restauration de FIBO 2.0 après l'agrandissement..."
+                )
+                engine.load_model(
+                    settings=cfg_settings,
+                    progress_callback=progress_callback,
+                )
+            except Exception as exc:
+                cleanup_errors.append(exc)
+                engine.emit_log(f"[SR ERREUR] Échec de la restauration de FIBO 2.0 : {exc}")
+
+        if molmo_was_loaded and molmo_model_id:
+            try:
+                molmo_choice = (
+                    "molmo2-8b" if molmo_model_id.endswith("Molmo2-8B") else "molmo2-4b"
+                )
+                engine.emit_log(
+                    f"[SR VRAM] Restauration de {molmo_model_id} après l'agrandissement..."
+                )
+                engine._load_molmo_encoder(molmo_choice)
+            except Exception as exc:
+                cleanup_errors.append(exc)
+                engine.emit_log(f"[SR ERREUR] Échec de la restauration de Molmo2 : {exc}")
+
+        if cleanup_errors:
+            detail = "; ".join(
+                f"{type(error).__name__}: {error}" for error in cleanup_errors
+            )
+            if primary_error is not None:
+                raise RuntimeError(
+                    f"L'agrandissement a échoué ({primary_error}) et la restauration "
+                    f"de la mémoire a également échoué : {detail}"
+                ) from primary_error
+            raise RuntimeError(
+                f"Agrandissement terminé, mais restauration des modèles impossible : {detail}"
+            ) from cleanup_errors[0]

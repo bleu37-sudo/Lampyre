@@ -144,8 +144,7 @@ class UpscalingTests(unittest.TestCase):
             pipe(src, upscale_factor=2, cancel_check=cancel_now)
 
     def test_upscale_image_validates_scale_and_handoffs_vram_from_fibo2(self):
-        unloaded_fibo = []
-        unloaded_sr = []
+        calls = []
 
         def fake_sr_pipe(rgb_img, upscale_factor, cancel_check=None, progress_callback=None):
             if progress_callback:
@@ -165,9 +164,12 @@ class UpscalingTests(unittest.TestCase):
             last_peak_vram_mb=None,
             emit_log=MagicMock(),
             _check_cancelled=MagicMock(),
-            unload_model=lambda: unloaded_fibo.append(True),
-            unload_sr_model=lambda: unloaded_sr.append(True),
+            molmo_model=None,
+            molmo_model_id=None,
+            unload_model=lambda: calls.append("unload-fibo"),
+            unload_sr_model=lambda: calls.append("unload-sr"),
             load_sr_model=MagicMock(),
+            load_model=lambda **kwargs: calls.append(("load-fibo", kwargs)),
             flush_vram=MagicMock(),
         )
 
@@ -181,13 +183,49 @@ class UpscalingTests(unittest.TestCase):
             engine,
             rgba,
             scale_factor=2,
-            settings={"auto_unload_idle": True},
+            settings={"auto_unload_idle": False},
         )
         self.assertEqual(out.size, (24, 20))
         self.assertEqual(out.mode, "RGBA")
         self.assertEqual(out.info.get("dpi"), (300, 300))
-        self.assertEqual(len(unloaded_fibo), 1)
-        self.assertEqual(len(unloaded_sr), 1)
+        self.assertEqual(calls[0:2], ["unload-fibo", "unload-sr"])
+        self.assertEqual(calls[2][0], "load-fibo")
+        self.assertEqual(calls[2][1]["settings"]["auto_unload_idle"], False)
+
+    def test_upscale_restores_fibo_even_when_image_sr_fails(self):
+        calls = []
+        engine = SimpleNamespace(
+            pipe=object(),
+            sr_pipe=None,
+            sr_low_vram_manager=None,
+            device="cpu",
+            molmo_model=None,
+            molmo_model_id=None,
+            emit_log=MagicMock(),
+            _check_cancelled=MagicMock(),
+            unload_model=lambda: calls.append("unload-fibo"),
+            unload_sr_model=lambda: calls.append("unload-sr"),
+            load_model=lambda **kwargs: calls.append("load-fibo"),
+            flush_vram=MagicMock(),
+        )
+
+        def fail_loading(**_kwargs):
+            calls.append("load-sr")
+            raise RuntimeError("échec ImageSR")
+
+        engine.load_sr_model = fail_loading
+
+        with self.assertRaisesRegex(RuntimeError, "échec ImageSR"):
+            upscaling.upscale_image(
+                engine,
+                Image.new("RGB", (12, 10)),
+                scale_factor=2,
+            )
+
+        self.assertEqual(
+            calls,
+            ["unload-fibo", "load-sr", "unload-sr", "load-fibo"],
+        )
 
     def test_apply_sr_memory_optimizations_uses_group_offload_like_fibo2(self):
         pipe = upscaling.KandinskyImageSRPipeline(
