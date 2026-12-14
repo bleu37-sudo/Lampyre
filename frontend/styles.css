@@ -36,7 +36,7 @@
 
     .mask-toolbar {
       position: absolute;
-      left: 14px;
+      left: 0;
       bottom: 14px;
       z-index: 26;
       display: flex;
@@ -280,14 +280,25 @@
       justify-content: flex-start;
     }
     .workspace.zoomed .canvas-stage { margin: auto; }
-    #maskCanvas { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0.65; cursor: none; }
+    #progressCanvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      z-index: 2;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.16s ease;
+    }
+    #progressCanvas.active { opacity: 1; }
+    #maskCanvas { position: absolute; inset: 0; z-index: 4; width: 100%; height: 100%; opacity: 0.65; cursor: none; }
     #maskCanvas.compare-mode { cursor: default; }
     #maskCanvas.lasso-mode { cursor: crosshair; }
     #maskCanvas.rectangle-mode { cursor: crosshair; }
     .selection-rectangle {
       display: none;
       position: absolute;
-      z-index: 3;
+      z-index: 5;
       border: 1px dashed #fff;
       background: rgba(255, 59, 48, 0.2);
       box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45);
@@ -489,6 +500,9 @@
     }
     #processingOverlay.active { display: flex; }
     #processingOverlay.dragging { user-select: none; }
+    #processingOverlay.mask-choice-active {
+      width: min(900px, calc(100vw - 36px));
+    }
     .proc-card {
       background: rgba(24, 26, 32, 0.74);
       border: 1px solid rgba(156, 163, 175, 0.3);
@@ -540,6 +554,32 @@
       padding: 4px 12px;
       border-radius: 999px;
     }
+    .proc-tile-progress {
+      width: 100%;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .proc-tile-progress[hidden] { display: none; }
+    .proc-tile-progress-label {
+      color: #dbeafe;
+      font-size: 0.78rem;
+      font-weight: 600;
+    }
+    .proc-tile-progress-track {
+      height: 6px;
+      overflow: hidden;
+      border-radius: 999px;
+      background: rgba(9, 10, 13, 0.72);
+      border: 1px solid rgba(156, 163, 175, 0.3);
+    }
+    .proc-tile-progress-fill {
+      width: 0;
+      height: 100%;
+      border-radius: inherit;
+      background: linear-gradient(90deg, #6366f1, #22d3ee, #34d399);
+      transition: width 0.25s ease;
+    }
     .proc-hint { color: var(--muted); font-size: 0.84rem; margin: 0; }
     .proc-log {
       width: 100%;
@@ -555,6 +595,54 @@
       text-align: left;
       white-space: pre-wrap;
       line-height: 1.4;
+    }
+    .vhr-mask-choices {
+      width: 100%;
+      text-align: left;
+    }
+    .vhr-mask-choices[hidden] { display: none; }
+    .vhr-mask-choices > p {
+      margin: 2px 0 8px;
+      color: #dbeafe;
+      font-size: 0.82rem;
+    }
+    .vhr-mask-choice-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .vhr-mask-choice {
+      display: flex;
+      min-width: 0;
+      flex-direction: column;
+      gap: 6px;
+      padding: 7px;
+      border: 1px solid rgba(148, 163, 184, 0.38);
+      border-radius: 10px;
+      background: rgba(9, 10, 13, 0.7);
+      color: #e5e7eb;
+    }
+    .vhr-mask-choice.recommended {
+      border-color: #22d3ee;
+      box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.3);
+    }
+    .vhr-mask-choice img {
+      width: 100%;
+      aspect-ratio: 4 / 3;
+      object-fit: contain;
+      border-radius: 6px;
+      background: #08090d;
+    }
+    .vhr-mask-choice strong {
+      font-size: 0.8rem;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .vhr-mask-choice small { color: var(--muted); font-size: 0.7rem; }
+    .vhr-mask-choice button { width: 100%; }
+    @media (max-width: 700px) {
+      .vhr-mask-choice-grid { grid-template-columns: 1fr; max-height: 52vh; overflow-y: auto; }
+      .vhr-mask-choice img { aspect-ratio: 16 / 9; }
     }
 
     .export-group {
@@ -938,6 +1026,25 @@
       gap: 6px;
       min-width: 0;
     }
+    .prompt-header-actions {
+      display: none;
+    }
+    .prompt-editor-shell.expanded .prompt-header-actions {
+      display: flex;
+      align-items: center;
+      flex: 0 0 auto;
+      gap: 6px;
+    }
+    .prompt-header-actions select {
+      max-width: 150px;
+      height: 30px;
+      padding: 4px 8px;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      background: var(--surface-2);
+      color: var(--text);
+      font-size: 0.76rem;
+    }
     .prompt-editor-shell.expanded .prompt-editor-tools button,
     .prompt-editor-shell.expanded .prompt-collapse-button {
       padding: 5px 9px;
@@ -1129,7 +1236,7 @@
       header { height: auto; min-height: 58px; padding: 8px 12px; flex-wrap: wrap; }
       .telemetry-strip { order: 3; width: 100%; }
       .header-actions { gap: 5px; flex-wrap: wrap; justify-content: flex-end; }
-      .mask-toolbar { left: 8px; bottom: 8px; padding: 6px; gap: 5px; }
+      .mask-toolbar { left: 0; bottom: 8px; padding: 6px; gap: 5px; }
       .mask-tools-row { flex-wrap: wrap; }
       .mask-toolbar .tool-group { padding: 3px 6px; gap: 5px; }
       .mask-toolbar .tool-group input[type="range"] { width: 64px; }
@@ -1144,6 +1251,14 @@
       .prompt-editor-shell.expanded .prompt-editor-header {
         align-items: flex-start;
         flex-wrap: wrap;
+      }
+      .prompt-editor-shell.expanded .prompt-header-actions {
+        order: 3;
+        width: 100%;
+      }
+      .prompt-header-actions select {
+        max-width: none;
+        flex: 1 1 120px;
       }
       .prompt-editor-shell.expanded .prompt-collapse-button {
         margin-left: auto;

@@ -13,6 +13,13 @@ class ChangeMasks:
     stats: dict[str, Any]
 
 
+@dataclass(frozen=True)
+class ChangeMaskProposal:
+    id: str
+    label: str
+    masks: ChangeMasks
+
+
 def _sample_colour_offset(
     reference: Image.Image,
     edited: Image.Image,
@@ -105,6 +112,316 @@ def _extend_connected_fringe(
     return out, added
 
 
+def _local_peak_support(mask_bool: np.ndarray, radius: int = 1) -> np.ndarray:
+    height, width = mask_bool.shape
+    side = 2 * radius + 1
+    padded = np.pad(
+        mask_bool.astype(np.int32),
+        ((radius + 1, radius), (radius + 1, radius)),
+        mode="constant",
+    )
+    integral = np.pad(np.cumsum(np.cumsum(padded, axis=0), axis=1), ((1, 0), (1, 0)))
+    sums = (
+        integral[side:side + height, side:side + width]
+        - integral[side:side + height, :width]
+        - integral[:height, side:side + width]
+        + integral[:height, :width]
+    )
+    return sums >= max(2, side)
+
+
+def _component_filter(
+    mask_bool: np.ndarray,
+    minimum_area: int,
+    *,
+    minimum_fill_ratio: float = 0.0,
+) -> np.ndarray:
+    height, width = mask_bool.shape
+    visited = np.zeros_like(mask_bool, dtype=bool)
+    kept = np.zeros_like(mask_bool, dtype=bool)
+    for start_y, start_x in zip(*np.nonzero(mask_bool)):
+        if visited[start_y, start_x]:
+            continue
+        stack = [(int(start_y), int(start_x))]
+        component = []
+        visited[start_y, start_x] = True
+        while stack:
+            y, x = stack.pop()
+            component.append((y, x))
+            for ny, nx in (
+                (y - 1, x - 1), (y - 1, x), (y - 1, x + 1),
+                (y, x - 1), (y, x + 1),
+                (y + 1, x - 1), (y + 1, x), (y + 1, x + 1),
+            ):
+                if (
+                    0 <= ny < height
+                    and 0 <= nx < width
+                    and mask_bool[ny, nx]
+                    and not visited[ny, nx]
+                ):
+                    visited[ny, nx] = True
+                    stack.append((ny, nx))
+        if len(component) >= minimum_area:
+            ys, xs = zip(*component)
+            bbox_area = (
+                (max(ys) - min(ys) + 1)
+                * (max(xs) - min(xs) + 1)
+            )
+            if len(component) / max(1, bbox_area) < minimum_fill_ratio:
+                continue
+            kept[np.asarray(ys), np.asarray(xs)] = True
+    return kept
+
+
+def _clean_adaptive_components(
+    score: np.ndarray,
+    threshold: float,
+    *,
+    minimum_area: int,
+    bridge_radius: int,
+) -> np.ndarray:
+    candidate = score >= threshold
+    if not candidate.any():
+        return candidate
+    support = _dilate_binary(candidate, max(0, int(bridge_radius)))
+    support = _component_filter(
+        support,
+        max(2, int(minimum_area)),
+        minimum_fill_ratio=0.012,
+    )
+    cleaned = candidate & _dilate_binary(support, 1)
+    return cleaned & _local_peak_support(cleaned, radius=1)
+
+
+def _select_salient_components(
+    mask_bool: np.ndarray,
+    score: np.ndarray,
+    *,
+    maximum_components: int,
+    minimum_relative_mass: float,
+    target_cumulative_mass: float,
+) -> np.ndarray:
+    height, width = mask_bool.shape
+    visited = np.zeros_like(mask_bool, dtype=bool)
+    components: list[tuple[float, list[tuple[int, int]]]] = []
+    for start_y, start_x in zip(*np.nonzero(mask_bool)):
+        if visited[start_y, start_x]:
+            continue
+        stack = [(int(start_y), int(start_x))]
+        pixels = []
+        visited[start_y, start_x] = True
+        while stack:
+            y, x = stack.pop()
+            pixels.append((y, x))
+            for ny, nx in (
+                (y - 1, x - 1), (y - 1, x), (y - 1, x + 1),
+                (y, x - 1), (y, x + 1),
+                (y + 1, x - 1), (y + 1, x), (y + 1, x + 1),
+            ):
+                if (
+                    0 <= ny < height
+                    and 0 <= nx < width
+                    and mask_bool[ny, nx]
+                    and not visited[ny, nx]
+                ):
+                    visited[ny, nx] = True
+                    stack.append((ny, nx))
+        if pixels:
+            ys, xs = zip(*pixels)
+            mass = float(score[np.asarray(ys), np.asarray(xs)].sum())
+            components.append((mass, pixels))
+
+    if not components:
+        return mask_bool
+    components.sort(key=lambda item: item[0], reverse=True)
+    largest_mass = components[0][0]
+    total_mass = sum(mass for mass, _ in components)
+    selected_mass = 0.0
+    selected: list[tuple[int, int]] = []
+    for mass, pixels in components[:maximum_components]:
+        if mass < largest_mass * minimum_relative_mass:
+            break
+        selected.extend(pixels)
+        selected_mass += mass
+        if selected_mass >= total_mass * target_cumulative_mass:
+            break
+    result = np.zeros_like(mask_bool, dtype=bool)
+    if selected:
+        ys, xs = zip(*selected)
+        result[np.asarray(ys), np.asarray(xs)] = True
+    return result
+
+
+def _build_masks_from_raw(
+    raw_bool: np.ndarray,
+    size: tuple[int, int],
+    *,
+    dilation_px: int,
+    feather_px: int,
+    stats: dict[str, Any],
+) -> ChangeMasks:
+    raw = Image.fromarray(raw_bool.astype(np.uint8) * 255, mode="L")
+    selection = _dilate_mask_image(raw, max(0, int(dilation_px)))
+    if feather_px > 0:
+        alpha_source = _dilate_mask_image(selection, max(0, int(feather_px)))
+        alpha = alpha_source.filter(
+            ImageFilter.GaussianBlur(radius=max(1.0, feather_px * 0.6))
+        )
+    else:
+        alpha = selection
+    total_pixels = max(1, size[0] * size[1])
+    return ChangeMasks(
+        selection=selection,
+        alpha=alpha,
+        raw=raw,
+        stats={
+            **stats,
+            "changed_pixels": int(raw_bool.sum()),
+            "raw_coverage": int(raw_bool.sum()) / float(total_pixels),
+            "selection_bbox": selection.getbbox(),
+            "alpha_bbox": alpha.getbbox(),
+            "dilation_px": max(0, int(dilation_px)),
+            "feather_px": max(0, int(feather_px)),
+        },
+    )
+
+
+def compute_change_mask_proposals(
+    source: Image.Image,
+    edited: Image.Image,
+    *,
+    diff_threshold: float,
+    dilation_px: int,
+    feather_px: int,
+    selection_limit: Image.Image | None = None,
+) -> list[ChangeMaskProposal]:
+    if source.size != edited.size:
+        raise ValueError(
+            f"Dimensions de comparaison incohérentes: {source.size} != {edited.size}."
+        )
+    source_rgb = source.convert("RGB")
+    edited_rgb = edited.convert("RGB")
+    source_array = np.asarray(source_rgb, dtype=np.float32)
+    edited_array = np.asarray(edited_rgb, dtype=np.float32)
+    channel_offset = np.median(
+        edited_array - source_array, axis=(0, 1)
+    ).astype(np.float32)
+    channel_offset = np.clip(channel_offset, -8.0, 8.0)
+    residual = edited_array - source_array - channel_offset[None, None, :]
+    colour_strength = np.max(np.abs(residual), axis=2)
+
+    source_luma = source_rgb.convert("L")
+    edited_luma = edited_rgb.convert("L")
+    source_low = np.asarray(
+        source_luma.filter(ImageFilter.GaussianBlur(radius=1.5)),
+        dtype=np.float32,
+    )
+    edited_low = np.asarray(
+        edited_luma.filter(ImageFilter.GaussianBlur(radius=1.5)),
+        dtype=np.float32,
+    )
+    coarse_strength = np.abs(
+        (edited_low - source_low)
+        - float(np.median(edited_low - source_low))
+    )
+    source_high = np.asarray(source_luma, dtype=np.float32) - source_low
+    edited_high = np.asarray(edited_luma, dtype=np.float32) - edited_low
+    structure_strength = np.abs(edited_high - source_high)
+    score = (
+        colour_strength * 0.55
+        + coarse_strength * 0.75
+        + structure_strength * 0.7
+    )
+    if selection_limit is not None:
+        if selection_limit.size != source.size:
+            raise ValueError("Le masque de sélection doit avoir les dimensions comparées.")
+        allowed = np.asarray(selection_limit.convert("L"), dtype=np.uint8) > 127
+        score = np.where(allowed, score, 0.0)
+
+    noise_sample = score[score > 0]
+    noise_median = float(np.median(noise_sample)) if noise_sample.size else 0.0
+    noise_mad = (
+        float(np.median(np.abs(noise_sample - noise_median)))
+        if noise_sample.size
+        else 0.0
+    )
+    base_threshold = max(1.0, min(255.0, float(diff_threshold)))
+    image_pixels = max(1, source.width * source.height)
+    adaptive_area = max(8, int(round(image_pixels * 0.00008)))
+    scale_radius = max(1, int(round(min(source.size) / 384.0)))
+    profiles = (
+        ("precise", "Précis", 1.0, 4.5, 92.0, 1.20, 1, 4, 0.16, 0.82),
+        ("balanced", "Équilibré", 0.7, 2.8, 86.0, 0.70, 2, 8, 0.07, 0.90),
+        ("context", "Avec contexte", 0.15, 0.8, 76.0, 0.35, 3, 0, 0.0, 1.0),
+    )
+    proposals = []
+    for (
+        proposal_id,
+        label,
+        threshold_ratio,
+        mad_ratio,
+        percentile,
+        area_ratio,
+        bridge_scale,
+        maximum_components,
+        minimum_relative_mass,
+        target_cumulative_mass,
+    ) in profiles:
+        percentile_threshold = (
+            float(np.percentile(noise_sample, percentile))
+            if noise_sample.size
+            else 0.0
+        )
+        threshold = max(
+            base_threshold * threshold_ratio,
+            noise_median + noise_mad * mad_ratio,
+            percentile_threshold,
+        )
+        minimum_area = max(6, int(round(adaptive_area * area_ratio)))
+        raw_bool = _clean_adaptive_components(
+            score,
+            threshold,
+            minimum_area=minimum_area,
+            bridge_radius=max(1, scale_radius + bridge_scale - 1),
+        )
+        if selection_limit is not None:
+            raw_bool &= allowed
+        if maximum_components > 0:
+            raw_bool = _select_salient_components(
+                raw_bool,
+                score,
+                maximum_components=maximum_components,
+                minimum_relative_mass=minimum_relative_mass,
+                target_cumulative_mass=target_cumulative_mass,
+            )
+        masks = _build_masks_from_raw(
+            raw_bool,
+            source.size,
+            dilation_px=dilation_px,
+            feather_px=feather_px,
+            stats={
+                "method": "multiscale_structural",
+                "proposal": proposal_id,
+                "colour_offset": [
+                    round(float(value), 2) for value in channel_offset
+                ],
+                "noise_median": round(noise_median, 2),
+                "noise_mad": round(noise_mad, 2),
+                "score_threshold": round(threshold, 2),
+                "adaptive_minimum_area": minimum_area,
+                "adaptive_bridge_radius": max(
+                    1, scale_radius + bridge_scale - 1
+                ),
+                "score_percentile": percentile,
+                "selected_component_limit": maximum_components,
+                "maximum_score": round(float(score.max()), 2),
+                "limited_to_user_mask": selection_limit is not None,
+            },
+        )
+        proposals.append(ChangeMaskProposal(proposal_id, label, masks))
+    return proposals
+
+
 def compute_change_masks(
     original: Image.Image,
     edited: Image.Image,
@@ -112,6 +429,7 @@ def compute_change_masks(
     diff_threshold: float = 24.0,
     dilation_px: int = 16,
     feather_px: int = 20,
+    fringe_reach_px: int | None = None,
     strip_height: int = 256,
     comparison_reference: Image.Image | None = None,
     selection_limit: Image.Image | None = None,
@@ -149,9 +467,7 @@ def compute_change_masks(
     ) if has_distinct_reference else reference
     edited_rgb = edited if edited.mode == "RGB" else edited.convert("RGB")
     colour_offset = _sample_colour_offset(reference, edited_rgb)
-    raw = Image.new("L", original.size, 0)
-    weak = Image.new("L", original.size, 0)
-    changed_pixels = 0
+    strength_map = Image.new("L", original.size, 0)
     maximum_delta = 0.0
     threshold = max(0.0, min(255.0, float(diff_threshold)))
     low_threshold = max(0.0, min(threshold, max(6.0, threshold * 0.35)))
@@ -177,8 +493,7 @@ def compute_change_masks(
         )
         abs_diff_ref = np.abs(diff_ref)
         strength = np.max(abs_diff_ref, axis=2)
-        changed = strength >= effective_threshold
-        fringe = strength >= effective_low_threshold
+        comparison_strength = strength
         if has_distinct_reference and threshold > 0.0:
             original_strip = np.asarray(
                 original_rgb.crop((0, y0, original.width, y1)),
@@ -197,31 +512,52 @@ def compute_change_masks(
                 & ((diff_hr * diff_ref) > 0.0),
                 axis=2,
             )
-            fringe |= hr_residual
-        if limit_l is not None:
-            limit_strip = np.asarray(
-                limit_l.crop((0, y0, original.width, y1)), dtype=np.uint8
+            comparison_strength = np.maximum(
+                strength,
+                hr_residual.astype(np.float32) * effective_threshold,
             )
-            allowed = limit_strip > 127
-            changed &= allowed
-            fringe &= allowed
-        changed_pixels += int(changed.sum())
         if strength.size:
-            maximum_delta = max(maximum_delta, float(strength.max()))
-        raw.paste(
-            Image.fromarray(changed.astype(np.uint8) * 255, mode="L"),
-            (0, y0),
-        )
-        weak.paste(
-            Image.fromarray(fringe.astype(np.uint8) * 255, mode="L"),
+            maximum_delta = max(maximum_delta, float(comparison_strength.max()))
+        strength_map.paste(
+            Image.fromarray(
+                np.clip(comparison_strength, 0.0, 255.0).astype(np.uint8),
+                mode="L",
+            ),
             (0, y0),
         )
 
     dilation = max(0, int(dilation_px))
     feather = max(0, int(feather_px))
+    strength_array = np.asarray(strength_map, dtype=np.float32)
+    smooth_strength = np.asarray(
+        strength_map.filter(ImageFilter.GaussianBlur(radius=2.0)),
+        dtype=np.float32,
+    )
+    strong = strength_array >= effective_threshold
+    soft = strength_array >= effective_low_threshold
+    coherent = _local_peak_support(soft, radius=1)
+    spatial_support = smooth_strength >= effective_low_threshold
+    changed = strong & (coherent | spatial_support)
+    weak_changed = soft & (
+        coherent
+        | spatial_support
+        | _dilate_binary(changed, 1)
+    )
+    if limit_l is not None:
+        allowed = np.asarray(limit_l, dtype=np.uint8) > 127
+        changed &= allowed
+        weak_changed &= allowed
+
+    raw = Image.fromarray(changed.astype(np.uint8) * 255, mode="L")
+    weak = Image.fromarray(weak_changed.astype(np.uint8) * 255, mode="L")
+    changed_pixels = int(changed.sum())
     fringe_pixels = 0
     if threshold > 0.0:
-        max_reach = min(96, max(32, dilation * 2, feather * 2))
+        max_reach = (
+            min(96, max(32, dilation * 2, feather * 2))
+            if fringe_reach_px is None
+            else max(0, int(fringe_reach_px))
+        )
         raw, fringe_pixels = _extend_connected_fringe(
             raw, weak, max_reach=max_reach
         )
@@ -248,6 +584,7 @@ def compute_change_masks(
         "diff_threshold": threshold,
         "dilation_px": dilation,
         "feather_px": feather,
+        "fringe_reach_px": max_reach if threshold > 0.0 else 0,
         "maximum_delta": round(maximum_delta, 2),
         "limited_to_user_mask": limit_l is not None,
     }

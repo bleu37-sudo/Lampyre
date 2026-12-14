@@ -96,6 +96,17 @@ _worker_lock = threading.Lock()
 _inference_lock = threading.Lock()
 _config_lock = threading.RLock()
 _config_cache: dict | None = None
+_tile_progress_lock = threading.Lock()
+_tile_progress_state = {
+    "progress_id": "",
+    "sequence": 0,
+    "events": [],
+}
+_vhr_mask_selection_state = {
+    "progress_id": "",
+    "event": threading.Event(),
+    "selected": None,
+}
 
 
 class EditRequest(BaseModel):
@@ -107,6 +118,7 @@ class EditRequest(BaseModel):
     reference_count: int = 1
     settings: dict | None = None
     resolution_policy: str = "auto"
+    progress_id: str = ""
 
 
 class UpscaleRequest(BaseModel):
@@ -150,9 +162,139 @@ class SettingsRequest(BaseModel):
     reload_model: bool = False
 
 
+class VhrMaskApprovalRequest(BaseModel):
+    progress_id: str
+    proposal_index: int
+
+
 def _set_status(**values):
     with _status_lock:
         status_state.update(values)
+
+
+def _begin_tile_progress(progress_id: str):
+    with _tile_progress_lock:
+        _tile_progress_state["progress_id"] = progress_id
+        _tile_progress_state["sequence"] = 0
+        _tile_progress_state["events"] = []
+        _vhr_mask_selection_state["progress_id"] = progress_id
+        _vhr_mask_selection_state["selected"] = None
+        _vhr_mask_selection_state["event"].clear()
+
+
+def _publish_tile_progress(progress_id: str, event: dict):
+    serialized = {
+        key: value
+        for key, value in event.items()
+        if key not in ("image", "history_image", "proposals")
+    }
+    image = event.get("image")
+    if image is not None:
+        buffer = io.BytesIO()
+        image.convert("RGB").save(
+            buffer,
+            format="JPEG",
+            quality=88,
+            subsampling=0,
+            optimize=False,
+        )
+        serialized["image_b64"] = (
+            "data:image/jpeg;base64,"
+            + base64.b64encode(buffer.getvalue()).decode("ascii")
+        )
+    history_image = event.get("history_image")
+    if history_image is not None:
+        history_buffer = io.BytesIO()
+        history_image.convert("RGB").save(
+            history_buffer,
+            format="PNG",
+            compress_level=1,
+            optimize=False,
+        )
+        serialized["history_image_b64"] = (
+            "data:image/png;base64,"
+            + base64.b64encode(history_buffer.getvalue()).decode("ascii")
+        )
+    proposals = event.get("proposals")
+    if proposals is not None:
+        serialized["proposals"] = []
+        for proposal in proposals:
+            serialized_proposal = {
+                key: value for key, value in proposal.items() if key != "image"
+            }
+            proposal_image = proposal.get("image")
+            if proposal_image is not None:
+                proposal_buffer = io.BytesIO()
+                proposal_image.convert("RGB").save(
+                    proposal_buffer,
+                    format="JPEG",
+                    quality=90,
+                    subsampling=0,
+                    optimize=False,
+                )
+                serialized_proposal["image_b64"] = (
+                    "data:image/jpeg;base64,"
+                    + base64.b64encode(proposal_buffer.getvalue()).decode("ascii")
+                )
+            serialized["proposals"].append(serialized_proposal)
+    with _tile_progress_lock:
+        if _tile_progress_state["progress_id"] != progress_id:
+            return
+        sequence = int(_tile_progress_state["sequence"]) + 1
+        serialized["sequence"] = sequence
+        _tile_progress_state["sequence"] = sequence
+        _tile_progress_state["events"].append(serialized)
+
+
+def _tile_progress_snapshot(progress_id: str, after: int) -> dict:
+    with _tile_progress_lock:
+        if _tile_progress_state["progress_id"] != progress_id:
+            return {
+                "progress_id": progress_id,
+                "matching": False,
+                "processing": bool(_status_snapshot()["processing"]),
+                "next_sequence": 0,
+                "events": [],
+            }
+        _tile_progress_state["events"] = [
+            event
+            for event in _tile_progress_state["events"]
+            if int(event["sequence"]) > after
+        ]
+        events = [
+            dict(event)
+            for event in _tile_progress_state["events"]
+            if int(event["sequence"]) > after
+        ]
+        return {
+            "progress_id": progress_id,
+            "matching": True,
+            "processing": bool(_status_snapshot()["processing"]),
+            "next_sequence": int(_tile_progress_state["sequence"]),
+            "events": events,
+        }
+
+
+def _await_vhr_mask_selection(progress_id: str, proposals: list[dict]) -> int:
+    _publish_tile_progress(progress_id, {
+        "kind": "mask_proposals",
+        "mode": "global_then_hr_tiles",
+        "stage": "mask_approval",
+        "step": 2,
+        "total_steps": 4,
+        "percent": 45,
+        "proposals": proposals,
+        "recommended": 0,
+        "label": "VHR 2/4 — choisissez le masque à utiliser",
+    })
+    while True:
+        engine._check_cancelled()
+        if _vhr_mask_selection_state["event"].wait(0.25):
+            selected = _vhr_mask_selection_state["selected"]
+            if isinstance(selected, int) and 0 <= selected < len(proposals):
+                return selected
+            _vhr_mask_selection_state["selected"] = None
+            _vhr_mask_selection_state["event"].clear()
 
 
 def _status_snapshot() -> dict:
@@ -527,6 +669,7 @@ def get_status():
                 "multipart_images": True,
                 "edit_modes": ["standard", "tiles", "global_then_hr_tiles"],
                 "auto_global_hr": True,
+                "tile_progress": True,
                 "upscale": True,
                 "upscale_factors": [2, 4],
                 "prompt_enhancement": True,
@@ -538,6 +681,32 @@ def get_status():
             "Pragma": "no-cache",
         },
     )
+
+
+@app.get("/api/edit/progress")
+def get_edit_progress(progress_id: str, after: int = 0):
+    return JSONResponse(
+        content=_tile_progress_snapshot(progress_id, max(0, after)),
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+        },
+    )
+
+
+@app.post("/api/edit/mask-approval")
+def approve_vhr_mask(req: VhrMaskApprovalRequest):
+    progress_id = req.progress_id.strip()
+    if (
+        _vhr_mask_selection_state["progress_id"] != progress_id
+        or not _status_snapshot()["processing"]
+    ):
+        raise HTTPException(status_code=409, detail="Aucun choix de masque VHR en attente.")
+    if req.proposal_index < 0:
+        raise HTTPException(status_code=400, detail="Indice de proposition invalide.")
+    _vhr_mask_selection_state["selected"] = req.proposal_index
+    _vhr_mask_selection_state["event"].set()
+    return {"ok": True, "proposal_index": req.proposal_index}
 
 
 @app.get("/api/update/check")
@@ -741,7 +910,23 @@ def _edit_decoded_images(
             detail="Une retouche est déjà en cours. Veuillez patienter.",
         )
     _set_status(processing=True)
+    progress_id = (req.progress_id or "").strip()
     try:
+        if progress_id:
+            if len(progress_id) > 64 or not re.fullmatch(
+                r"[A-Za-z0-9_.-]+", progress_id
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Identifiant de progression invalide.",
+                )
+            _begin_tile_progress(progress_id)
+            engine.set_tile_progress_callback(
+                lambda event: _publish_tile_progress(progress_id, event)
+            )
+            engine.set_vhr_mask_selection_callback(
+                lambda proposals: _await_vhr_mask_selection(progress_id, proposals)
+            )
         output_img = engine.edit_image(
             image=image,
             mask=mask,
@@ -754,6 +939,8 @@ def _edit_decoded_images(
         )
         _set_status(state="ready")
     finally:
+        engine.set_tile_progress_callback(None)
+        engine.set_vhr_mask_selection_callback(None)
         _set_status(processing=False)
         if not inference_lock_acquired:
             _inference_lock.release()
@@ -768,13 +955,30 @@ def _edit_decoded_images(
         "data:image/png;base64,"
         + base64.b64encode(buffer.getvalue()).decode("utf-8")
     )
+    vhr_global_b64 = ""
+    vhr_global_image = getattr(engine, "last_vhr_global_image", None)
+    if vhr_global_image is not None:
+        vhr_buffer = io.BytesIO()
+        vhr_global_image.save(
+            vhr_buffer,
+            format="PNG",
+            compress_level=1,
+            **png_metadata,
+        )
+        vhr_global_b64 = (
+            "data:image/png;base64,"
+            + base64.b64encode(vhr_buffer.getvalue()).decode("utf-8")
+        )
     push_log("[API /edit] Réponse renvoyée au navigateur.")
-    return {
+    response = {
         "result_b64": result_b64,
         "telemetry": engine.get_vram_and_model_info(
             settings=merged_settings
         ),
     }
+    if vhr_global_b64:
+        response["vhr_global_b64"] = vhr_global_b64
+    return response
 
 
 @app.post("/api/edit-multipart")
@@ -787,6 +991,7 @@ async def edit_image_multipart_endpoint(
     reference_count: str = Form("1"),
     resolution_policy: str = Form("auto"),
     settings: str = Form(""),
+    progress_id: str = Form(""),
 ):
     status = _status_snapshot()
     if status["state"] != "ready" and engine.pipe is None:
@@ -809,6 +1014,7 @@ async def edit_image_multipart_endpoint(
             reference_count=int(reference_count or "1"),
             settings=_parse_form_json(settings),
             resolution_policy=resolution_policy,
+            progress_id=progress_id,
         )
         return await run_in_threadpool(
             _edit_decoded_images,

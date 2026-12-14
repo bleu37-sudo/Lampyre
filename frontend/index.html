@@ -91,6 +91,16 @@
         </button>
       </div>
       <div class="proc-timer" id="procTimer">00:00</div>
+      <div class="proc-tile-progress" id="procTileProgress" hidden>
+        <div class="proc-tile-progress-label" id="procTileProgressLabel">Grille des tuiles en préparation...</div>
+        <div class="proc-tile-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="procTileProgressTrack">
+          <div class="proc-tile-progress-fill" id="procTileProgressFill"></div>
+        </div>
+      </div>
+      <section class="vhr-mask-choices" id="vhrMaskChoices" aria-label="Choisir le masque VHR" hidden>
+        <p id="vhrMaskChoicesHint">Le calcul est terminé. Choisissez le masque qui couvre uniquement les zones réellement modifiées.</p>
+        <div class="vhr-mask-choice-grid" id="vhrMaskChoiceGrid"></div>
+      </section>
       <p class="proc-hint">Le rendu est en cours. L'interface reste disponible pour consulter le projet ou demander son arrêt.</p>
       <div class="proc-log" id="procLog">Préparation du crop et envoi au moteur FIBO 2.0...</div>
       <button class="secondary" id="cancelHQBtn" type="button" data-action="cancelHQEdit" style="display:none;">Demander l'annulation</button>
@@ -240,6 +250,7 @@
       <div class="workspace" id="workspace">
         <div class="canvas-stage" id="canvasStage">
           <canvas id="imageCanvas"></canvas>
+          <canvas id="progressCanvas" aria-hidden="true"></canvas>
           <canvas id="maskCanvas"></canvas>
           <div class="selection-rectangle" id="selectionRectangle" aria-hidden="true"></div>
           <div class="compare-overlay" id="compareOverlay">
@@ -258,6 +269,7 @@
           <span style="font-size:0.82rem; color:var(--muted);">Active</span>
         </div>
       </div>
+    </main>
 
       <div class="mask-toolbar" id="maskToolbar" aria-label="Outils du masque">
         <div class="mask-tools-row">
@@ -339,7 +351,6 @@
           </div>
         </div>
       </div>
-    </main>
 
     <aside class="settings-drawer" id="settingsDrawer">
       <div class="drawer-title">
@@ -652,6 +663,13 @@
           <span class="prompt-json-status" id="promptJsonStatus" aria-live="polite"></span>
           <span class="prompt-editor-count" id="promptEditorCount">0 caractère · 1 ligne</span>
         </div>
+        <div class="prompt-header-actions">
+          <select id="promptPresetSelect" title="Historique des prompts">
+            <option value="">Historique des prompts</option>
+          </select>
+          <button class="secondary" id="savePromptBtn" type="button" data-action="savePromptPreset" title="Enregistrer le prompt" aria-label="Enregistrer le prompt">+</button>
+          <button class="secondary" id="promptHeaderApplyBtn" data-action="applyEnhancedPrompt" disabled>Appliquer</button>
+        </div>
         <button class="secondary prompt-collapse-button" id="collapsePromptBtn" data-action="collapsePromptEditor" aria-label="Réduire la zone de prompt">Réduire</button>
       </div>
 
@@ -688,13 +706,6 @@
           </div>
         </section>
       </div>
-    </div>
-    <div class="prompt-presets">
-      <label class="sr-only" for="promptPresetSelect">Prompts enregistrés</label>
-      <select id="promptPresetSelect" title="Historique des prompts">
-        <option value="">Historique des prompts</option>
-      </select>
-      <button class="secondary" id="savePromptBtn" type="button" data-action="savePromptPreset" title="Enregistrer le prompt" aria-label="Enregistrer le prompt">+</button>
     </div>
 
     <button id="applyBtn" data-action="runEdit" disabled>Appliquer</button>

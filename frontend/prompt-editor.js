@@ -54,6 +54,8 @@
       const shell = document.getElementById("promptEditorShell");
       const input = document.getElementById("promptInput");
       if (!shell || shell.classList.contains("expanded")) return;
+      if (typeof isProcessing !== "undefined" && isProcessing) return;
+      if (typeof updateBlocksGpuWork === "function" && updateBlocksGpuWork()) return;
       shell.classList.add("expanded");
       input.setAttribute("aria-expanded", "true");
       requestAnimationFrame(() => {
@@ -150,9 +152,11 @@
         isProcessing || !imageLoaded;
       const applyButton = document.getElementById("applyEnhancedPromptBtn");
       const applyAndRunButton = document.getElementById("applyEnhancedPromptAndRunBtn");
+      const headerApplyButton = document.getElementById("promptHeaderApplyBtn");
       applyButton.disabled = isProcessing || !enhancedPromptPreview;
       applyAndRunButton.disabled =
         isProcessing || updateBlocksGpuWork() || !enhancedPromptPreview;
+      headerApplyButton.disabled = isProcessing || !enhancedPromptPreview;
       inspectPromptJson();
     }
 
@@ -242,7 +246,6 @@
         serverProcessing = false;
         setProcessingState(false);
         updatePromptEditorControls();
-        document.getElementById("promptInput").focus();
       }
     }
 
@@ -254,14 +257,6 @@
       if (runAfter) {
         collapsePromptEditor();
         runEdit();
-      } else {
-        const shell = document.getElementById("promptEditorShell");
-        shell.classList.add("expanded");
-        input.setAttribute("aria-expanded", "true");
-        requestAnimationFrame(() => {
-          initialisePromptResizer();
-          input.focus();
-        });
       }
     }
 

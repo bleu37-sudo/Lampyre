@@ -66,7 +66,7 @@ function getActiveVersion() {
     }
 
     async function selectVersion(versionId) {
-      if (isProcessing) return;
+      if (isProcessing && document.getElementById("vhrMaskChoices").hidden) return;
       const ver = versions.find((v) => v.id === versionId);
       if (!ver) return;
 

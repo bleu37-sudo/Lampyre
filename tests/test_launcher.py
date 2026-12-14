@@ -36,6 +36,18 @@ class ServerStartupTests(unittest.TestCase):
 
 
 class LauncherGpuDetectionTests(unittest.TestCase):
+    def test_startup_header_reads_and_displays_version_file(self):
+        bat_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "Lancer_Lampyre.bat",
+        )
+        with open(bat_path, "r", encoding="utf-8") as stream:
+            bat_content = stream.read()
+
+        self.assertIn('set "VERSION_FILE=%APP_DIR%VERSION"', bat_content)
+        self.assertIn('set /p "LAMPYRE_VERSION="<"%VERSION_FILE%" 2>nul', bat_content)
+        self.assertIn("Version %LAMPYRE_VERSION%", bat_content)
+
     def test_gpu_detection_uses_direct_nvidia_smi_without_python_probe(self):
         bat_path = os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),

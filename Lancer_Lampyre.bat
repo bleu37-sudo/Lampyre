@@ -41,6 +41,11 @@ rem REQUIREMENTS_FILE liste les bibliotheques Python de l'application.
 set "REQUIREMENTS_FILE=%APP_DIR%requirements.txt"
 rem CONSTRAINTS_FILE fixe les versions communes compatibles avec Lampyre.
 set "CONSTRAINTS_FILE=%APP_DIR%constraints.txt"
+rem VERSION_FILE contient la version courante de Lampyre.
+set "VERSION_FILE=%APP_DIR%VERSION"
+set "LAMPYRE_VERSION="
+if exist "%VERSION_FILE%" set /p "LAMPYRE_VERSION="<"%VERSION_FILE%" 2>nul
+if not defined LAMPYRE_VERSION set "LAMPYRE_VERSION=Inconnue"
 rem TORCH_CONSTRAINTS_FILE sera choisi selon la version CUDA du GPU.
 set "TORCH_CONSTRAINTS_FILE="
 rem SETUP_LOG recoit le detail des installations et mises a jour.
@@ -453,6 +458,7 @@ cls
 echo =============================================================================
 echo                              L A M P Y R E
 echo                       Retouche photo par IA locale
+echo                              Version %LAMPYRE_VERSION%
 echo =============================================================================
 echo.
 exit /b 0

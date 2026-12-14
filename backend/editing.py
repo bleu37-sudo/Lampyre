@@ -61,6 +61,7 @@ def edit_image(
     settings: dict | None = None,
     resolution_policy: str = "auto",
 ) -> Image.Image:
+    engine.last_vhr_global_image = None
     t0 = time.perf_counter()
     engine._check_cancelled()
     image, mask, settings, resolution = engine.prepare_edit_resolution(
@@ -177,6 +178,7 @@ def edit_image(
                 )
             )
         except InterruptedError:
+            engine.last_vhr_global_image = None
             engine.last_hq_stats = {
                 "enabled": True,
                 "mode": "global_then_hr_tiles",

@@ -144,10 +144,17 @@ class FrontendContractTests(unittest.TestCase):
         end = self.script.index("function cancelPromptEnhancement()", start)
         apply_flow = self.script[start:end]
         self.assertIn("cancelPromptEnhancement()", apply_flow)
-        self.assertIn('shell.classList.add("expanded")', apply_flow)
-        self.assertIn("initialisePromptResizer()", apply_flow)
-        normal_apply = apply_flow[apply_flow.index("} else {"):]
-        self.assertNotIn("collapsePromptEditor()", normal_apply)
+        self.assertNotIn('shell.classList.add("expanded")', apply_flow)
+        self.assertNotIn("initialisePromptResizer()", apply_flow)
+
+    def test_prompt_window_has_top_apply_history_and_processing_guard(self):
+        self.assertIn('id="promptHeaderApplyBtn"', self.html)
+        self.assertIn('id="promptPresetSelect"', self.html)
+        self.assertIn("headerApplyButton.disabled", self.script)
+        expand_start = self.script.index("function expandPromptEditor()")
+        expand_end = self.script.index("function collapsePromptEditor()", expand_start)
+        expand_flow = self.script[expand_start:expand_end]
+        self.assertIn("if (typeof isProcessing !== \"undefined\" && isProcessing) return;", expand_flow)
 
     def test_processing_state_collapses_prompt_editor(self):
         start = self.script.index("function setProcessingState(active")
@@ -156,16 +163,47 @@ class FrontendContractTests(unittest.TestCase):
         active_start = processing_flow.index("if (nextActive")
         active_flow = processing_flow[active_start:]
         self.assertIn("collapsePromptEditor()", active_flow)
+        self.assertIn('if (el.id === "collapsePromptBtn") return;', processing_flow)
+
+    def test_prompt_processing_completion_does_not_refocus_editor(self):
+        start = self.script.index("async function runPromptEnhancement(mode)")
+        end = self.script.index("function applyEnhancedPrompt(runAfter = false)", start)
+        enhancement_flow = self.script[start:end]
+        finally_start = enhancement_flow.rindex("} finally {")
+        finally_flow = enhancement_flow[finally_start:]
+        self.assertNotIn('document.getElementById("promptInput").focus()', finally_flow)
 
     def test_mask_tools_and_binary_save_contract(self):
         self.assertNotIn("fillMaskBtn", self.source)
         self.assertNotIn("dilateMaskBtn", self.source)
         self.assertNotIn("erodeMaskBtn", self.source)
+        self.assertLess(self.html.index("</main>"), self.html.index('id="maskToolbar"'))
         self.assertIn('id="saveMaskBtn"', self.html)
         self.assertIn("function saveMask()", self.script)
         self.assertIn("createBinaryMaskCanvas()", self.script)
         self.assertIn("const useAlpha = transparentPixels > 0 && opaquePixels > 0;", self.script)
         self.assertIn("#maskCanvas.lasso-mode { cursor: crosshair; }", self.styles)
+        self.assertIn("contentShell.getBoundingClientRect()", self.script)
+        self.assertIn("left: 0;\n      bottom: 14px;", self.styles)
+
+    def test_tiled_progress_is_drawn_on_zoomable_image_canvas(self):
+        self.assertIn('id="progressCanvas"', self.html)
+        self.assertIn('id="procTileProgress"', self.html)
+        self.assertIn("startTileProgressPolling(payload.progress_id)", self.script)
+        self.assertIn("data.vhr_global_b64", self.script)
+        self.assertIn("VHR global", self.script)
+        self.assertIn('event.kind === "mask_proposals"', self.script)
+        self.assertIn('"/api/edit/mask-approval"', self.script)
+        self.assertIn("approveVhrMask", self.script)
+        self.assertIn('"/api/edit/progress?progress_id="', self.script)
+        self.assertIn("progressCtx.drawImage(", self.script)
+        self.assertIn("progressCanvas.classList.add(\"active\")", self.script)
+        self.assertIn("#progressCanvas", self.styles)
+        self.assertIn("pointer-events: none", self.styles)
+        self.assertIn('event.kind === "stage"', self.script)
+        self.assertIn("VHR 1/4", self.script)
+        self.assertIn("tileProgressStageImage", self.script)
+        self.assertIn("VHR 4/4", self.script)
 
     def test_rectangle_mask_selection_tool_is_exposed_and_draws_a_rectangle(self):
         self.assertIn('id="rectangleBtn"', self.html)

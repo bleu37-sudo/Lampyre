@@ -8,7 +8,11 @@ import numpy as np
 import torch
 from PIL import Image, ImageFilter
 
-from backend.change_mask import ChangeMasks, compute_change_masks
+from backend.change_mask import (
+    ChangeMasks,
+    compute_change_mask_proposals,
+    compute_change_masks,
+)
 from backend.cropping import expand_mask_box
 from backend.low_vram.resolution import aligned_resize_dimensions_by_side
 from backend.low_vram.tiling_adapter import apply_vae_tiling, decide_vae_tiling
@@ -27,7 +31,7 @@ DETAIL_RADIUS_MAX = 20.0
 
 @dataclass(frozen=True)
 class GlobalEditResult:
-    original_reference: Image.Image
+    source_work: Image.Image
     edited_hr: Image.Image
     edited_work: Image.Image
     work_size: tuple[int, int]
@@ -120,6 +124,20 @@ def run_global_edit_pass(
     )
     work_image = source_crop.resize(work_size, Image.Resampling.LANCZOS)
     work_mask = mask_crop.resize(work_size, Image.Resampling.NEAREST)
+    global_stage_label = (
+        "VHR 1/4 — passe globale basse résolution "
+        f"({work_size[0]}×{work_size[1]} px)"
+    )
+    engine.emit_tile_progress({
+        "kind": "stage",
+        "mode": "global_then_hr_tiles",
+        "stage": "global_start",
+        "step": 1,
+        "total_steps": 4,
+        "percent": 5,
+        "label": global_stage_label,
+        "box": list(crop_box),
+    })
     if is_full_frame:
         engine.emit_log(
             f"[VHR 1/4] Passe globale basse résolution {work_size[0]}x"
@@ -159,32 +177,80 @@ def run_global_edit_pass(
         edited_work = edited_work.convert("RGB")
     if edited_work.size != work_size:
         edited_work = edited_work.resize(work_size, Image.Resampling.LANCZOS)
-    reference_crop = work_image.resize(
-        (crop_w, crop_h), Image.Resampling.LANCZOS
-    )
     edited_crop = edited_work.resize(
         (crop_w, crop_h), Image.Resampling.LANCZOS
     )
     if is_full_frame:
-        original_reference = reference_crop
         edited_hr = edited_crop
     else:
-        original_reference = full_rgb.copy()
-        original_reference.paste(reference_crop, (cx0, cy0))
         edited_hr = full_rgb.copy()
         edited_hr.paste(edited_crop, (cx0, cy0))
+    engine.emit_tile_progress({
+        "kind": "stage",
+        "mode": "global_then_hr_tiles",
+        "stage": "global_complete",
+        "step": 1,
+        "total_steps": 4,
+        "percent": 25,
+        "label": global_stage_label + " terminée",
+        "box": list(crop_box),
+        "image": edited_crop.copy(),
+        "history_image": edited_hr.copy(),
+    })
     scale_factor = max(
         crop_w / float(max(1, work_size[0])),
         crop_h / float(max(1, work_size[1])),
     )
     return GlobalEditResult(
-        original_reference=original_reference,
+        source_work=work_image,
         edited_hr=edited_hr,
         edited_work=edited_work,
         work_size=work_size,
         crop_box=crop_box,
         scale_factor=scale_factor,
     )
+
+
+def _project_change_mask_to_full(
+    masks: ChangeMasks,
+    *,
+    full_size: tuple[int, int],
+    crop_box: tuple[int, int, int, int],
+    work_size: tuple[int, int],
+) -> ChangeMasks:
+    x0, y0, x1, y1 = crop_box
+    crop_size = (x1 - x0, y1 - y0)
+    if work_size != (masks.raw.width, masks.raw.height):
+        raise ValueError("Le masque VHR doit avoir les dimensions de la passe globale.")
+
+    raw = Image.new("L", full_size, 0)
+    selection = Image.new("L", full_size, 0)
+    alpha = Image.new("L", full_size, 0)
+    raw.paste(
+        masks.raw.resize(crop_size, Image.Resampling.NEAREST),
+        (x0, y0),
+    )
+    selection.paste(
+        masks.selection.resize(crop_size, Image.Resampling.NEAREST),
+        (x0, y0),
+    )
+    alpha.paste(
+        masks.alpha.resize(crop_size, Image.Resampling.BILINEAR),
+        (x0, y0),
+    )
+
+    total_pixels = max(1, full_size[0] * full_size[1])
+    raw_pixels = int(np.count_nonzero(np.asarray(raw, dtype=np.uint8)))
+    stats = dict(masks.stats)
+    stats.update({
+        "analysis_size": list(work_size),
+        "global_size": list(work_size),
+        "changed_pixels": raw_pixels,
+        "raw_coverage": raw_pixels / float(total_pixels),
+        "selection_bbox": selection.getbbox(),
+        "alpha_bbox": alpha.getbbox(),
+    })
+    return ChangeMasks(selection=selection, alpha=alpha, raw=raw, stats=stats)
 
 
 def _select_active_tiles(
@@ -270,6 +336,23 @@ def run_selective_hr_tiles(
         f"côté={tile_side}px, couverture minimale="
         f"{float(tile_min_coverage):.3f}."
     )
+    engine.emit_tile_progress({
+        "kind": "plan",
+        "mode": "global_then_hr_tiles",
+        "image_size": [full_rgb.width, full_rgb.height],
+        "tile_side": int(tile_side),
+        "overlap_px": int(overlap_px),
+        "total": len(active_tiles),
+        "tiles": [
+            {
+                "index": index,
+                "row": tile["row"],
+                "col": tile["col"],
+                "box": list(tile["box"]),
+            }
+            for index, tile in enumerate(active_tiles)
+        ],
+    })
     rendered = full_rgb.copy()
     tile_records: list[dict[str, Any]] = []
     tiles_stats = []
@@ -344,6 +427,15 @@ def run_selective_hr_tiles(
                     "seed": tile_seed,
                 }
             )
+            engine.emit_tile_progress({
+                "kind": "tile",
+                "mode": "global_then_hr_tiles",
+                "index": tile_index,
+                "completed": tile_index + 1,
+                "total": len(active_tiles),
+                "box": list(tile["box"]),
+                "image": patch.copy(),
+            })
             del (
                 raw_out,
                 patch,
@@ -361,6 +453,15 @@ def run_selective_hr_tiles(
         engine.emit_log(
             "[VHR 4/4] Fusion HR progressive en bandes, sans accumulateur plein cadre."
         )
+        engine.emit_tile_progress({
+            "kind": "stage",
+            "mode": "global_then_hr_tiles",
+            "stage": "composite",
+            "step": 4,
+            "total_steps": 4,
+            "percent": 95,
+            "label": "VHR 4/4 — fusion HR progressive en bandes",
+        })
         strip_height = 256
         with _phase(engine, "hr_composite"):
             for y0 in range(0, full_rgb.height, strip_height):
@@ -471,16 +572,97 @@ def run_global_then_hr_edit(
         "[VHR 2/4] Calcul du masque de différence robuste"
         + (" limité au masque peint." if has_mask_pixels else " sur l'image entière.")
     )
-    with _phase(engine, "change_mask"):
-        masks = compute_change_masks(
-            full_rgb,
-            global_result.edited_hr,
-            comparison_reference=global_result.original_reference,
-            diff_threshold=diff_threshold,
-            dilation_px=dilation_px,
-            feather_px=mask_feather_px,
-            selection_limit=mask_full_l if has_mask_pixels else None,
+    cx0, cy0, cx1, cy1 = global_result.crop_box
+    crop_size = (cx1 - cx0, cy1 - cy0)
+    work_w, work_h = global_result.work_size
+    work_limit = (
+        mask_full_l.crop(global_result.crop_box).resize(
+            global_result.work_size, Image.Resampling.NEAREST
         )
+        if has_mask_pixels
+        else None
+    )
+    scale = min(
+        crop_size[0] / float(max(1, work_w)),
+        crop_size[1] / float(max(1, work_h)),
+    )
+    work_scale = max(scale, 1.0)
+    with _phase(engine, "change_mask"):
+        work_proposals = compute_change_mask_proposals(
+            global_result.source_work,
+            global_result.edited_work,
+            diff_threshold=diff_threshold,
+            dilation_px=max(0, int(round(dilation_px / work_scale))),
+            feather_px=max(0, int(round(mask_feather_px / work_scale))),
+            selection_limit=work_limit,
+        )
+        projected_proposals = [
+            (
+                proposal,
+                _project_change_mask_to_full(
+                    proposal.masks,
+                    full_size=full_rgb.size,
+                    crop_box=global_result.crop_box,
+                    work_size=global_result.work_size,
+                ),
+            )
+            for proposal in work_proposals
+        ]
+    engine.last_vhr_global_image = global_result.edited_hr.copy()
+    proposal_events = []
+    for index, (proposal, projected_masks) in enumerate(projected_proposals):
+        preview_bbox = projected_masks.raw.getbbox() or (0, 0, 1, 1)
+        preview_base = global_result.edited_hr.crop(preview_bbox)
+        preview = Image.composite(
+            Image.new("RGB", preview_base.size, (244, 63, 94)),
+            preview_base,
+            projected_masks.raw.crop(preview_bbox),
+        )
+        proposal_events.append({
+            "index": index,
+            "id": proposal.id,
+            "label": proposal.label,
+            "box": list(preview_bbox),
+            "coverage": projected_masks.stats["raw_coverage"],
+            "image": preview,
+        })
+    selected_proposal = engine.request_vhr_mask_selection(proposal_events)
+    masks = projected_proposals[selected_proposal][1]
+    mask_bbox = masks.raw.getbbox()
+    if mask_bbox:
+        mx0, my0, mx1, my1 = mask_bbox
+        mask_preview_base = global_result.edited_hr.crop(mask_bbox)
+        mask_preview_mask = masks.raw.crop(mask_bbox)
+        mask_preview = Image.composite(
+            Image.new("RGB", mask_preview_base.size, (244, 63, 94)),
+            mask_preview_base,
+            mask_preview_mask,
+        )
+        mask_event = {
+            "kind": "stage",
+            "mode": "global_then_hr_tiles",
+            "stage": "change_mask",
+            "step": 2,
+            "total_steps": 4,
+            "percent": 50,
+            "label": (
+                "VHR 2/4 — masque de différences calculé "
+                f"({mx1 - mx0}×{my1 - my0} px)"
+            ),
+            "box": list(mask_bbox),
+            "image": mask_preview,
+        }
+    else:
+        mask_event = {
+            "kind": "stage",
+            "mode": "global_then_hr_tiles",
+            "stage": "change_mask_empty",
+            "step": 2,
+            "total_steps": 4,
+            "percent": 50,
+            "label": "VHR 2/4 — aucun changement fiable détecté",
+        }
+    engine.emit_tile_progress(mask_event)
     if masks.raw.getbbox() is None:
         engine.emit_log(
             "[VHR MASQUE VIDE] Aucun changement fiable détecté ; "
@@ -526,6 +708,15 @@ def run_global_then_hr_edit(
                 tile_min_coverage=tile_min_coverage,
                 detail_radius=detail_radius,
             )
+            engine.emit_tile_progress({
+                "kind": "stage",
+                "mode": "global_then_hr_tiles",
+                "stage": "complete",
+                "step": 4,
+                "total_steps": 4,
+                "percent": 100,
+                "label": "VHR 4/4 — fusion HR terminée",
+            })
             final.info = dict(full_rgb.info)
             return final, regions, {
                 "enabled": True,

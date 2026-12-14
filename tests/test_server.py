@@ -75,6 +75,7 @@ class ServerEndpointTests(unittest.TestCase):
         self.telemetry_patch.stop()
         self.flush_patch.stop()
         server.engine.pipe = self.old_pipe
+        server.engine.last_vhr_global_image = None
         server._config_cache = self.old_config
         with server._status_lock:
             server.status_state.clear()
@@ -115,6 +116,7 @@ class ServerEndpointTests(unittest.TestCase):
     def test_status_advertises_and_serves_split_frontend_multipart(self):
         status = self.client.get("/api/status")
         self.assertTrue(status.json()["capabilities"]["multipart_images"])
+        self.assertTrue(status.json()["capabilities"]["tile_progress"])
         self.assertIn(
             "global_then_hr_tiles", status.json()["capabilities"]["edit_modes"]
         )
@@ -183,6 +185,95 @@ class ServerEndpointTests(unittest.TestCase):
         with Image.open(io.BytesIO(base64.b64decode(encoded))) as saved:
             self.assertAlmostEqual(saved.info["dpi"][0], 299.9994, places=3)
             self.assertEqual(saved.size, output.size)
+
+    def test_edit_response_exposes_vhr_global_image_for_history(self):
+        output = Image.new("RGB", (2, 2), (4, 5, 6))
+        global_output = Image.new("RGB", (2, 2), (10, 20, 30))
+        server.engine.last_vhr_global_image = global_output
+
+        with patch.object(server.engine, "edit_image", return_value=output):
+            response = self.client.post("/api/edit", json=self.edit_payload())
+
+        self.assertEqual(response.status_code, 200)
+        encoded = response.json()["vhr_global_b64"].split(",", 1)[1]
+        with Image.open(io.BytesIO(base64.b64decode(encoded))) as saved:
+            self.assertEqual(saved.getpixel((0, 0)), (10, 20, 30))
+        server.engine.last_vhr_global_image = None
+
+    def test_vhr_mask_proposals_are_serialized_and_can_be_approved(self):
+        progress_id = "mask-choice"
+        server._begin_tile_progress(progress_id)
+        with server._status_lock:
+            server.status_state["processing"] = True
+        proposal = Image.new("RGB", (20, 10), (244, 63, 94))
+        server._publish_tile_progress(progress_id, {
+            "kind": "mask_proposals",
+            "proposals": [{
+                "index": 0,
+                "id": "balanced",
+                "label": "Équilibré",
+                "coverage": 0.02,
+                "box": [0, 0, 20, 10],
+                "image": proposal,
+            }],
+        })
+
+        snapshot = server._tile_progress_snapshot(progress_id, 0)
+        self.assertTrue(snapshot["events"][0]["proposals"][0]["image_b64"].startswith(
+            "data:image/jpeg;base64,"
+        ))
+        response = self.client.post("/api/edit/mask-approval", json={
+            "progress_id": progress_id,
+            "proposal_index": 0,
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(server._vhr_mask_selection_state["selected"], 0)
+
+    def test_tile_progress_returns_incremental_encoded_patches(self):
+        progress_id = "test-progress"
+        server._begin_tile_progress(progress_id)
+        server._publish_tile_progress(
+            progress_id,
+            {
+                "kind": "plan",
+                "image_size": [4, 4],
+                "total": 1,
+                "tiles": [{"index": 0, "box": [0, 0, 4, 4]}],
+            },
+        )
+        server._publish_tile_progress(
+            progress_id,
+            {
+                "kind": "tile",
+                "index": 0,
+                "completed": 1,
+                "total": 1,
+                "box": [0, 0, 4, 4],
+                "image": Image.new("RGB", (4, 4), (5, 6, 7)),
+            },
+        )
+
+        first = self.client.get(
+            "/api/edit/progress",
+            params={"progress_id": progress_id, "after": 0},
+        )
+        self.assertEqual(first.status_code, 200)
+        payload = first.json()
+        self.assertTrue(payload["matching"])
+        self.assertEqual([event["kind"] for event in payload["events"]], ["plan", "tile"])
+        self.assertTrue(payload["events"][1]["image_b64"].startswith("data:image/jpeg"))
+
+        acknowledged = self.client.get(
+            "/api/edit/progress",
+            params={"progress_id": progress_id, "after": payload["next_sequence"]},
+        )
+        self.assertEqual(acknowledged.json()["events"], [])
+        self.assertFalse(
+            self.client.get(
+                "/api/edit/progress",
+                params={"progress_id": "another-render", "after": 0},
+            ).json()["matching"]
+        )
 
     def test_invalid_images_and_engine_value_errors_return_400(self):
         bad = self.edit_payload()

@@ -1,3 +1,330 @@
+    let tileProgressId = "";
+    let tileProgressAfter = 0;
+    let tileProgressTimer = null;
+    let tileProgressPollRunning = false;
+    let tileProgressTiles = [];
+    let tileProgressImages = new Map();
+    let tileProgressCompleted = 0;
+    let tileProgressTotal = 0;
+    let tileProgressStageImage = null;
+    let tileProgressStageBox = null;
+    let tileProgressStageLabel = "";
+    let tileProgressMode = "";
+    let tileProgressGlobalVersionId = "";
+
+    function createTileProgressId() {
+      if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") {
+        return globalThis.crypto.randomUUID();
+      }
+      const random = globalThis.crypto.getRandomValues(new Uint32Array(2));
+      return `${Date.now()}-${random[0]}-${random[1]}`;
+    }
+
+    function setTileProgressReadout(completed, total, label = "", explicitPercent = null) {
+      const wrapper = document.getElementById("procTileProgress");
+      const labelElement = document.getElementById("procTileProgressLabel");
+      const track = document.getElementById("procTileProgressTrack");
+      const fill = document.getElementById("procTileProgressFill");
+      const safeTotal = Math.max(0, Number(total) || 0);
+      const safeCompleted = Math.max(0, Math.min(safeTotal, Number(completed) || 0));
+      const hasProgress = safeTotal > 0 || explicitPercent !== null;
+      wrapper.hidden = !hasProgress;
+      if (!hasProgress) return;
+      const percent = explicitPercent === null
+        ? Math.round((safeCompleted / safeTotal) * 100)
+        : Math.max(0, Math.min(100, Math.round(Number(explicitPercent) || 0)));
+      labelElement.textContent = label || tr(
+        `Tile ${safeCompleted}/${safeTotal} complete — ${percent}%`,
+        `Tuile ${safeCompleted}/${safeTotal} terminée — ${percent}%`
+      );
+      track.setAttribute("aria-valuenow", String(percent));
+      track.setAttribute("aria-valuetext", `${safeCompleted}/${safeTotal}`);
+      fill.style.width = `${percent}%`;
+    }
+
+    function resetTileProgressDrawing() {
+      tileProgressTiles = [];
+      tileProgressImages = new Map();
+      tileProgressCompleted = 0;
+      tileProgressTotal = 0;
+      tileProgressStageImage = null;
+      tileProgressStageBox = null;
+      tileProgressStageLabel = "";
+      tileProgressMode = "";
+      tileProgressGlobalVersionId = "";
+      document.getElementById("vhrMaskChoices").hidden = true;
+      document.getElementById("processingOverlay").classList.remove("mask-choice-active");
+      if (progressCtx) {
+        progressCtx.clearRect(0, 0, progressCanvas.width, progressCanvas.height);
+      }
+      progressCanvas.classList.remove("active");
+      setTileProgressReadout(0, 0);
+    }
+
+    function stopTileProgressPolling() {
+      clearInterval(tileProgressTimer);
+      tileProgressTimer = null;
+      tileProgressId = "";
+      tileProgressAfter = 0;
+    }
+
+    function clearTileProgress() {
+      stopTileProgressPolling();
+      resetTileProgressDrawing();
+    }
+
+    function getVhrStageLabel(event) {
+      const labels = {
+        global_start: tr(
+          "VHR 1/4 — global low-resolution pass",
+          "VHR 1/4 — passe globale basse résolution"
+        ),
+        global_complete: tr(
+          "VHR 1/4 — global low-resolution pass complete",
+          "VHR 1/4 — passe globale basse résolution terminée"
+        ),
+        change_mask: tr(
+          "VHR 2/4 — difference mask complete",
+          "VHR 2/4 — masque de différences calculé"
+        ),
+        change_mask_empty: tr(
+          "VHR 2/4 — no reliable change detected",
+          "VHR 2/4 — aucun changement fiable détecté"
+        ),
+        composite: tr(
+          "VHR 4/4 — progressive HR compositing",
+          "VHR 4/4 — fusion HR progressive"
+        ),
+        complete: tr(
+          "VHR 4/4 — HR compositing complete",
+          "VHR 4/4 — fusion HR terminée"
+        ),
+      };
+      return labels[event.stage] || String(event.label || "");
+    }
+
+    function redrawTileProgress() {
+      if (
+        (!tileProgressTiles.length && !tileProgressStageImage && !tileProgressStageBox)
+        || !imgCanvas.width
+        || !imgCanvas.height
+      ) return;
+      progressCanvas.width = imgCanvas.width;
+      progressCanvas.height = imgCanvas.height;
+      progressCtx.clearRect(0, 0, progressCanvas.width, progressCanvas.height);
+      progressCtx.save();
+      if (tileProgressStageImage && tileProgressStageBox) {
+        progressCtx.drawImage(
+          tileProgressStageImage,
+          tileProgressStageBox[0],
+          tileProgressStageBox[1],
+          tileProgressStageBox[2] - tileProgressStageBox[0],
+          tileProgressStageBox[3] - tileProgressStageBox[1]
+        );
+      }
+      if (tileProgressStageBox) {
+        const [x0, y0, x1, y1] = tileProgressStageBox;
+        progressCtx.lineWidth = Math.max(3, imgCanvas.width / 900);
+        progressCtx.strokeStyle = "rgba(34, 211, 238, 0.95)";
+        progressCtx.setLineDash([12, 8]);
+        progressCtx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+        progressCtx.setLineDash([]);
+      }
+      progressCtx.fillStyle = "rgba(5, 7, 13, 0.42)";
+      tileProgressTiles.forEach((tile) => {
+        const [x0, y0, x1, y1] = tile.box;
+        if (!tileProgressImages.has(tile.index)) {
+          progressCtx.fillRect(x0, y0, x1 - x0, y1 - y0);
+        }
+      });
+      tileProgressTiles.forEach((tile) => {
+        const patch = tileProgressImages.get(tile.index);
+        if (!patch) return;
+        progressCtx.drawImage(
+          patch,
+          tile.box[0],
+          tile.box[1],
+          tile.box[2] - tile.box[0],
+          tile.box[3] - tile.box[1]
+        );
+      });
+      progressCtx.lineWidth = Math.max(2, imgCanvas.width / 1200);
+      tileProgressTiles.forEach((tile) => {
+        const [x0, y0, x1, y1] = tile.box;
+        progressCtx.strokeStyle = tileProgressImages.has(tile.index)
+          ? "rgba(52, 211, 153, 0.92)"
+          : "rgba(199, 210, 254, 0.8)";
+        progressCtx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+      });
+      progressCtx.restore();
+      progressCanvas.classList.add("active");
+    }
+
+    async function applyTileProgressEvent(event) {
+      if (event.kind === "mask_proposals") {
+        const choices = document.getElementById("vhrMaskChoices");
+        const grid = document.getElementById("vhrMaskChoiceGrid");
+        choices.hidden = false;
+        document.getElementById("processingOverlay").classList.add("mask-choice-active");
+        grid.innerHTML = (event.proposals || []).map((proposal) => `
+          <article class="vhr-mask-choice ${Number(proposal.index) === Number(event.recommended) ? "recommended" : ""}">
+            <img src="${proposal.image_b64 || ""}" alt="${escapeHtml(proposal.label || tr("Mask", "Masque"))}" />
+            <strong>${escapeHtml(proposal.label || tr("Mask", "Masque"))}${Number(proposal.index) === Number(event.recommended) ? ` • ${tr("recommended", "recommandé")}` : ""}</strong>
+            <small>${tr("Coverage", "Couverture")} ${(Number(proposal.coverage || 0) * 100).toFixed(1)}%</small>
+            <button class="secondary" type="button" data-action="approveVhrMask" data-args="[${Number(proposal.index)}]">${tr("Use this mask", "Utiliser ce masque")}</button>
+          </article>
+        `).join("");
+        setTileProgressReadout(
+          0,
+          0,
+          tr("VHR 2/4 — choose the mask before HR rendering", "VHR 2/4 — choisissez le masque avant le rendu HR"),
+          45
+        );
+        positionProcessingOverlay(18, 18);
+        return;
+      }
+      if (event.kind === "stage") {
+        tileProgressMode = event.mode || tileProgressMode;
+        tileProgressStageLabel = getVhrStageLabel(event);
+        tileProgressStageBox = Array.isArray(event.box) && event.box.length === 4
+          ? event.box.map(Number)
+          : tileProgressStageBox;
+        if (event.image_b64 && tileProgressStageBox) {
+          tileProgressStageImage = await loadImage(event.image_b64);
+        }
+        if (event.stage === "global_complete" && event.history_image_b64) {
+          const globalBlob = dataUrlToBlob(event.history_image_b64);
+          const versionId = `vhr-${nextVersionNum}-${Date.now()}`;
+          versions.push(createVersionObject({
+            id: versionId,
+            label: tr("VHR global", "VHR global"),
+            prompt: tr(
+              "VHR global pass before HR restoration",
+              "Passe globale VHR avant restauration HR"
+            ),
+            createdAt: new Date().toLocaleTimeString(
+              language === "en" ? "en-US" : "fr-FR",
+              { hour: "2-digit", minute: "2-digit" }
+            ),
+            durationMs: null,
+            region: tr("Global pass available before mask approval", "Passe globale disponible avant validation du masque"),
+          }, globalBlob));
+          tileProgressGlobalVersionId = versionId;
+          pruneVersionBudget();
+          renderVersionsPanel();
+        }
+        redrawTileProgress();
+        setTileProgressReadout(0, 0, tileProgressStageLabel, event.percent);
+        return;
+      }
+      if (event.kind === "plan") {
+        document.getElementById("vhrMaskChoices").hidden = true;
+        document.getElementById("processingOverlay").classList.remove("mask-choice-active");
+        tileProgressMode = event.mode || tileProgressMode;
+        tileProgressTiles = (event.tiles || [])
+          .map((tile) => ({
+            index: Number(tile.index),
+            box: Array.isArray(tile.box) ? tile.box.map(Number) : null,
+          }))
+          .filter((tile) => Number.isInteger(tile.index) && tile.box && tile.box.length === 4);
+        tileProgressImages = new Map();
+        tileProgressCompleted = 0;
+        tileProgressTotal = Number(event.total) || tileProgressTiles.length;
+        redrawTileProgress();
+        const vhrPlan = tileProgressMode === "global_then_hr_tiles";
+        setTileProgressReadout(
+          tileProgressCompleted,
+          tileProgressTotal,
+          vhrPlan
+            ? tr(
+              `VHR 3/4 — HR grid: ${tileProgressTotal} tile(s)`,
+              `VHR 3/4 — grille HR : ${tileProgressTotal} tuile(s)`
+            )
+            : "",
+          vhrPlan ? 55 : null
+        );
+        return;
+      }
+      if (event.kind !== "tile" || !event.image_b64) return;
+      const patch = await loadImage(event.image_b64);
+      tileProgressImages.set(Number(event.index), patch);
+      tileProgressCompleted = Math.max(
+        tileProgressCompleted,
+        Number(event.completed) || tileProgressImages.size
+      );
+      redrawTileProgress();
+      const vhrTile = event.mode === "global_then_hr_tiles"
+        || tileProgressMode === "global_then_hr_tiles";
+      const tileRatio = tileProgressTotal
+        ? tileProgressCompleted / tileProgressTotal
+        : 0;
+      setTileProgressReadout(
+        tileProgressCompleted,
+        tileProgressTotal,
+        vhrTile
+          ? tr(
+            `VHR 3/4 — tile ${tileProgressCompleted}/${tileProgressTotal}`,
+            `VHR 3/4 — tuile ${tileProgressCompleted}/${tileProgressTotal}`
+          )
+          : "",
+        vhrTile ? 55 + tileRatio * 40 : null
+      );
+    }
+
+    async function approveVhrMask(proposalIndex) {
+      if (!tileProgressId) return;
+      document.querySelectorAll(".vhr-mask-choice button").forEach((button) => {
+        button.disabled = true;
+      });
+      await api("/api/edit/mask-approval", {
+        method: "POST",
+        body: {
+          progress_id: tileProgressId,
+          proposal_index: Number(proposalIndex),
+        },
+      });
+      document.getElementById("vhrMaskChoices").hidden = true;
+      document.getElementById("processingOverlay").classList.remove("mask-choice-active");
+      setTileProgressReadout(0, 0, tr(
+        "VHR 2/4 — mask approved, preparing HR tiles",
+        "VHR 2/4 — masque validé, préparation des tuiles HR"
+      ), 50);
+    }
+
+    async function pollTileProgress(progressId) {
+      if (tileProgressPollRunning || tileProgressId !== progressId) return;
+      tileProgressPollRunning = true;
+      try {
+        const progressUrl =
+          "/api/edit/progress?progress_id=" +
+          encodeURIComponent(progressId) +
+          `&after=${tileProgressAfter}`;
+        const data = await api(progressUrl, { cache: "no-store" });
+        if (tileProgressId !== progressId || !data || !data.matching) return;
+        for (const event of data.events || []) {
+          await applyTileProgressEvent(event);
+        }
+        tileProgressAfter = Math.max(
+          tileProgressAfter,
+          Number(data.next_sequence) || tileProgressAfter
+        );
+      } catch (err) {
+        console.warn("Progression des tuiles indisponible:", err);
+      } finally {
+        tileProgressPollRunning = false;
+      }
+    }
+
+    function startTileProgressPolling(progressId) {
+      clearTileProgress();
+      tileProgressId = progressId;
+      tileProgressAfter = 0;
+      void pollTileProgress(progressId);
+      tileProgressTimer = setInterval(() => {
+        void pollTileProgress(progressId);
+      }, 350);
+    }
+
     function setProcessingState(active, titleText = "Retouche IA en cours...") {
       const nextActive = Boolean(active);
       const overlay = document.getElementById("processingOverlay");
@@ -27,6 +354,7 @@
       } else {
         clearInterval(procTimerInterval);
         procTimerInterval = null;
+        clearTileProgress();
       }
       requestAnimationFrame(keepProcessingOverlayInViewport);
 
@@ -34,6 +362,7 @@
         ".mask-toolbar button, .mask-toolbar input, #applyBtn, #promptEditorShell button, #promptEditorShell input, #renderCountDecreaseBtn, #renderCountIncreaseBtn"
       );
       editControls.forEach((el) => {
+        if (el.id === "collapsePromptBtn") return;
         if (isProcessing) {
           el.dataset.prevDisabled = el.disabled ? "1" : "0";
           el.disabled = true;
@@ -261,8 +590,10 @@
             reference_count: 1,
             settings: { ...s, seed: renderSeed },
             resolution_policy: "native",
+            progress_id: createTileProgressId(),
           };
 
+          startTileProgressPolling(payload.progress_id);
           const data = await sendImageApi("/api/edit", imageBlob, maskBlob, payload);
 
           if (data && !(data instanceof Blob) && data.telemetry) renderTelemetry(data.telemetry);
@@ -278,9 +609,35 @@
           if (!resultBlob || !resultBlob.type.startsWith("image/")) {
             throw new Error(tr("The server did not return a valid PNG image.", "Le serveur n'a pas renvoyé une image PNG valide."));
           }
+          if (
+            data
+            && !(data instanceof Blob)
+            && data.vhr_global_b64
+            && !tileProgressGlobalVersionId
+          ) {
+            const globalBlob = dataUrlToBlob(data.vhr_global_b64);
+            versions.push(createVersionObject({
+              id: `vhr-${nextVersionNum}-${renderSeed}`,
+              label: tr("VHR global", "VHR global"),
+              prompt: tr(
+                "VHR global pass before HR restoration",
+                "Passe globale VHR avant restauration HR"
+              ),
+              createdAt: new Date().toLocaleTimeString(
+                language === "en" ? "en-US" : "fr-FR",
+                { hour: "2-digit", minute: "2-digit" }
+              ),
+              durationMs: null,
+              region: tr(
+                "Global low-resolution decision upscaled to the native size",
+                "Décision globale basse résolution agrandie à la taille native"
+              ),
+            }, globalBlob));
+          }
           const resultUrl = URL.createObjectURL(resultBlob);
           try {
             const outImg = await loadImage(resultUrl);
+            clearTileProgress();
             imgCtx.clearRect(0, 0, imgCanvas.width, imgCanvas.height);
             imgCtx.drawImage(outImg, 0, 0, imgCanvas.width, imgCanvas.height);
             maskCtx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
@@ -333,6 +690,7 @@
           showToast(tr("Error: ", "Erreur : ") + err.message, "err");
         }
       } finally {
+        clearTileProgress();
         applyBtn.textContent = tr("Apply", "Appliquer");
         const cancelBtn = document.getElementById("cancelHQBtn");
         cancelBtn.disabled = false;

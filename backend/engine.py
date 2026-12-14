@@ -107,7 +107,10 @@ class FiboTurboEngine:
         self.last_peak_vram_mb = None
         self.last_edit_region = None
         self.last_hq_stats = None
+        self.last_vhr_global_image = None
         self._last_vae_tiling_decision = None
+        self._tile_progress_callback = None
+        self._vhr_mask_selection_callback = None
         self._cancel_event = threading.Event()
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.gpu_name = self._resolve_gpu_name()
@@ -120,6 +123,28 @@ class FiboTurboEngine:
                 self.log_callback(msg)
             except Exception:
                 logger.exception("Le callback de journalisation a échoué")
+
+    def set_tile_progress_callback(self, callback):
+        self._tile_progress_callback = callback
+
+    def emit_tile_progress(self, event: dict[str, Any]):
+        if self._tile_progress_callback is None:
+            return
+        try:
+            self._tile_progress_callback(event)
+        except Exception:
+            logger.exception("Le callback de progression des tuiles a échoué")
+
+    def set_vhr_mask_selection_callback(self, callback):
+        self._vhr_mask_selection_callback = callback
+
+    def request_vhr_mask_selection(self, proposals: list[dict[str, Any]]) -> int:
+        if self._vhr_mask_selection_callback is None:
+            return len(proposals) - 1
+        selected = self._vhr_mask_selection_callback(proposals)
+        if not isinstance(selected, int) or not 0 <= selected < len(proposals):
+            raise RuntimeError("Sélection de masque VHR invalide.")
+        return selected
 
     def _resolve_gpu_name(self) -> str:
         return hardware.resolve_gpu_name(torch)

@@ -64,6 +64,7 @@
       ["Retouche IA en cours...", "AI editing in progress..."],
       ["Préparation du crop et envoi au moteur FIBO 2.0...", "Preparing the crop and sending it to the FIBO 2.0 engine..."],
       ["Demander l'annulation", "Request cancellation"],
+      ["Grille des tuiles en préparation...", "Preparing tile grid..."],
       ["Le rendu est en cours. L'interface reste disponible pour consulter le projet ou demander son arrêt.", "Rendering is in progress. The interface remains available to inspect the project or stop it."],
       ["Choisir la résolution de l’image", "Choose the image resolution"],
       ["Image originale", "Original image"],

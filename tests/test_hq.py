@@ -5,7 +5,11 @@ import numpy as np
 import torch
 from PIL import Image, ImageFilter
 
-from backend.change_mask import ChangeMasks, compute_change_masks
+from backend.change_mask import (
+    ChangeMasks,
+    compute_change_mask_proposals,
+    compute_change_masks,
+)
 from backend.engine import DEFAULT_SETTINGS, FiboTurboEngine, normalize_settings
 from backend.tiling_selective import (
     _merge_fine_details,
@@ -62,6 +66,39 @@ class HQGridTests(unittest.TestCase):
             self.assertLessEqual(x1, 2410)
             self.assertLessEqual(y1, 1620)
             self.assertLessEqual(max(x1 - x0, y1 - y0), 768)
+
+    def test_full_resolution_edit_emits_grid_and_each_completed_tile(self):
+        image = Image.new("RGB", (700, 400), (10, 20, 30))
+        mask = Image.new("L", image.size, 255)
+        events = []
+        self.engine.pipe = lambda **_kwargs: None
+        self.engine.set_tile_progress_callback(events.append)
+        self.engine._call_pipeline_adaptively = lambda **kwargs: kwargs[
+            "img_rgb"
+        ].copy()
+
+        self.engine.edit_image(
+            image=image,
+            mask=mask,
+            prompt="conserver",
+            settings={
+                "edit_mode": "tiles",
+                "hq_tile_side": 384,
+                "hq_overlap_px": 64,
+                "auto_unload_idle": False,
+            },
+        )
+
+        plan = next(event for event in events if event["kind"] == "plan")
+        completed = [event for event in events if event["kind"] == "tile"]
+        self.assertGreater(plan["total"], 1)
+        self.assertEqual(plan["total"], len(plan["tiles"]))
+        self.assertEqual(plan["total"], len(completed))
+        self.assertEqual(
+            [event["completed"] for event in completed],
+            list(range(1, len(completed) + 1)),
+        )
+        self.assertTrue(all(event["image"].size[0] > 0 for event in completed))
 
     def test_4k_and_8k_grids_never_exceed_native_bounds(self):
         for width, height in ((3840, 2160), (7680, 4320)):
@@ -255,6 +292,117 @@ class HQGridTests(unittest.TestCase):
         )
         self.assertIsNone(masks.raw.getbbox())
         self.assertIsNone(masks.selection.getbbox())
+
+    def test_change_mask_rejects_sparse_noise_but_keeps_coherent_changes(self):
+        rng = np.random.default_rng(9)
+        base = np.clip(
+            100 + rng.normal(0, 8, (192, 256, 3)), 0, 255
+        ).astype(np.uint8)
+        original = Image.fromarray(base, mode="RGB")
+        edited_array = base.astype(np.int16)
+        edited_array[70:125, 90:170] += (0, 45, -35)
+        noise_y = rng.integers(8, 184, 35)
+        noise_x = rng.integers(8, 248, 35)
+        edited_array[noise_y, noise_x] += (60, -55, 50)
+        edited = Image.fromarray(
+            np.clip(edited_array, 0, 255).astype(np.uint8), mode="RGB"
+        )
+
+        masks = compute_change_masks(
+            original, edited, diff_threshold=20, dilation_px=0, feather_px=0
+        )
+        selected = np.asarray(masks.raw) > 0
+        selected_region = selected[70:125, 90:170]
+        self.assertGreater(float(selected_region.mean()), 0.95)
+        outside = selected.copy()
+        outside[68:127, 88:172] = False
+        self.assertLess(int(outside.sum()), 20)
+
+    def test_structural_mask_proposals_range_from_precise_to_contextual(self):
+        rng = np.random.default_rng(12)
+        base = np.clip(
+            100 + rng.normal(0, 5, (192, 256, 3)), 0, 255
+        ).astype(np.uint8)
+        source = Image.fromarray(base, mode="RGB")
+        edited_array = base.astype(np.int16)
+        edited_array[90:165, 70:115] += (-50, 65, 25)
+        edited = Image.fromarray(
+            np.clip(edited_array, 0, 255).astype(np.uint8), mode="RGB"
+        )
+
+        proposals = compute_change_mask_proposals(
+            source,
+            edited,
+            diff_threshold=24,
+            dilation_px=0,
+            feather_px=0,
+        )
+
+        self.assertEqual(
+            [proposal.id for proposal in proposals],
+            ["precise", "balanced", "context"],
+        )
+        coverages = [
+            proposal.masks.stats["raw_coverage"] for proposal in proposals
+        ]
+        self.assertLess(coverages[0], 0.15)
+        self.assertLessEqual(coverages[0], coverages[1])
+        self.assertLessEqual(coverages[1], coverages[2])
+
+    def test_structural_mask_proposals_remove_resolution_scaled_micro_details(self):
+        source = Image.new("RGB", (1024, 688), (80, 100, 120))
+        edited_array = np.asarray(source, dtype=np.int16).copy()
+        edited_array[430:620, 380:650] = (205, 75, 55)
+        rng = np.random.default_rng(31)
+        for _ in range(180):
+            y = int(rng.integers(20, 410))
+            x = int(rng.integers(20, 1004))
+            edited_array[y, x] = (230, 30, 20)
+        edited = Image.fromarray(
+            np.clip(edited_array, 0, 255).astype(np.uint8), mode="RGB"
+        )
+
+        proposals = compute_change_mask_proposals(
+            source,
+            edited,
+            diff_threshold=24,
+            dilation_px=0,
+            feather_px=0,
+        )
+
+        for proposal in proposals:
+            mask = np.asarray(proposal.masks.raw) > 0
+            self.assertGreater(mask[430:620, 380:650].sum(), 1000)
+            self.assertEqual(int(mask[:410].sum()), 0)
+            self.assertGreaterEqual(
+                proposal.masks.stats["adaptive_minimum_area"], 6
+            )
+
+    def test_precise_structural_mask_keeps_only_dominant_changed_objects(self):
+        source = Image.new("RGB", (512, 384), (70, 90, 110))
+        edited_array = np.asarray(source, dtype=np.int16).copy()
+        edited_array[220:270, 300:345] = (230, 70, 50)
+        edited_array[225:280, 365:405] = (220, 80, 60)
+        rng = np.random.default_rng(44)
+        for _ in range(80):
+            y = int(rng.integers(20, 190))
+            x = int(rng.integers(20, 492))
+            side = int(rng.integers(3, 7))
+            edited_array[y:y + side, x:x + side] = (150, 120, 90)
+        edited = Image.fromarray(
+            np.clip(edited_array, 0, 255).astype(np.uint8), mode="RGB"
+        )
+
+        proposals = compute_change_mask_proposals(
+            source,
+            edited,
+            diff_threshold=20,
+            dilation_px=0,
+            feather_px=0,
+        )
+        precise = np.asarray(proposals[0].masks.raw) > 0
+        self.assertGreater(precise[220:280, 300:405].sum(), 1200)
+        self.assertEqual(int(precise[:190].sum()), 0)
 
     def test_change_mask_limit_precedes_dilation_and_feathering(self):
         original = Image.new("RGB", (64, 64), (20, 30, 40))
@@ -1124,6 +1272,54 @@ class HQEditingTests(unittest.TestCase):
         self.assertFalse(self.engine.last_hq_stats["change_mask"]["limited_to_user_mask"])
         self.assertNotEqual(result.getpixel((200, 200)), image.getpixel((200, 200)))
 
+    def test_global_hr_computes_change_mask_at_global_work_resolution(self):
+        image = Image.new("RGB", (1600, 1200), (20, 30, 40))
+        mask = Image.new("L", image.size, 255)
+        calls = []
+
+        def fake_pipeline(**kwargs):
+            calls.append(kwargs)
+            output = kwargs["img_rgb"].copy()
+            if len(calls) == 1:
+                output.paste(
+                    (180, 90, 60),
+                    (
+                        output.width // 3,
+                        output.height // 3,
+                        output.width * 2 // 3,
+                        output.height * 2 // 3,
+                    ),
+                )
+            return output
+
+        self.engine._call_pipeline_adaptively = fake_pipeline
+        self.engine.edit_image(
+            image=image,
+            mask=mask,
+            prompt="modifier le centre",
+            settings={
+                "edit_mode": "global_then_hr_tiles",
+                "hr_global_max_side": 512,
+                "hq_tile_side": 512,
+                "hr_diff_threshold": 24,
+                "hr_dilation_px": 0,
+                "hr_feather_px": 0,
+                "hr_tile_min_coverage": 0.0,
+                "auto_unload_idle": False,
+            },
+        )
+
+        stats = self.engine.last_hq_stats
+        self.assertEqual(stats["change_mask"]["analysis_size"], [512, 384])
+        self.assertEqual(stats["change_mask"]["global_size"], [512, 384])
+        self.assertGreater(stats["global_scale_factor"], 3.0)
+        self.assertLess(stats["change_mask"]["raw_coverage"], 0.25)
+        bbox = stats["change_mask"]["selection_bbox"]
+        self.assertGreaterEqual(bbox[0], 525)
+        self.assertGreaterEqual(bbox[1], 395)
+        self.assertLessEqual(bbox[2], 1075)
+        self.assertLessEqual(bbox[3], 805)
+
     def test_global_hr_empty_change_mask_skips_all_hr_tiles(self):
         image = Image.new("RGB", (700, 500), (12, 24, 36))
         mask = Image.new("L", image.size, 255)
@@ -1150,6 +1346,79 @@ class HQEditingTests(unittest.TestCase):
         self.assertTrue(self.engine.last_hq_stats["empty_mask"])
         np.testing.assert_array_equal(np.asarray(result), np.asarray(image))
 
+    def test_global_hr_emits_upstream_passes_before_tile_grid(self):
+        image = Image.new("RGB", (800, 500), (12, 24, 36))
+        mask = Image.new("L", image.size, 255)
+        events = []
+        calls = []
+
+        def fake_pipeline(**kwargs):
+            calls.append(kwargs)
+            output = kwargs["img_rgb"].copy()
+            output.paste(
+                (180, 160, 140),
+                (
+                    output.width // 4,
+                    output.height // 4,
+                    output.width * 3 // 4,
+                    output.height * 3 // 4,
+                ),
+            )
+            return output
+
+        self.engine._call_pipeline_adaptively = fake_pipeline
+        self.engine.set_tile_progress_callback(events.append)
+        self.engine.edit_image(
+            image=image,
+            mask=mask,
+            prompt="changer le centre",
+            settings={
+                "edit_mode": "global_then_hr_tiles",
+                "max_edit_side": 512,
+                "hr_global_max_side": 512,
+                "hq_tile_side": 512,
+                "hq_overlap_px": 64,
+                "hr_diff_threshold": 20,
+                "hr_dilation_px": 0,
+                "hr_feather_px": 0,
+                "hr_tile_min_coverage": 0.0,
+                "auto_unload_idle": False,
+            },
+        )
+
+        stages = [
+            event["stage"] for event in events if event["kind"] == "stage"
+        ]
+        self.assertLess(stages.index("global_start"), stages.index("global_complete"))
+        self.assertLess(stages.index("global_complete"), stages.index("change_mask"))
+        self.assertLess(
+            next(
+                index
+                for index, event in enumerate(events)
+                if event["kind"] == "stage"
+                and event["stage"] == "change_mask"
+            ),
+            next(index for index, event in enumerate(events) if event["kind"] == "plan"),
+        )
+        global_preview = next(
+            event
+            for event in events
+            if event["kind"] == "stage" and event["stage"] == "global_complete"
+        )
+        self.assertEqual(global_preview["box"], [0, 0, 800, 500])
+        self.assertEqual(global_preview["image"].size, image.size)
+        self.assertIn("VHR 1/4", global_preview["label"])
+        mask_preview = next(
+            event
+            for event in events
+            if event["kind"] == "stage" and event["stage"] == "change_mask"
+        )
+        mask_pixels = np.asarray(mask_preview["image"])
+        self.assertTrue(
+            np.any(np.all(mask_pixels == (244, 63, 94), axis=2))
+        )
+        self.assertEqual(stages[-1], "complete")
+
     def test_selective_hr_composite_has_no_tile_boundary_seam(self):
         width, height = 768, 512
         y, x = np.indices((height, width))
@@ -1171,6 +1440,8 @@ class HQEditingTests(unittest.TestCase):
         self.engine._call_pipeline_adaptively = (
             lambda **kwargs: kwargs["img_rgb"].copy()
         )
+        progress_events = []
+        self.engine.set_tile_progress_callback(progress_events.append)
 
         result, _regions, stats = run_selective_hr_tiles(
             self.engine,
@@ -1196,6 +1467,14 @@ class HQEditingTests(unittest.TestCase):
             - np.asarray(expected).astype(np.int16)
         )
         self.assertGreaterEqual(stats["active_tiles"], 2)
+        progress_plan = next(
+            event for event in progress_events if event["kind"] == "plan"
+        )
+        self.assertEqual(progress_plan["mode"], "global_then_hr_tiles")
+        self.assertEqual(
+            len([event for event in progress_events if event["kind"] == "tile"]),
+            stats["active_tiles"],
+        )
         self.assertLessEqual(int(difference.max()), 1)
         self.assertLessEqual(float(difference[80:430, 410:520].mean()), 1.0)
 

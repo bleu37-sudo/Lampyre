@@ -38,6 +38,25 @@ def run_full_resolution_edit(
         active_tiles = engine.get_active_tiles(grid, mask_full_l, has_mask_pixels)
         plans.append((crop_box, grid, active_tiles))
     total_tiles = sum(len(active_tiles) for _, _, active_tiles in plans)
+    engine.emit_tile_progress({
+        "kind": "plan",
+        "mode": "tiles",
+        "image_size": [full_rgb.width, full_rgb.height],
+        "tile_side": int(tile_side),
+        "overlap_px": int(overlap_px),
+        "total": total_tiles,
+        "tiles": [
+            {
+                "index": index,
+                "row": tile["row"],
+                "col": tile["col"],
+                "box": list(tile["box"]),
+            }
+            for index, tile in enumerate(
+                tile for _, _, active_tiles in plans for tile in active_tiles
+            )
+        ],
+    })
 
     for crop_box, grid, active_tiles in plans:
         engine._check_cancelled()
@@ -137,10 +156,8 @@ def run_full_resolution_edit(
                     raw_out_rgb = raw_out_rgb.resize(
                         (gpu_w, gpu_h), Image.Resampling.LANCZOS
                     )
-                patch_bytes = np.asarray(
-                    raw_out_rgb.crop((0, 0, native_w, native_h)),
-                    dtype=np.uint8,
-                ).tobytes()
+                completed_patch = raw_out_rgb.crop((0, 0, native_w, native_h))
+                patch_bytes = np.asarray(completed_patch, dtype=np.uint8).tobytes()
                 tile_records.append({
                     "local_box": local_box,
                     "row": tile["row"],
@@ -154,8 +171,26 @@ def run_full_resolution_edit(
                     "gpu_size": [gpu_w, gpu_h],
                     "seed": tile_seed,
                 })
+                engine.emit_tile_progress({
+                    "kind": "tile",
+                    "mode": "tiles",
+                    "index": processed_tiles - 1,
+                    "completed": processed_tiles,
+                    "total": total_tiles,
+                    "box": list(tile["box"]),
+                    "image": completed_patch,
+                })
 
-                del patch_bytes, raw_out_rgb, raw_out, img_in, mask_in, work_img, work_mask
+                del (
+                    patch_bytes,
+                    completed_patch,
+                    raw_out_rgb,
+                    raw_out,
+                    img_in,
+                    mask_in,
+                    work_img,
+                    work_mask,
+                )
                 if processed_tiles % 4 == 0:
                     gc.collect()
                 if (

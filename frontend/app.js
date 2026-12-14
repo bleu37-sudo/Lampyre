@@ -1,6 +1,8 @@
     const imgCanvas = document.getElementById("imageCanvas");
+    const progressCanvas = document.getElementById("progressCanvas");
     const maskCanvas = document.getElementById("maskCanvas");
     const imgCtx = imgCanvas.getContext("2d");
+    const progressCtx = progressCanvas.getContext("2d");
     const maskCtx = maskCanvas.getContext("2d");
 
     const brushSizeInput = document.getElementById("brushSize");
@@ -738,6 +740,7 @@
       documentWorkSize = null;
       imgCanvas.width = maskCanvas.width = 0;
       imgCanvas.height = maskCanvas.height = 0;
+      clearTileProgress();
       document.getElementById("compareOverlay").style.display = "none";
       document.getElementById("compareBar").style.display = "none";
       document.getElementById("compareToggleBtn").classList.remove("active");
@@ -757,6 +760,7 @@
     }
 
     const mainArea = document.getElementById("mainArea");
+    const contentShell = document.querySelector(".content-shell");
     const dropBox = document.getElementById("dropBox");
     const maskToolbar = document.getElementById("maskToolbar");
     const maskToolbarDragHandle = document.getElementById("maskToolbarDragHandle");
@@ -764,7 +768,7 @@
 
     function moveMaskToolbar(clientX, clientY) {
       if (!maskToolbarDrag) return;
-      const areaRect = mainArea.getBoundingClientRect();
+      const areaRect = contentShell.getBoundingClientRect();
       const toolbarRect = maskToolbar.getBoundingClientRect();
       const left = Math.max(
         0,
@@ -788,7 +792,7 @@
     maskToolbarDragHandle.addEventListener("pointerdown", (event) => {
       if (isProcessing || (event.pointerType === "mouse" && event.button !== 0)) return;
       event.preventDefault();
-      const areaRect = mainArea.getBoundingClientRect();
+      const areaRect = contentShell.getBoundingClientRect();
       const toolbarRect = maskToolbar.getBoundingClientRect();
       maskToolbarDrag = {
         pointerId: event.pointerId,
@@ -801,6 +805,22 @@
       maskToolbar.classList.add("dragging");
       maskToolbarDragHandle.setPointerCapture(event.pointerId);
     });
+
+    function keepMaskToolbarInBounds() {
+      if (!maskToolbar.style.left || !maskToolbar.style.top) return;
+      const areaRect = contentShell.getBoundingClientRect();
+      const toolbarRect = maskToolbar.getBoundingClientRect();
+      const left = Math.max(
+        0,
+        Math.min(areaRect.width - toolbarRect.width, toolbarRect.left - areaRect.left)
+      );
+      const top = Math.max(
+        0,
+        Math.min(areaRect.height - toolbarRect.height, toolbarRect.top - areaRect.top)
+      );
+      maskToolbar.style.left = `${left}px`;
+      maskToolbar.style.top = `${top}px`;
+    }
 
     maskToolbarDragHandle.addEventListener("pointermove", (event) => {
       if (!maskToolbarDrag || maskToolbarDrag.pointerId !== event.pointerId) return;
@@ -818,6 +838,7 @@
 
     maskToolbarDragHandle.addEventListener("pointerup", stopMaskToolbarDrag);
     maskToolbarDragHandle.addEventListener("pointercancel", stopMaskToolbarDrag);
+    window.addEventListener("resize", keepMaskToolbarInBounds);
     maskToolbarDragHandle.addEventListener("keydown", (event) => {
       const step = event.shiftKey ? 24 : 8;
       const offsets = {
