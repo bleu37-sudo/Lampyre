@@ -36,6 +36,7 @@ from huggingface_hub import constants as hf_constants
 from huggingface_hub import snapshot_download
 from PIL import Image, ImageCms, ImageOps
 
+from backend import hardware
 from backend.config import DATA_DIR, DEFAULT_SETTINGS, load_config, normalize_settings
 from backend.low_vram.manager import LowVRAMManager
 
@@ -842,8 +843,13 @@ def apply_sr_memory_optimizations(
                     record_stream=False,
                     low_cpu_mem_usage=True,
                 )
+            vae_resident = (
+                bool(legacy_spec.vae_resident_cuda)
+                if legacy_spec is not None
+                else profile != "6gb"
+            )
             if getattr(pipe, "vae", None) is not None:
-                if profile == "6gb":
+                if not vae_resident:
                     apply_group_offloading(
                         pipe.vae,
                         onload_device=cuda_dev,
@@ -855,10 +861,11 @@ def apply_sr_memory_optimizations(
                     )
                 else:
                     pipe.vae.to(cuda_dev)
-            mode = f"async_stream_offload ({profile})"
-            vae_note = "VAE déchargé" if profile == "6gb" else "VAE sur CUDA"
+            mode_tag = legacy_spec.tier if legacy_spec is not None else profile
+            mode = f"async_stream_offload ({mode_tag})"
+            vae_note = "VAE sur CUDA" if vae_resident else "VAE déchargé"
             notify(
-                f"[SR GPU {profile.upper()}] Streaming asynchrone CUDA activé "
+                f"[SR GPU {mode_tag.upper()}] Streaming asynchrone CUDA activé "
                 f"(transformer=stream async, {vae_note})."
             )
             return None, mode
@@ -960,13 +967,20 @@ def upscale_image(
             if progress_callback:
                 progress_callback(msg)
 
+        legacy_spec = (
+            engine._resolve_legacy_gtx_spec(cfg_settings)
+            if hasattr(engine, "_resolve_legacy_gtx_spec")
+            else None
+        )
+
         def run_call():
-            return engine.sr_pipe(
-                rgb_image,
-                upscale_factor=factor,
-                cancel_check=engine._check_cancelled,
-                progress_callback=on_tile_progress,
-            )
+            with hardware.legacy_cuda_math_context(torch, legacy_spec):
+                return engine.sr_pipe(
+                    rgb_image,
+                    upscale_factor=factor,
+                    cancel_check=engine._check_cancelled,
+                    progress_callback=on_tile_progress,
+                )
 
         if engine.sr_low_vram_manager is not None:
             result = engine.sr_low_vram_manager.run_pipeline_call(run_call)

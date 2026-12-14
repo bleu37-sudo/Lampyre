@@ -70,10 +70,10 @@ LEGACY_GTX_SPECS: dict[str, LegacyGTXSpec] = {
         default_max_edit_side=768,
         text_encoder_image_size=512,
         vram_cap_ratio=0.88,
-        vram_cap_max_mb=6800.0,
-        vae_resident_cuda=True,
-        transformer_blocks_per_group=2,
-        transformer_blocks_min_free_mb=6200.0,
+        vram_cap_max_mb=6400.0,
+        vae_resident_cuda=False,
+        transformer_blocks_per_group=1,
+        transformer_blocks_min_free_mb=0.0,
         prefetch_blocks=1,
         pin_text_encoder=True,
         sdpa_mode="pascal_fp32_accumulate",
@@ -181,10 +181,80 @@ def legacy_cuda_math_context(
             logger.debug("Contexte SDPA dédié ignoré: %s", exc)
             sdpa_ctx = nullcontext()
 
+    functional_mod = getattr(
+        getattr(torch_module, "nn", None), "functional", None
+    )
+    orig_sdpa = getattr(functional_mod, "scaled_dot_product_attention", None)
+    if callable(orig_sdpa) and functional_mod is not None:
+        chunk_size = 256
+        always_chunk = bool(legacy_spec.enable_attention_slicing)
+        float32_dtype = getattr(torch_module, "float32", None)
+
+        def _chunked_sdpa(
+            query,
+            key,
+            value,
+            attn_mask=None,
+            dropout_p=0.0,
+            is_causal=False,
+            scale=None,
+            **kwargs,
+        ):
+            needs_chunk = always_chunk or (
+                getattr(query, "dtype", None) == float32_dtype
+                or (getattr(query, "ndim", 0) >= 1 and query.size(-1) > 256)
+            )
+            if (
+                not needs_chunk
+                or is_causal
+                or dropout_p != 0.0
+                or getattr(query, "ndim", 0) < 3
+                or query.size(-2) <= chunk_size
+            ):
+                return orig_sdpa(
+                    query,
+                    key,
+                    value,
+                    attn_mask=attn_mask,
+                    dropout_p=dropout_p,
+                    is_causal=is_causal,
+                    scale=scale,
+                    **kwargs,
+                )
+            q_len = query.size(-2)
+            outputs = []
+            for start in range(0, q_len, chunk_size):
+                end = min(start + chunk_size, q_len)
+                q_slice = query[..., start:end, :]
+                mask_slice = attn_mask
+                if (
+                    attn_mask is not None
+                    and getattr(attn_mask, "ndim", 0) >= 2
+                    and attn_mask.size(-2) == q_len
+                ):
+                    mask_slice = attn_mask[..., start:end, :]
+                outputs.append(
+                    orig_sdpa(
+                        q_slice,
+                        key,
+                        value,
+                        attn_mask=mask_slice,
+                        dropout_p=dropout_p,
+                        is_causal=False,
+                        scale=scale,
+                        **kwargs,
+                    )
+                )
+            return torch_module.cat(outputs, dim=-2)
+
+        functional_mod.scaled_dot_product_attention = _chunked_sdpa
+
     try:
         with sdpa_ctx:
             yield
     finally:
+        if callable(orig_sdpa) and functional_mod is not None:
+            functional_mod.scaled_dot_product_attention = orig_sdpa
         if has_fp16_reduction and prev_fp16_reduction is not None:
             try:
                 matmul_backend.allow_fp16_reduced_precision_reduction = (

@@ -1482,6 +1482,11 @@ class FiboTurboEngine:
                 kwargs["prompt_embeds_mask"] = embeds_mask
             elif "text_ids" in accepted and embeds_mask is not None:
                 kwargs["text_ids"] = embeds_mask
+            if self.device == "cuda" and torch.cuda.is_available():
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
         except Exception as exc:
             logger.debug("Cache prompt_embeds ignoré (%s), appel standard conservé.", exc)
 

@@ -291,14 +291,18 @@ class LowVRAMManager:
                 self.managed_modules.add("transformer")
                 self.strategy = f"block_stream_profile_{self.profile.index}"
             elif transformer is not None:
+                group_size = max(1, self.profile.resident_transformer_blocks or 1)
+                if self.legacy_spec is not None:
+                    group_size = min(
+                        group_size,
+                        max(1, int(self.legacy_spec.transformer_blocks_per_group)),
+                    )
                 self.offloader(
                     transformer,
                     onload_device=cuda,
                     offload_device=cpu,
                     offload_type="block_level",
-                    num_blocks_per_group=max(
-                        1, self.profile.resident_transformer_blocks or 1
-                    ),
+                    num_blocks_per_group=group_size,
                     non_blocking=True,
                     use_stream=self.profile.block_streaming,
                     record_stream=bool(self.settings.get("record_stream", False)),

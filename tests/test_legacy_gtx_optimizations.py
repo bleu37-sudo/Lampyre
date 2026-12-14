@@ -150,6 +150,38 @@ class LegacyGTXMathAndOffloadTests(unittest.TestCase):
             self.assertTrue(matmul.allow_fp16_reduced_precision_reduction)
         self.assertEqual(entered_backends, [["efficient", "math"]])
 
+    def test_pascal_chunked_sdpa_matches_reference_and_restores_original(self):
+        spec_1070ti = hardware.LEGACY_GTX_SPECS["gtx_1070_ti"]
+        self.assertFalse(spec_1070ti.vae_resident_cuda)
+        self.assertEqual(spec_1070ti.transformer_blocks_per_group, 1)
+
+        torch.manual_seed(0)
+        q = torch.randn(1, 2, 1100, 16)
+        k = torch.randn(1, 2, 1100, 16)
+        v = torch.randn(1, 2, 1100, 16)
+        mask_full = torch.zeros(1, 1, 1100, 1100)
+        mask_bcast = torch.zeros(1, 1, 1, 1100)
+
+        orig_fn = torch.nn.functional.scaled_dot_product_attention
+        ref_none = orig_fn(q, k, v)
+        ref_full = orig_fn(q, k, v, attn_mask=mask_full)
+        ref_bcast = orig_fn(q, k, v, attn_mask=mask_bcast)
+
+        with hardware.legacy_cuda_math_context(torch, spec_1070ti):
+            self.assertIsNot(torch.nn.functional.scaled_dot_product_attention, orig_fn)
+            out_none = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+            out_full = torch.nn.functional.scaled_dot_product_attention(
+                q, k, v, attn_mask=mask_full
+            )
+            out_bcast = torch.nn.functional.scaled_dot_product_attention(
+                q, k, v, attn_mask=mask_bcast
+            )
+
+        self.assertIs(torch.nn.functional.scaled_dot_product_attention, orig_fn)
+        self.assertTrue(torch.allclose(out_none, ref_none, atol=1e-5))
+        self.assertTrue(torch.allclose(out_full, ref_full, atol=1e-5))
+        self.assertTrue(torch.allclose(out_bcast, ref_bcast, atol=1e-5))
+
     def test_pin_budget_respects_limit_and_handles_pin_failure(self):
         t = torch.zeros(16, dtype=torch.float32)  # 64 bytes
         budget_small = offload.PinBudget(32)
