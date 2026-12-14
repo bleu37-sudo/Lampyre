@@ -1759,13 +1759,26 @@ class FiboTurboEngine:
         )
 
     @staticmethod
-    def _tile_axis_spans(length: int, tile_side: int, overlap_px: int) -> list[tuple[int, int]]:
-        return tiling.tile_axis_spans(length, tile_side, overlap_px)
+    def _tile_axis_spans(
+        length: int,
+        tile_side: int,
+        overlap_px: int,
+        focus_center: float | None = None,
+    ) -> list[tuple[int, int]]:
+        return tiling.tile_axis_spans(
+            length, tile_side, overlap_px, focus_center=focus_center
+        )
 
     def build_full_resolution_tile_grid(
-        self, crop_box: tuple[int, int, int, int], tile_side: int, overlap_px: int
+        self,
+        crop_box: tuple[int, int, int, int],
+        tile_side: int,
+        overlap_px: int,
+        focus_box: tuple[int, int, int, int] | None = None,
     ) -> list[dict]:
-        return tiling.build_grid(crop_box, tile_side, overlap_px)
+        return tiling.build_grid(
+            crop_box, tile_side, overlap_px, focus_box=focus_box
+        )
 
     def get_active_tiles(
         self,
@@ -2015,7 +2028,13 @@ class FiboTurboEngine:
         height: int,
         generator,
         reference_count: int = 1,
+        prompt_context: str = "inférence",
     ) -> Image.Image:
+        prompt_for_log = str(prompt).replace("\r", "\\r").replace("\n", "\\n")
+        self.emit_log(
+            f"[FIBO PROMPT | {prompt_context} | {width}x{height}] "
+            f"{prompt_for_log}"
+        )
         accepted = self._get_pipe_call_params()
 
         masked_img = self._build_masked_overlay(img_rgb, mask_l)

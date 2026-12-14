@@ -34,7 +34,27 @@ def run_full_resolution_edit(
     effective_reference_count = max(1, min(4, int(reference_count)))
     plans = []
     for crop_box in crop_boxes:
-        grid = engine.build_full_resolution_tile_grid(crop_box, tile_side, overlap_px)
+        x0, y0, x1, y1 = crop_box
+        mask_bbox = (
+            mask_full_l.crop(crop_box).point(
+                lambda value: 255 if value >= 128 else 0
+            ).getbbox()
+            if has_mask_pixels
+            else None
+        )
+        focus_box = (
+            (
+                x0 + mask_bbox[0],
+                y0 + mask_bbox[1],
+                x0 + mask_bbox[2],
+                y0 + mask_bbox[3],
+            )
+            if mask_bbox is not None
+            else None
+        )
+        grid = engine.build_full_resolution_tile_grid(
+            crop_box, tile_side, overlap_px, focus_box=focus_box
+        )
         active_tiles = engine.get_active_tiles(grid, mask_full_l, has_mask_pixels)
         plans.append((crop_box, grid, active_tiles))
     total_tiles = sum(len(active_tiles) for _, _, active_tiles in plans)
@@ -149,6 +169,11 @@ def run_full_resolution_edit(
                         height=gpu_h,
                         generator=generator,
                         reference_count=effective_reference_count,
+                        prompt_context=(
+                            f"HQ tuile {processed_tiles + 1}/"
+                            f"{total_tiles or len(active_tiles)} "
+                            f"@ ({tx0},{ty0})"
+                        ),
                     )
                 engine._check_cancelled()
                 raw_out_rgb = raw_out if raw_out.mode == "RGB" else raw_out.convert("RGB")

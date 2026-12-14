@@ -19,14 +19,17 @@ from backend.low_vram.tiling_adapter import apply_vae_tiling, decide_vae_tiling
 
 
 DETAIL_PROMPT = (
-    "Upscale and restore crisp high-resolution details, fine textures, and natural "
-    "sharpness to match the finest detail level of the surrounding original photograph. "
-    "Preserve all existing shapes, subjects, positions, and colors exactly. "
-    "Do not add, remove, replace, or duplicate any objects."
+    "Refine only the masked area of this already-edited image. Preserve the current "
+    "composition exactly and keep the visible result unchanged wherever possible. "
+    "Blend the transition into the immediately adjacent area by matching its local "
+    "color, tone, blur, perspective, and irregular photographic structure. Do not "
+    "enhance sharpness, add grain, invent fine detail, or create any repeated pattern, "
+    "checkerboard, texture tiling, speckle, line, graphic, text, or new object."
 )
 DETAIL_RADIUS = 8.0
 DETAIL_RADIUS_MIN = 6.0
 DETAIL_RADIUS_MAX = 20.0
+MASK_PREVIEW_MAX_SIDE = 1600
 
 
 @dataclass(frozen=True)
@@ -91,6 +94,30 @@ def _detail_radius_for_scale(scale_factor: float) -> float:
     return max(
         DETAIL_RADIUS_MIN,
         min(DETAIL_RADIUS_MAX, float(scale_factor) * 3.0),
+    )
+
+
+def _build_full_mask_preview(
+    image: Image.Image, selection: Image.Image
+) -> Image.Image:
+    scale = min(
+        1.0,
+        MASK_PREVIEW_MAX_SIDE / float(max(image.width, image.height)),
+    )
+    preview_size = (
+        max(1, int(round(image.width * scale))),
+        max(1, int(round(image.height * scale))),
+    )
+    base = image.convert("RGB").resize(
+        preview_size, Image.Resampling.LANCZOS
+    )
+    preview_selection = selection.resize(
+        preview_size, Image.Resampling.NEAREST
+    )
+    return Image.composite(
+        Image.new("RGB", preview_size, (244, 63, 94)),
+        base,
+        preview_selection,
     )
 
 
@@ -171,6 +198,7 @@ def run_global_edit_pass(
             height=work_size[1],
             generator=generator,
             reference_count=reference_count,
+            prompt_context="VHR passe globale 1/4",
         )
     engine._check_cancelled()
     if edited_work.mode != "RGB":
@@ -263,7 +291,10 @@ def _select_active_tiles(
     minimum_coverage: float,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     grid = engine.build_full_resolution_tile_grid(
-        (0, 0, full_rgb.width, full_rgb.height), tile_side, overlap_px
+        (0, 0, full_rgb.width, full_rgb.height),
+        tile_side,
+        overlap_px,
+        focus_box=selection_mask.getbbox(),
     )
     return grid, engine.get_active_tiles(
         grid,
@@ -365,7 +396,7 @@ def run_selective_hr_tiles(
             tx0, ty0, tx1, ty1 = tile["box"]
             native_w, native_h = tx1 - tx0, ty1 - ty0
             work_image = guidance_hr.crop(tile["box"]).convert("RGB")
-            work_mask = Image.new("L", (native_w, native_h), 0)
+            work_mask = masks.selection.crop(tile["box"]).convert("L")
             gpu_w, gpu_h = engine._tile_gpu_dimensions(
                 native_w, native_h, tile_side
             )
@@ -400,6 +431,10 @@ def run_selective_hr_tiles(
                     height=gpu_h,
                     generator=generator,
                     reference_count=max(1, min(4, int(reference_count))),
+                    prompt_context=(
+                        f"VHR tuile HR {tile_index + 1}/"
+                        f"{len(active_tiles)} @ ({tx0},{ty0})"
+                    ),
                 )
             engine._check_cancelled()
             if raw_out.size != (gpu_w, gpu_h):
@@ -410,6 +445,11 @@ def run_selective_hr_tiles(
                 work_image,
                 raw_out.convert("RGB").crop((0, 0, native_w, native_h)),
                 radius=detail_radius,
+            )
+            progress_patch = Image.composite(
+                patch,
+                full_rgb.crop(tile["box"]).convert("RGB"),
+                masks.alpha.crop(tile["box"]),
             )
             patch_bytes = np.asarray(patch, dtype=np.uint8).tobytes()
             record = {
@@ -435,11 +475,12 @@ def run_selective_hr_tiles(
                 "completed": tile_index + 1,
                 "total": len(active_tiles),
                 "box": list(tile["box"]),
-                "image": patch.copy(),
+                "image": progress_patch,
             })
             del (
                 raw_out,
                 patch,
+                progress_patch,
                 image_in,
                 mask_in,
                 work_image,
@@ -612,12 +653,9 @@ def run_global_then_hr_edit(
     engine.last_vhr_global_image = global_result.edited_work.copy()
     proposal_events = []
     for index, (proposal, projected_masks) in enumerate(projected_proposals):
-        preview_bbox = projected_masks.selection.getbbox() or (0, 0, 1, 1)
-        preview_base = global_result.edited_hr.crop(preview_bbox)
-        preview = Image.composite(
-            Image.new("RGB", preview_base.size, (244, 63, 94)),
-            preview_base,
-            projected_masks.selection.crop(preview_bbox),
+        preview_bbox = (0, 0, full_rgb.width, full_rgb.height)
+        preview = _build_full_mask_preview(
+            global_result.edited_hr, projected_masks.selection
         )
         proposal_events.append({
             "index": index,
@@ -632,12 +670,8 @@ def run_global_then_hr_edit(
     mask_bbox = masks.selection.getbbox()
     if mask_bbox:
         mx0, my0, mx1, my1 = mask_bbox
-        mask_preview_base = global_result.edited_hr.crop(mask_bbox)
-        mask_preview_mask = masks.selection.crop(mask_bbox)
-        mask_preview = Image.composite(
-            Image.new("RGB", mask_preview_base.size, (244, 63, 94)),
-            mask_preview_base,
-            mask_preview_mask,
+        mask_preview = _build_full_mask_preview(
+            global_result.edited_hr, masks.selection
         )
         mask_event = {
             "kind": "stage",
@@ -650,7 +684,7 @@ def run_global_then_hr_edit(
                 "VHR 2/4 — masque de différences calculé "
                 f"({mx1 - mx0}×{my1 - my0} px)"
             ),
-            "box": list(mask_bbox),
+            "box": [0, 0, full_rgb.width, full_rgb.height],
             "image": mask_preview,
         }
     else:

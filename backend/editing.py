@@ -451,6 +451,10 @@ def edit_image(
             height=target_h,
             generator=generator,
             reference_count=reference_count,
+            prompt_context=(
+                f"standard région {box_idx + 1}/{len(crop_boxes)} "
+                f"@ ({x0},{y0})"
+            ),
         )
         engine._check_cancelled()
         if padded_input:

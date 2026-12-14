@@ -13,6 +13,7 @@ from backend.change_mask import (
 from backend.engine import DEFAULT_SETTINGS, FiboTurboEngine, normalize_settings
 from backend.tiling_selective import (
     _merge_fine_details,
+    run_global_then_hr_edit,
     run_selective_hr_tiles,
 )
 
@@ -67,6 +68,36 @@ class HQGridTests(unittest.TestCase):
             self.assertLessEqual(y1, 1620)
             self.assertLessEqual(max(x1 - x0, y1 - y0), 768)
 
+    def test_grid_centers_a_tile_around_the_sensitive_mask_area(self):
+        focus_box = (720, 620, 820, 720)
+        grid = self.engine.build_full_resolution_tile_grid(
+            (0, 0, 1600, 1400),
+            768,
+            96,
+            focus_box=focus_box,
+        )
+
+        containing = [
+            tile
+            for tile in grid
+            if (
+                tile["box"][0] <= focus_box[0]
+                and tile["box"][1] <= focus_box[1]
+                and tile["box"][2] >= focus_box[2]
+                and tile["box"][3] >= focus_box[3]
+            )
+        ]
+        self.assertTrue(containing)
+        self.assertTrue(any(
+            min(
+                focus_box[0] - tile["box"][0],
+                focus_box[1] - tile["box"][1],
+                tile["box"][2] - focus_box[2],
+                tile["box"][3] - focus_box[3],
+            ) >= 200
+            for tile in containing
+        ))
+
     def test_full_resolution_edit_emits_grid_and_each_completed_tile(self):
         image = Image.new("RGB", (700, 400), (10, 20, 30))
         mask = Image.new("L", image.size, 255)
@@ -99,6 +130,36 @@ class HQGridTests(unittest.TestCase):
             list(range(1, len(completed) + 1)),
         )
         self.assertTrue(all(event["image"].size[0] > 0 for event in completed))
+
+    def test_fibo_pipeline_logs_every_exact_prompt_with_context(self):
+        logs = []
+        self.engine.log_callback = logs.append
+        self.engine.pipe = lambda **kwargs: kwargs["image"].copy()
+        self.engine._get_pipe_call_params = lambda: {"prompt", "image"}
+        image = Image.new("RGB", (32, 24), (10, 20, 30))
+        mask = Image.new("L", image.size, 255)
+        prompt = "Remove the object.\nKeep the surrounding background."
+
+        self.engine._call_pipeline_adaptively(
+            prompt=prompt,
+            img_rgb=image,
+            mask_l=mask,
+            steps=2,
+            guidance_scale=1.0,
+            width=image.width,
+            height=image.height,
+            generator=None,
+            prompt_context="VHR tuile HR 2/7 @ (64,128)",
+        )
+
+        prompt_logs = [line for line in logs if line.startswith("[FIBO PROMPT")]
+        self.assertEqual(len(prompt_logs), 1)
+        self.assertIn("VHR tuile HR 2/7 @ (64,128)", prompt_logs[0])
+        self.assertIn("32x24", prompt_logs[0])
+        self.assertIn(
+            "Remove the object.\\nKeep the surrounding background.",
+            prompt_logs[0],
+        )
 
     def test_4k_and_8k_grids_never_exceed_native_bounds(self):
         for width, height in ((3840, 2160), (7680, 4320)):
@@ -592,6 +653,67 @@ class HQEditingTests(unittest.TestCase):
             gpu_w, gpu_h = tile["gpu_size"]
             self.assertGreaterEqual(gpu_w, x1 - x0)
             self.assertGreaterEqual(gpu_h, y1 - y0)
+
+    def test_vhr_mask_proposals_preview_the_full_image(self):
+        image = Image.new("RGB", (900, 600), (20, 30, 40))
+        mask = Image.new("L", image.size, 0)
+        mask.paste(255, (300, 180, 600, 420))
+        captured = []
+
+        def fake_pipeline(**kwargs):
+            edited = kwargs["img_rgb"].copy()
+            work_w, work_h = edited.size
+            edited.paste(
+                (220, 80, 50),
+                (
+                    work_w // 3,
+                    work_h // 3,
+                    (work_w * 2) // 3,
+                    (work_h * 2) // 3,
+                ),
+            )
+            return edited
+
+        def choose_mask(proposals):
+            captured.extend(proposals)
+            return 0
+
+        self.engine._call_pipeline_adaptively = fake_pipeline
+        self.engine.set_vhr_mask_selection_callback(choose_mask)
+        with patch(
+            "backend.tiling_selective.run_selective_hr_tiles",
+            return_value=(
+                image.copy(),
+                [],
+                {"active_tiles": 0, "grid_tiles": 0, "tiles": []},
+            ),
+        ):
+            run_global_then_hr_edit(
+                self.engine,
+                full_rgb=image,
+                mask_full_l=mask,
+                prompt="changer les couleurs",
+                steps=1,
+                guidance_scale=1.0,
+                seed=1,
+                reference_count=1,
+                tile_sides=[512],
+                overlap_px=64,
+                global_max_side=512,
+                diff_threshold=0.04,
+                dilation_px=0,
+                mask_feather_px=0,
+                tile_min_coverage=0.0,
+                has_mask_pixels=True,
+                fallback_to_current=True,
+            )
+
+        self.assertEqual(len(captured), 3)
+        self.assertTrue(all(
+            proposal["image"].size == image.size
+            and proposal["box"] == [0, 0, image.width, image.height]
+            for proposal in captured
+        ))
 
     def test_unmasked_large_edit_automatically_preserves_native_quality(self):
         image = Image.new("RGB", (1536, 1024), (20, 30, 40))
@@ -1538,9 +1660,15 @@ class HQEditingTests(unittest.TestCase):
         )
         self.assertGreater(len(calls), 2)
         self.assertEqual(calls[0]["prompt"], "replace the woman with a panda")
+        self.assertEqual(calls[0]["prompt_context"], "VHR passe globale 1/4")
         for call in calls[1:]:
+            self.assertTrue(call["prompt_context"].startswith("VHR tuile HR "))
             self.assertNotIn("panda", call["prompt"])
-            self.assertIsNone(call["mask_l"].getbbox())
+            self.assertIn("Do not enhance sharpness", call["prompt"])
+            self.assertIn("repeated pattern", call["prompt"])
+            self.assertNotIn("crisp high-resolution details", call["prompt"])
+            self.assertNotIn("fine textures", call["prompt"])
+            self.assertIsNotNone(call["mask_l"].getbbox())
         global_input = calls[0]["img_rgb"].resize(image.size, Image.Resampling.LANCZOS)
         global_output = calls[0]["img_rgb"].copy()
         global_output.paste((140, 150, 160), (150, 100, 650, 400))
@@ -1567,6 +1695,51 @@ class HQEditingTests(unittest.TestCase):
             float(np.abs(result_low[160:360, 260:780] - anchor_low[160:360, 260:780]).mean()),
             4.0,
         )
+
+    def test_selective_hr_progress_only_previews_alpha_selected_pixels(self):
+        original = Image.new("RGB", (512, 384), (30, 40, 50))
+        selection = Image.new("L", original.size, 0)
+        selection.paste(255, (180, 120, 332, 264))
+        masks = ChangeMasks(
+            selection=selection,
+            alpha=selection.copy(),
+            raw=selection.copy(),
+            stats={},
+        )
+
+        def noisy_pipeline(**kwargs):
+            width, height = kwargs["img_rgb"].size
+            y, x = np.indices((height, width))
+            noise = ((x * 29 + y * 17) % 256).astype(np.uint8)
+            return Image.fromarray(
+                np.stack((noise, noise, noise), axis=-1), mode="RGB"
+            )
+
+        events = []
+        self.engine._call_pipeline_adaptively = noisy_pipeline
+        self.engine.set_tile_progress_callback(events.append)
+        run_selective_hr_tiles(
+            self.engine,
+            full_rgb=original,
+            guidance_hr=original,
+            masks=masks,
+            steps=1,
+            guidance_scale=1.0,
+            seed=1,
+            reference_count=1,
+            tile_side=512,
+            overlap_px=64,
+            tile_min_coverage=0.0,
+        )
+
+        preview = next(event["image"] for event in events if event["kind"] == "tile")
+        preview_array = np.asarray(preview)
+        mask_array = np.asarray(selection) > 127
+        np.testing.assert_array_equal(
+            preview_array[~mask_array],
+            np.asarray(original)[~mask_array],
+        )
+        self.assertTrue(np.any(preview_array[mask_array] != np.asarray(original)[mask_array]))
 
     def test_merge_fine_details_preserves_crisp_details_and_blocks_large_hallucinations(self):
         # Ancre floue (transition douce) + sortie HR nette (arête franche)

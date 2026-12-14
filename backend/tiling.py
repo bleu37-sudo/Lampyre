@@ -8,13 +8,34 @@ PIXEL_ALIGNMENT = 16
 
 
 def tile_axis_spans(
-    length: int, tile_side: int, overlap_px: int
+    length: int,
+    tile_side: int,
+    overlap_px: int,
+    focus_center: float | None = None,
 ) -> list[tuple[int, int]]:
     length = max(1, int(length))
     tile_side = max(PIXEL_ALIGNMENT, int(tile_side))
     overlap_px = min(max(0, int(overlap_px)), tile_side - 1)
     if length <= tile_side:
         return [(0, length)]
+    if focus_center is not None:
+        stride = tile_side - overlap_px
+        max_start = length - tile_side
+        anchor = round(float(focus_center) - tile_side / 2.0)
+        anchor = max(0, min(max_start, anchor))
+        starts = {0, max_start, anchor}
+        start = anchor - stride
+        while start > 0:
+            starts.add(start)
+            start -= stride
+        start = anchor + stride
+        while start < max_start:
+            starts.add(start)
+            start += stride
+        return [
+            (start, min(length, start + tile_side))
+            for start in sorted(starts)
+        ]
     spans = []
     start = 0
     while start < length:
@@ -30,10 +51,20 @@ def build_grid(
     crop_box: tuple[int, int, int, int],
     tile_side: int,
     overlap_px: int,
+    focus_box: tuple[int, int, int, int] | None = None,
 ) -> list[dict]:
     x0, y0, x1, y1 = crop_box
-    x_spans = tile_axis_spans(x1 - x0, tile_side, overlap_px)
-    y_spans = tile_axis_spans(y1 - y0, tile_side, overlap_px)
+    x_focus = y_focus = None
+    if focus_box is not None:
+        fx0, fy0, fx1, fy1 = focus_box
+        x_focus = ((fx0 + fx1) / 2.0) - x0
+        y_focus = ((fy0 + fy1) / 2.0) - y0
+    x_spans = tile_axis_spans(
+        x1 - x0, tile_side, overlap_px, focus_center=x_focus
+    )
+    y_spans = tile_axis_spans(
+        y1 - y0, tile_side, overlap_px, focus_center=y_focus
+    )
     grid = []
     for row, (local_y0, local_y1) in enumerate(y_spans):
         for column, (local_x0, local_x1) in enumerate(x_spans):
