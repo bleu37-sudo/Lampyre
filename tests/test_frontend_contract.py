@@ -130,6 +130,24 @@ class FrontendContractTests(unittest.TestCase):
         self.assertIn('addEventListener("keydown"', self.script)
         self.assertIn("--prompt-input-height", self.styles)
 
+    def test_applying_enhanced_prompt_keeps_editor_open_and_resets_result(self):
+        start = self.script.index("function applyEnhancedPrompt(runAfter = false)")
+        end = self.script.index("function cancelPromptEnhancement()", start)
+        apply_flow = self.script[start:end]
+        self.assertIn("cancelPromptEnhancement()", apply_flow)
+        self.assertIn('shell.classList.add("expanded")', apply_flow)
+        self.assertIn("initialisePromptResizer()", apply_flow)
+        normal_apply = apply_flow[apply_flow.index("} else {"):]
+        self.assertNotIn("collapsePromptEditor()", normal_apply)
+
+    def test_processing_state_collapses_prompt_editor(self):
+        start = self.script.index("function setProcessingState(active")
+        end = self.script.index("async function sendImageApi(", start)
+        processing_flow = self.script[start:end]
+        active_start = processing_flow.index("if (nextActive")
+        active_flow = processing_flow[active_start:]
+        self.assertIn("collapsePromptEditor()", active_flow)
+
     def test_mask_tools_and_binary_save_contract(self):
         self.assertNotIn("fillMaskBtn", self.source)
         self.assertNotIn("dilateMaskBtn", self.source)

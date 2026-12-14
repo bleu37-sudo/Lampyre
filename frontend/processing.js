@@ -2,6 +2,9 @@
       const nextActive = Boolean(active);
       const overlay = document.getElementById("processingOverlay");
       document.getElementById("procTitle").textContent = translateRuntimeText(titleText);
+      if (nextActive && typeof collapsePromptEditor === "function") {
+        collapsePromptEditor();
+      }
       if (isProcessing === nextActive) return;
       isProcessing = nextActive;
       overlay.classList.toggle("active", isProcessing);

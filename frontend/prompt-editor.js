@@ -250,14 +250,18 @@
       if (isProcessing || updateBlocksGpuWork() || !enhancedPromptPreview) return;
       const input = document.getElementById("promptInput");
       input.value = enhancedPromptPreview;
-      enhancedPromptPreview = "";
-      document.getElementById("promptEnhancementPanel").classList.remove("has-result");
-      updatePromptEditorControls();
+      cancelPromptEnhancement();
       if (runAfter) {
         collapsePromptEditor();
         runEdit();
       } else {
-        input.focus();
+        const shell = document.getElementById("promptEditorShell");
+        shell.classList.add("expanded");
+        input.setAttribute("aria-expanded", "true");
+        requestAnimationFrame(() => {
+          initialisePromptResizer();
+          input.focus();
+        });
       }
     }
 
