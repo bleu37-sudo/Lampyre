@@ -75,7 +75,22 @@ class LegacyGTXGatingTests(unittest.TestCase):
         )
         self.assertIsNotNone(spec)
         self.assertEqual(spec.tier, "gtx_1660")
-        self.assertEqual(spec.default_max_edit_side, 768)
+        self.assertEqual(spec.default_max_edit_side, 896)
+        self.assertEqual(
+            hardware.LEGACY_GTX_SPECS["gtx_1070_ti"].default_max_edit_side, 1024
+        )
+        self.assertEqual(
+            FiboTurboEngine._auto_hq_tile_side(
+                6200.0, 1024, legacy_spec=hardware.LEGACY_GTX_SPECS["gtx_1070_ti"]
+            ),
+            1024,
+        )
+        self.assertEqual(
+            FiboTurboEngine._auto_hq_tile_side(
+                4600.0, 896, legacy_spec=hardware.LEGACY_GTX_SPECS["gtx_1660"]
+            ),
+            896,
+        )
 
         self.assertIsNone(
             hardware.resolve_legacy_gtx_spec(

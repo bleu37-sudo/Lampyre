@@ -136,6 +136,7 @@ def edit_image(
             free_vram_mb=live_free_mb,
             total_vram_mb=plan.get("total_vram_mb", 0.0),
             direct_cuda=engine.offload_mode == "cuda_direct",
+            legacy_spec=getattr(engine, "_active_legacy_spec", None),
         )
         requested_tile_side = hq["tile_side"]
         candidate_sides = engine._hq_retry_sides(requested_tile_side)
@@ -223,6 +224,7 @@ def edit_image(
             free_vram_mb=live_free_mb,
             total_vram_mb=plan.get("total_vram_mb", 0.0),
             direct_cuda=engine.offload_mode == "cuda_direct",
+            legacy_spec=getattr(engine, "_active_legacy_spec", None),
         )
         requested_tile_side = hq["tile_side"]
         first_tile_side = requested_tile_side

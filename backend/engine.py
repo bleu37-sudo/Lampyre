@@ -190,6 +190,7 @@ class FiboTurboEngine:
             free_now,
             total_vram_mb=total_now,
             direct_cuda=self.offload_mode == "cuda_direct",
+            legacy_spec=legacy_spec,
         )
 
         components = []
@@ -285,6 +286,7 @@ class FiboTurboEngine:
         *,
         total_vram_mb: float = 0.0,
         direct_cuda: bool = False,
+        legacy_spec=None,
     ) -> dict:
         settings = normalize_settings(settings)
         model_max_side = max(
@@ -306,6 +308,7 @@ class FiboTurboEngine:
                 model_max_side,
                 total_vram_mb=total_vram_mb,
                 direct_cuda=direct_cuda,
+                legacy_spec=legacy_spec,
             )
         else:
             tile_side = max(
@@ -338,6 +341,7 @@ class FiboTurboEngine:
         *,
         total_vram_mb: float = 0.0,
         direct_cuda: bool = False,
+        legacy_spec=None,
     ) -> int:
         model_max_side = max(
             MIN_MODEL_SIDE,
@@ -345,6 +349,11 @@ class FiboTurboEngine:
         )
         if direct_cuda and total_vram_mb >= 23000:
             return min(1024, model_max_side)
+        if legacy_spec is not None and free_vram_mb > 0:
+            if legacy_spec.tier == "gtx_1070_ti" and free_vram_mb >= 5400.0:
+                return min(1024, model_max_side)
+            if legacy_spec.tier == "gtx_1660" and free_vram_mb >= 4200.0:
+                return min(896, model_max_side)
         if free_vram_mb <= 0:
             return min(768, model_max_side)
         thresholds = (
@@ -383,7 +392,10 @@ class FiboTurboEngine:
         return hardware.resolve_profile(settings, self.device, total_vram_mb)
 
     def _resolve_max_edit_side(self, settings: dict, profile: str) -> int:
-        return hardware.resolve_max_edit_side(settings, profile)
+        legacy_spec = self._resolve_legacy_gtx_spec(settings)
+        return hardware.resolve_max_edit_side(
+            settings, profile, legacy_spec=legacy_spec
+        )
 
     def _select_cuda_dtype(self, profile: str = "auto"):
         return hardware.select_cuda_dtype(torch, self.device, profile)

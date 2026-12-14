@@ -48,7 +48,7 @@ LEGACY_GTX_SPECS: dict[str, LegacyGTXSpec] = {
         tier="gtx_1660",
         label="GTX 1660 (Turing 6 Go)",
         architecture="Turing",
-        default_max_edit_side=768,
+        default_max_edit_side=896,
         text_encoder_image_size=512,
         vram_cap_ratio=0.86,
         vram_cap_max_mb=5350.0,
@@ -69,7 +69,7 @@ LEGACY_GTX_SPECS: dict[str, LegacyGTXSpec] = {
         tier="gtx_1070_ti",
         label="GTX 1070 Ti (Pascal 8 Go)",
         architecture="Pascal",
-        default_max_edit_side=768,
+        default_max_edit_side=1024,
         text_encoder_image_size=512,
         vram_cap_ratio=0.92,
         vram_cap_max_mb=7200.0,
@@ -421,13 +421,19 @@ def resolve_profile(
     return "high"
 
 
-def resolve_max_edit_side(settings: dict[str, Any], profile: str) -> int:
+def resolve_max_edit_side(
+    settings: dict[str, Any],
+    profile: str,
+    legacy_spec: LegacyGTXSpec | None = None,
+) -> int:
     try:
         requested = int(settings.get("max_edit_side") or 0)
     except (TypeError, ValueError):
         requested = 0
     if requested >= 256:
         return max(256, (requested // 16) * 16)
+    if legacy_spec is not None:
+        return int(legacy_spec.default_max_edit_side)
     return 768 if profile in ("6gb", "8gb") else 1024
 
 
