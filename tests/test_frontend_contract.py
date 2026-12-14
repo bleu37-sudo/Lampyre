@@ -61,6 +61,31 @@ class FrontendContractTests(unittest.TestCase):
         for token in ("URL.createObjectURL", "URL.revokeObjectURL", "MAX_VERSIONS", "MAX_VERSION_BYTES"):
             self.assertIn(token, self.script)
 
+    def test_decoded_result_image_is_not_used_outside_its_try_block(self):
+        # `const outImg` n'existe que dans le `try` qui la déclare : la lire après le
+        # `finally` lève « outImg is not defined » et empêche d'enregistrer la version.
+        source = (ROOT / "frontend" / "processing.js").read_text(encoding="utf-8")
+        spans = []
+        for declaration in re.finditer(r"const\s+outImg\s*=", source):
+            start = source.rfind("try {", 0, declaration.start())
+            self.assertNotEqual(start, -1)
+            depth = 0
+            for index in range(start, len(source)):
+                if source[index] == "{":
+                    depth += 1
+                elif source[index] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        spans.append((start, index))
+                        break
+        self.assertEqual(len(spans), 2)
+        for reference in re.finditer(r"\boutImg\b", source):
+            line = source.count("\n", 0, reference.start()) + 1
+            self.assertTrue(
+                any(start <= reference.start() <= end for start, end in spans),
+                f"outImg utilisé hors de son bloc try (processing.js:{line})",
+            )
+
     def test_invalid_edit_result_is_rejected_after_decode(self):
         self.assertIn("image.onerror = () => reject", self.script)
         self.assertNotIn("outImg.onerror = resolve", self.script)

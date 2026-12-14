@@ -639,8 +639,12 @@
             }, globalBlob));
           }
           const resultUrl = URL.createObjectURL(resultBlob);
+          let outWidth = 0;
+          let outHeight = 0;
           try {
             const outImg = await loadImage(resultUrl);
+            outWidth = outImg.width;
+            outHeight = outImg.height;
             clearTileProgress();
             imgCtx.clearRect(0, 0, imgCanvas.width, imgCanvas.height);
             imgCtx.drawImage(outImg, 0, 0, imgCanvas.width, imgCanvas.height);
@@ -657,8 +661,8 @@
             id: newId,
             label: newLabel,
             prompt: promptText || tr("AI erase / fill", "Effacement / remplissage IA"),
-            width: outImg.width,
-            height: outImg.height,
+            width: outWidth,
+            height: outHeight,
             createdAt: new Date().toLocaleTimeString(language === "en" ? "en-US" : "fr-FR", { hour: "2-digit", minute: "2-digit" }),
             durationMs: data.telemetry ? data.telemetry.last_inference_ms : null,
             region: data.telemetry ? data.telemetry.last_edit_region : null,
