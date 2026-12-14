@@ -1577,6 +1577,7 @@
     document.getElementById("upscaleFactorSlider").addEventListener("input", updateUpscaleSelection);
 
     initialiseSessionToken();
+    initialiseProcessingOverlayDrag();
     readPromptHistory();
     let savedLanguage = "fr";
     try {

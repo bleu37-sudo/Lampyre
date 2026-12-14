@@ -28,6 +28,7 @@
         clearInterval(procTimerInterval);
         procTimerInterval = null;
       }
+      requestAnimationFrame(keepProcessingOverlayInViewport);
 
       const editControls = document.querySelectorAll(
         ".mask-toolbar button, .mask-toolbar input, #applyBtn, #promptEditorShell button, #promptEditorShell input, #renderCountDecreaseBtn, #renderCountIncreaseBtn"
@@ -45,6 +46,91 @@
       });
 
       updateActionButtons();
+    }
+
+    let processingOverlayDrag = null;
+
+    function positionProcessingOverlay(left, top) {
+      const overlay = document.getElementById("processingOverlay");
+      const rect = overlay.getBoundingClientRect();
+      const margin = 12;
+      const nextLeft = Math.max(
+        margin,
+        Math.min(window.innerWidth - rect.width - margin, left)
+      );
+      const nextTop = Math.max(
+        margin,
+        Math.min(window.innerHeight - rect.height - margin, top)
+      );
+      overlay.style.left = `${nextLeft}px`;
+      overlay.style.top = `${nextTop}px`;
+      overlay.style.right = "auto";
+      overlay.style.bottom = "auto";
+    }
+
+    function keepProcessingOverlayInViewport() {
+      const overlay = document.getElementById("processingOverlay");
+      if (!overlay.classList.contains("active") || !overlay.style.left) return;
+      const rect = overlay.getBoundingClientRect();
+      positionProcessingOverlay(rect.left, rect.top);
+    }
+
+    function initialiseProcessingOverlayDrag() {
+      const overlay = document.getElementById("processingOverlay");
+      const handle = document.getElementById("processingOverlayDragHandle");
+
+      handle.addEventListener("pointerdown", (event) => {
+        if (event.pointerType === "mouse" && event.button !== 0) return;
+        event.preventDefault();
+        const rect = overlay.getBoundingClientRect();
+        processingOverlayDrag = {
+          pointerId: event.pointerId,
+          offsetX: event.clientX - rect.left,
+          offsetY: event.clientY - rect.top,
+        };
+        positionProcessingOverlay(rect.left, rect.top);
+        overlay.classList.add("dragging");
+        handle.setPointerCapture(event.pointerId);
+      });
+
+      handle.addEventListener("pointermove", (event) => {
+        if (!processingOverlayDrag || processingOverlayDrag.pointerId !== event.pointerId) {
+          return;
+        }
+        positionProcessingOverlay(
+          event.clientX - processingOverlayDrag.offsetX,
+          event.clientY - processingOverlayDrag.offsetY
+        );
+      });
+
+      function stopDrag(event) {
+        if (!processingOverlayDrag || processingOverlayDrag.pointerId !== event.pointerId) {
+          return;
+        }
+        processingOverlayDrag = null;
+        overlay.classList.remove("dragging");
+        if (handle.hasPointerCapture(event.pointerId)) {
+          handle.releasePointerCapture(event.pointerId);
+        }
+      }
+
+      handle.addEventListener("pointerup", stopDrag);
+      handle.addEventListener("pointercancel", stopDrag);
+      handle.addEventListener("keydown", (event) => {
+        const step = event.shiftKey ? 24 : 8;
+        const offsets = {
+          ArrowLeft: [-step, 0],
+          ArrowRight: [step, 0],
+          ArrowUp: [0, -step],
+          ArrowDown: [0, step],
+        };
+        const offset = offsets[event.key];
+        if (!offset) return;
+        event.preventDefault();
+        const rect = overlay.getBoundingClientRect();
+        positionProcessingOverlay(rect.left + offset[0], rect.top + offset[1]);
+      });
+      window.addEventListener("resize", keepProcessingOverlayInViewport);
     }
 
     async function sendImageApi(path, imageBlob, maskBlob, fields) {

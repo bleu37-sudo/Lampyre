@@ -240,6 +240,7 @@
       ["Formater JSON", "Format JSON"],
       ["0 caractère · 1 ligne", "0 characters · 1 line"],
       ["Réduire la zone de prompt", "Collapse the prompt editor"],
+      ["Déplacer la fenêtre de traitement", "Move the processing window"],
       ["Analyse du prompt", "Prompt analysis"],
       ["Appliquer & retoucher", "Apply & edit"],
       ["Prompt de retouche", "Edit prompt"],

@@ -84,6 +84,15 @@ class FrontendContractTests(unittest.TestCase):
         self.assertNotIn("next safe engine checkpoint", self.script)
         self.assertNotIn("prochain point sûr", self.script)
 
+    def test_render_indicator_is_translucent_and_movable(self):
+        self.assertIn('id="processingOverlayDragHandle"', self.html)
+        self.assertIn("background: rgba(24, 26, 32, 0.74);", self.styles)
+        self.assertIn("backdrop-filter: blur(10px);", self.styles)
+        self.assertIn("function initialiseProcessingOverlayDrag()", self.script)
+        self.assertIn('handle.addEventListener("pointermove"', self.script)
+        self.assertIn('handle.addEventListener("keydown"', self.script)
+        self.assertIn("window.addEventListener(\"resize\", keepProcessingOverlayInViewport)", self.script)
+
     def test_empty_mask_and_resize_accessibility_contracts(self):
         self.assertIn("maskHasPixels()", self.script)
         self.assertIn("window.confirm", self.script)

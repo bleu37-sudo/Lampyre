@@ -477,8 +477,8 @@
     #processingOverlay {
       display: none;
       position: fixed;
-      inset: auto 18px 18px auto;
-      max-width: min(520px, calc(100vw - 36px));
+      inset: auto auto 18px 18px;
+      width: min(460px, calc(100vw - 36px));
       z-index: 95;
       flex-direction: column;
       align-items: center;
@@ -488,21 +488,49 @@
       pointer-events: none;
     }
     #processingOverlay.active { display: flex; }
+    #processingOverlay.dragging { user-select: none; }
     .proc-card {
-      background: var(--surface);
-      border: 1px solid var(--border);
+      background: rgba(24, 26, 32, 0.74);
+      border: 1px solid rgba(156, 163, 175, 0.3);
       border-radius: 16px;
-      padding: 26px 28px;
-      max-width: 560px;
+      padding: 16px 18px;
       width: 100%;
       box-shadow: 0 24px 70px rgba(0, 0, 0, 0.75);
+      -webkit-backdrop-filter: blur(10px);
+      backdrop-filter: blur(10px);
       display: flex;
       flex-direction: column;
       align-items: center;
-      gap: 10px;
+      gap: 7px;
       pointer-events: auto;
     }
+    .proc-header {
+      width: 100%;
+      display: grid;
+      grid-template-columns: 28px 1fr 28px;
+      align-items: center;
+      gap: 6px;
+    }
+    .proc-header .spinner {
+      width: 26px;
+      height: 26px;
+      margin: 0;
+      border-width: 3px;
+    }
     .proc-card h3 { margin: 0; font-size: 1.1rem; }
+    .proc-drag-handle {
+      padding: 5px;
+      min-width: 28px;
+      width: 28px;
+      height: 28px;
+      justify-content: center;
+      cursor: grab;
+      touch-action: none;
+      opacity: 0.78;
+    }
+    .proc-drag-handle svg { width: 16px; height: 16px; }
+    .proc-drag-handle:active,
+    #processingOverlay.dragging .proc-drag-handle { cursor: grabbing; }
     .proc-timer {
       font-family: Consolas, Monaco, monospace;
       font-size: 0.92rem;
@@ -515,10 +543,10 @@
     .proc-hint { color: var(--muted); font-size: 0.84rem; margin: 0; }
     .proc-log {
       width: 100%;
-      max-height: 110px;
+      max-height: 72px;
       overflow-y: auto;
-      background: #090a0d;
-      border: 1px solid var(--border);
+      background: rgba(9, 10, 13, 0.66);
+      border: 1px solid rgba(46, 50, 63, 0.76);
       border-radius: 8px;
       padding: 8px 10px;
       font-family: Consolas, Monaco, monospace;

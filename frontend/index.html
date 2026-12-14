@@ -73,8 +73,23 @@
 
   <div id="processingOverlay" aria-modal="true" role="dialog" aria-labelledby="procTitle">
     <div class="proc-card">
-      <div class="spinner" style="margin-bottom:4px;"></div>
-      <h3 id="procTitle">Retouche IA en cours...</h3>
+      <div class="proc-header">
+        <div class="spinner" aria-hidden="true"></div>
+        <h3 id="procTitle">Retouche IA en cours...</h3>
+        <button
+          class="secondary icon-btn proc-drag-handle"
+          id="processingOverlayDragHandle"
+          type="button"
+          title="Déplacer la fenêtre de traitement"
+          aria-label="Déplacer la fenêtre de traitement"
+        >
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <circle cx="8" cy="6" r="1.4" /><circle cx="16" cy="6" r="1.4" />
+            <circle cx="8" cy="12" r="1.4" /><circle cx="16" cy="12" r="1.4" />
+            <circle cx="8" cy="18" r="1.4" /><circle cx="16" cy="18" r="1.4" />
+          </svg>
+        </button>
+      </div>
       <div class="proc-timer" id="procTimer">00:00</div>
       <p class="proc-hint">Le rendu est en cours. L'interface reste disponible pour consulter le projet ou demander son arrêt.</p>
       <div class="proc-log" id="procLog">Préparation du crop et envoi au moteur FIBO 2.0...</div>
