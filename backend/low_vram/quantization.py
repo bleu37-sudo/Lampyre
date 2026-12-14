@@ -78,7 +78,24 @@ def build_bnb_quantization_config(
     try:
         from diffusers import PipelineQuantizationConfig
 
-        return PipelineQuantizationConfig(quant_mapping={"transformer": bnb_cfg})
+        mapping = {"transformer": bnb_cfg}
+        try:
+            from transformers import BitsAndBytesConfig as TransformersBnbConfig
+
+            if mode == "bnb_int8":
+                mapping["text_encoder"] = TransformersBnbConfig(load_in_8bit=True)
+            else:
+                compute_name = getattr(legacy_spec, "nf4_compute_dtype", "float16")
+                compute_dtype = getattr(torch_module, compute_name, torch_module.float16)
+                mapping["text_encoder"] = TransformersBnbConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_use_double_quant=True,
+                    bnb_4bit_compute_dtype=compute_dtype,
+                )
+        except Exception:
+            pass
+        return PipelineQuantizationConfig(quant_mapping=mapping)
     except Exception:
         return bnb_cfg
 

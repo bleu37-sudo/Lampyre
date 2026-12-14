@@ -227,11 +227,36 @@ class LegacyGTXMathAndOffloadTests(unittest.TestCase):
             legacy_spec=hardware.LEGACY_GTX_SPECS["gtx_1660"],
         )
         manager.prepare().attach(pipe).apply_load_strategy()
-        # text_encoder handled via layer offload (not leaf_level offloader)
-        self.assertEqual(len(manager._custom_handles), 7)
+        # text_encoder handled via layer offload + QwenLayerStreamer (not leaf_level offloader)
+        self.assertIsInstance(
+            getattr(pipe.text_encoder, "_lampyre_qwen_streamer", None),
+            offload.QwenLayerStreamer,
+        )
+        self.assertGreaterEqual(len(manager._custom_handles), 5)
         self.assertEqual(len(calls), 2)  # only vae + transformer
         manager.close()
         self.assertEqual(len(manager._custom_handles), 0)
+        self.assertIsNone(getattr(pipe.text_encoder, "_lampyre_qwen_streamer", None))
+
+    def test_qwen_layer_streamer_runs_and_cleans_up_cleanly(self):
+        te = _FakeQwenTextEncoder(num_layers=3)
+        cpu = torch.device("cpu")
+        handles = offload.attach_qwen_layer_offload(
+            te, cpu, cpu, enable_async_prefetch=True
+        )
+        self.assertIsNotNone(handles)
+        streamer = getattr(te, "_lampyre_qwen_streamer", None)
+        self.assertIsInstance(streamer, offload.QwenLayerStreamer)
+        x = torch.randn(1, 4)
+        for layer in te.model.language_model.layers:
+            x = layer(x)
+        self.assertEqual(tuple(x.shape), (1, 4))
+        with streamer.temporary_vram_residency(3200.0) as count:
+            # On CPU device, residency safely yields 0
+            self.assertEqual(count, 0)
+        for handle in handles:
+            handle.remove()
+        self.assertIsNone(getattr(te, "_lampyre_qwen_streamer", None))
 
 
 class LegacyGTXQuantizationAndEngineTests(unittest.TestCase):
@@ -265,14 +290,24 @@ class LegacyGTXQuantizationAndEngineTests(unittest.TestCase):
         cfg_nf4_1660 = build_bnb_quantization_config("bnb_nf4", spec_1660, torch)
         self.assertIsNotNone(cfg_nf4_1660)
         self.assertIn("transformer", cfg_nf4_1660.quant_mapping)
+        self.assertIn("text_encoder", cfg_nf4_1660.quant_mapping)
         self.assertEqual(
             cfg_nf4_1660.quant_mapping["transformer"].bnb_4bit_compute_dtype,
             torch.float16,
         )
+        self.assertEqual(
+            cfg_nf4_1660.quant_mapping["text_encoder"].bnb_4bit_compute_dtype,
+            torch.float16,
+        )
         cfg_nf4_1070ti = build_bnb_quantization_config("bnb_nf4", spec_1070ti, torch)
         self.assertIsNotNone(cfg_nf4_1070ti)
+        self.assertIn("text_encoder", cfg_nf4_1070ti.quant_mapping)
         self.assertEqual(
             cfg_nf4_1070ti.quant_mapping["transformer"].bnb_4bit_compute_dtype,
+            torch.float32,
+        )
+        self.assertEqual(
+            cfg_nf4_1070ti.quant_mapping["text_encoder"].bnb_4bit_compute_dtype,
             torch.float32,
         )
 

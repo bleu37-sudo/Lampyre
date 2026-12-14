@@ -153,8 +153,9 @@ class FiboTurboEngine:
         self, target_side: int, upper_bound: int = 768
     ) -> int:
         cap = int(upper_bound)
-        if self._active_legacy_spec is not None:
-            cap = min(cap, int(self._active_legacy_spec.text_encoder_image_size))
+        legacy_spec = getattr(self, "_active_legacy_spec", None)
+        if legacy_spec is not None:
+            cap = min(cap, int(legacy_spec.text_encoder_image_size))
         return min(cap, max(256, int(target_side)))
 
     def get_vram_and_model_info(self, settings: dict | None = None) -> dict:
@@ -680,7 +681,8 @@ class FiboTurboEngine:
                 cap_mb = min(free_mb * 0.88, 6400.0)
             else:
                 cap_mb = free_mb * 0.90
-            frac = max(0.35, min(0.92, cap_mb / total_mb))
+            frac_cap = 0.94 if legacy_spec is not None else 0.92
+            frac = max(0.35, min(frac_cap, cap_mb / total_mb))
             torch.cuda.set_per_process_memory_fraction(frac, 0)
             if notify:
                 tag = legacy_spec.tier.upper() if legacy_spec is not None else profile.upper()
@@ -758,7 +760,11 @@ class FiboTurboEngine:
 
                 # 1. Qwen3-VL text_encoder (8.3 Go) : offload par couche (36 blocs ~185 Mo) au lieu de 713 feuilles -> ~14x plus rapide (~4.5s).
                 te = getattr(self.pipe, "text_encoder", None)
-                if te is not None:
+                te_bnb_quantized = te is not None and (
+                    bool(getattr(te, "is_loaded_in_4bit", False))
+                    or bool(getattr(te, "is_loaded_in_8bit", False))
+                )
+                if te is not None and not te_bnb_quantized:
                     pin_budget = None
                     if legacy_spec is not None and legacy_spec.pin_text_encoder:
                         _, ram_avail_mb = query_system_ram_mb()
@@ -766,7 +772,11 @@ class FiboTurboEngine:
                         if budget_bytes > 0:
                             pin_budget = offload.PinBudget(budget_bytes // 2)
                     qwen_handles = offload.attach_qwen_layer_offload(
-                        te, cuda_dev, cpu_dev, pin_budget=pin_budget
+                        te,
+                        cuda_dev,
+                        cpu_dev,
+                        pin_budget=pin_budget,
+                        enable_async_prefetch=legacy_spec is not None,
                     )
                     if qwen_handles is not None:
                         self._custom_hooks += qwen_handles
@@ -1955,7 +1965,24 @@ class FiboTurboEngine:
             te_params = set()
         cache_kw = "cache" if "cache" in te_params else "past_key_values"
 
-        with torch.inference_mode():
+        legacy_spec = getattr(self, "_active_legacy_spec", None)
+        qwen_streamer = getattr(te, "_lampyre_qwen_streamer", None)
+        residency_ctx = (
+            qwen_streamer.temporary_vram_residency(
+                legacy_spec.qwen_resident_vram_mb
+            )
+            if (legacy_spec is not None and qwen_streamer is not None)
+            else hardware.nullcontext(0)
+        )
+        with (
+            torch.inference_mode(),
+            hardware.legacy_cuda_math_context(torch, legacy_spec),
+            residency_ctx as resident_count,
+        ):
+            if resident_count:
+                self.emit_log(
+                    f"[AIDE PROMPT] {resident_count} couche(s) Qwen3-VL résidentes en VRAM."
+                )
             out = te(**inputs, use_cache=True)
             past = getattr(out, "past_key_values", None)
             next_tok = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
@@ -2015,8 +2042,12 @@ class FiboTurboEngine:
             else:
                 vis_img = full_rgb.copy()
                 context_label = "image complète"
+            context_side = self._resolve_text_encoder_image_size(
+                PROMPT_CONTEXT_MAX_SIDE,
+                upper_bound=PROMPT_CONTEXT_MAX_SIDE,
+            )
             vis_img.thumbnail(
-                (PROMPT_CONTEXT_MAX_SIDE, PROMPT_CONTEXT_MAX_SIDE),
+                (context_side, context_side),
                 Image.Resampling.LANCZOS,
             )
 
@@ -2147,7 +2178,24 @@ class FiboTurboEngine:
             )
         cache_kw = "cache" if "cache" in te_params else "past_key_values"
 
-        with torch.inference_mode():
+        legacy_spec = getattr(self, "_active_legacy_spec", None)
+        qwen_streamer = getattr(te, "_lampyre_qwen_streamer", None)
+        residency_ctx = (
+            qwen_streamer.temporary_vram_residency(
+                legacy_spec.qwen_resident_vram_mb
+            )
+            if (legacy_spec is not None and qwen_streamer is not None)
+            else hardware.nullcontext(0)
+        )
+        with (
+            torch.inference_mode(),
+            hardware.legacy_cuda_math_context(torch, legacy_spec),
+            residency_ctx as resident_count,
+        ):
+            if resident_count:
+                self.emit_log(
+                    f"[AIDE PROMPT] {resident_count} couche(s) Qwen3-VL résidentes en VRAM."
+                )
             out = te(**inputs, use_cache=True)
             past = getattr(out, "past_key_values", None)
             next_tok = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)

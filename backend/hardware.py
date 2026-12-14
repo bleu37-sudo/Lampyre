@@ -35,6 +35,7 @@ class LegacyGTXSpec:
     supported_gpu_quantization: tuple[str, ...]
     nf4_compute_dtype: str
     sr_allow_fp16_baked_modulation: bool
+    qwen_resident_vram_mb: float
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -62,6 +63,7 @@ LEGACY_GTX_SPECS: dict[str, LegacyGTXSpec] = {
         supported_gpu_quantization=("bnb_nf4", "bnb_int8"),
         nf4_compute_dtype="float16",
         sr_allow_fp16_baked_modulation=True,
+        qwen_resident_vram_mb=3200.0,
     ),
     "gtx_1070_ti": LegacyGTXSpec(
         tier="gtx_1070_ti",
@@ -69,8 +71,8 @@ LEGACY_GTX_SPECS: dict[str, LegacyGTXSpec] = {
         architecture="Pascal",
         default_max_edit_side=768,
         text_encoder_image_size=512,
-        vram_cap_ratio=0.88,
-        vram_cap_max_mb=6400.0,
+        vram_cap_ratio=0.92,
+        vram_cap_max_mb=7200.0,
         vae_resident_cuda=False,
         transformer_blocks_per_group=1,
         transformer_blocks_min_free_mb=0.0,
@@ -82,6 +84,7 @@ LEGACY_GTX_SPECS: dict[str, LegacyGTXSpec] = {
         supported_gpu_quantization=("bnb_nf4",),
         nf4_compute_dtype="float32",
         sr_allow_fp16_baked_modulation=True,
+        qwen_resident_vram_mb=5200.0,
     ),
 }
 

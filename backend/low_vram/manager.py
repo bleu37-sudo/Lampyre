@@ -204,10 +204,19 @@ class LowVRAMManager:
                 and bool(self.settings.get("block_streaming", True))
                 and hasattr(self.torch.cuda, "Stream")
                 and self.torch.cuda.is_available()
+                and not (
+                    self.quantization_report is not None
+                    and self.quantization_report.quantized
+                )
             )
             for name in ("text_encoder", "vae"):
                 module = getattr(self.pipe, name, None)
                 if module is None:
+                    continue
+                if bool(getattr(module, "is_loaded_in_4bit", False)) or bool(
+                    getattr(module, "is_loaded_in_8bit", False)
+                ):
+                    self.managed_modules.add(name)
                     continue
                 if name == "text_encoder" and self.legacy_spec is not None:
                     pin_budget = (
@@ -220,7 +229,11 @@ class LowVRAMManager:
                         else None
                     )
                     qwen_handles = attach_qwen_layer_offload(
-                        module, cuda, cpu, pin_budget=pin_budget
+                        module,
+                        cuda,
+                        cpu,
+                        pin_budget=pin_budget,
+                        enable_async_prefetch=True,
                     )
                     if qwen_handles is not None:
                         self._custom_handles.extend(qwen_handles)
