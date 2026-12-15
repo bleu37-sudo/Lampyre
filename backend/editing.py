@@ -105,6 +105,19 @@ def edit_image(
     accepted = engine._get_pipe_call_params()
     has_native_mask = any(k in accepted for k in ("mask_image", "mask", "inpaint_mask", "edit_mask"))
 
+    if clean_prompt and merged_settings.get("prompt_condense", True):
+        condensed = engine.condense_edit_prompt(
+            clean_prompt,
+            full_rgb,
+            mask_full_l if has_mask_pixels else None,
+        )
+        if condensed and condensed != clean_prompt:
+            engine.emit_log(
+                f"[PROMPT REFORMULÉ] « {clean_prompt} » -> « {condensed} »"
+            )
+            clean_prompt = condensed
+        engine._check_cancelled()
+
     effective_prompt = build_effective_prompt(
         clean_prompt,
         has_mask_pixels=has_mask_pixels,
@@ -175,6 +188,9 @@ def edit_image(
                     ),
                     has_mask_pixels=has_mask_pixels,
                     fallback_to_current=hq["fallback_to_current"],
+                    auto_mask_selection=bool(
+                        merged_settings.get("hr_mask_selection_auto", True)
+                    ),
                 )
             )
         except InterruptedError:

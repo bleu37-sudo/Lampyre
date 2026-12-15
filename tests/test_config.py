@@ -72,6 +72,18 @@ class SettingsValidationTests(unittest.TestCase):
         self.assertEqual(normalized["hr_global_max_side"], 1536)
         self.assertEqual(normalized["hr_tile_min_coverage"], 0.04)
 
+    def test_auto_mask_and_prompt_condense_are_enabled_by_default_and_normalized(self):
+        defaults = normalize_settings({})
+        self.assertNotIn("hr_mask_selection_auto", defaults)
+        normalized = normalize_settings(
+            {"hr_mask_selection_auto": "off", "prompt_condense": "no"}
+        )
+        self.assertFalse(normalized["hr_mask_selection_auto"])
+        self.assertFalse(normalized["prompt_condense"])
+        from backend.config import DEFAULT_SETTINGS
+        self.assertTrue(DEFAULT_SETTINGS["hr_mask_selection_auto"])
+        self.assertTrue(DEFAULT_SETTINGS["prompt_condense"])
+
     def test_legacy_hq_boolean_selects_tile_mode(self):
         normalized = normalize_settings({"hq_mode": True})
         self.assertTrue(normalized["hq_mode"])

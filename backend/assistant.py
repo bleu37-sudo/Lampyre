@@ -63,6 +63,51 @@ def bounded_token_count(value: int) -> int:
         return 48
 
 
+CONDENSE_MIN_WORDS = 20
+CONDENSE_MAX_CHARS = 400
+
+
+def should_condense_prompt(prompt: str) -> bool:
+    """Un long prompt descriptif dilue l'action pour FIBO (sujets non retirés,
+    éléments « à conserver » redessinés) : il est alors reformulé."""
+    text = (prompt or "").strip()
+    if not text or text.startswith("{"):
+        return False
+    return len(text.split()) > CONDENSE_MIN_WORDS
+
+
+def condense_instruction(prompt: str) -> str:
+    return (
+        "You convert a user's photo-editing request into one short English "
+        "imperative instruction for an image-editing model.\n"
+        "Rules: state only the actions to perform; name every object to remove "
+        "or change explicitly and specifically, using what is visible in the "
+        "image; when the request removes several people or objects, say 'all' "
+        "and list them; do not describe what must be kept, the lighting, the "
+        "style or the mood; never add objects or text; at most 30 words. "
+        "Output only the instruction.\n"
+        f"Request: {prompt.strip()}"
+    )
+
+
+def parse_condensed_prompt(text: str) -> str | None:
+    cleaned = clean_generated_text(text).strip()
+    cleaned = re.sub(
+        r"^(?:instruction|output|answer)\s*:\s*", "", cleaned, flags=re.IGNORECASE
+    )
+    cleaned = cleaned.split("\n\n", 1)[0].strip()
+    cleaned = clean_generated_text(cleaned)
+    if (
+        not cleaned
+        or len(cleaned) > CONDENSE_MAX_CHARS
+        or len(cleaned.split()) < 2
+        or cleaned.startswith("{")
+        or "<" in cleaned
+    ):
+        return None
+    return cleaned
+
+
 def enhance_instruction(
     current_prompt: str,
     mode: str = "detailed",

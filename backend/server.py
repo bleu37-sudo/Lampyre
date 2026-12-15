@@ -27,6 +27,7 @@ from backend.engine import (
     load_config,
     save_config,
 )
+from backend.change_mask import recommended_proposal_index
 from backend.low_vram.exceptions import ResolutionPolicyRequiredError
 from backend.low_vram.resolution import build_resolution_estimate
 from backend.updater import Updater
@@ -299,7 +300,7 @@ def _await_vhr_mask_selection(progress_id: str, proposals: list[dict]) -> int:
         "total_steps": 4,
         "percent": 45,
         "proposals": proposals,
-        "recommended": 0,
+        "recommended": recommended_proposal_index(proposals),
         "label": "VHR 2/4 — choisissez le masque à utiliser",
     })
     while True:

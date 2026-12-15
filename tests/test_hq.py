@@ -9,9 +9,11 @@ from backend.change_mask import (
     ChangeMasks,
     compute_change_mask_proposals,
     compute_change_masks,
+    recommended_proposal_index,
 )
 from backend.engine import DEFAULT_SETTINGS, FiboTurboEngine, normalize_settings
 from backend.tiling_selective import (
+    DETAIL_PROMPT,
     _merge_fine_details,
     run_global_then_hr_edit,
     run_selective_hr_tiles,
@@ -410,11 +412,13 @@ class HQGridTests(unittest.TestCase):
         self.assertLessEqual(coverages[0], coverages[1])
         self.assertLessEqual(coverages[1], coverages[2])
 
-    def test_structural_mask_proposals_fill_each_detected_region(self):
+    def test_structural_mask_proposals_follow_each_region_without_bounding_box(self):
         source = Image.new("RGB", (256, 192), (100, 120, 140))
         edited = source.copy()
-        edited.paste((20, 30, 40), (70, 60, 125, 75))
-        edited.paste((20, 30, 40), (70, 60, 85, 135))
+        # Anneau fermé (son intérieur doit être comblé) et petit carré éloigné.
+        edited.paste((20, 30, 40), (40, 40, 110, 110))
+        edited.paste((100, 120, 140), (55, 55, 95, 95))
+        edited.paste((20, 30, 40), (200, 150, 230, 180))
 
         proposals = compute_change_mask_proposals(
             source,
@@ -431,8 +435,45 @@ class HQGridTests(unittest.TestCase):
         self.assertTrue(nonempty)
         for proposal in nonempty:
             region = np.asarray(proposal.masks.selection) > 0
-            self.assertTrue(region[110, 100])
-            self.assertFalse(np.asarray(proposal.masks.raw)[110, 100])
+            self.assertTrue(region[75, 75])
+            self.assertFalse(np.asarray(proposal.masks.raw)[75, 75])
+            # Pas de rectangle englobant entre deux changements distincts.
+            self.assertFalse(region[150, 120])
+            self.assertFalse(region[60, 180])
+
+    def test_auto_mask_ignores_redrawn_sharp_subject_but_keeps_removed_one(self):
+        rng = np.random.default_rng(3)
+        base = np.full((256, 384, 3), 90, dtype=np.int16)
+        # Sujet net texturé (à conserver) et silhouette floue (supprimée).
+        base[60:200, 220:300] = rng.integers(20, 230, (140, 80, 3))
+        blurred_person = Image.new("RGB", (384, 256), (90, 90, 90))
+        blurred_person.paste((30, 25, 20), (60, 80, 120, 200))
+        blurred_person = np.asarray(
+            blurred_person.filter(ImageFilter.GaussianBlur(6)), dtype=np.int16
+        )
+        source_array = np.where(
+            base == 90, blurred_person, base
+        ).astype(np.uint8)
+        source = Image.fromarray(source_array, mode="RGB")
+        edited_array = source_array.astype(np.int16)
+        edited_array[:, :200] = 90
+        edited_array[60:200, 220:300] += rng.integers(-14, 15, (140, 80, 3))
+        # Bruit léger d'une passe générative sur toute l'image.
+        edited_array += rng.integers(-3, 4, edited_array.shape)
+        edited = Image.fromarray(
+            np.clip(edited_array, 0, 255).astype(np.uint8), mode="RGB"
+        )
+
+        proposals = compute_change_mask_proposals(
+            source, edited, diff_threshold=24, dilation_px=0, feather_px=0,
+        )
+        selection = np.asarray(
+            proposals[recommended_proposal_index(proposals)].masks.selection
+        ) > 0
+        self.assertEqual(proposals[recommended_proposal_index(proposals)].id, "balanced")
+        self.assertTrue(selection[140, 90])
+        self.assertTrue(selection[205, 90])
+        self.assertFalse(selection[60:200, 225:295].any())
 
     def test_structural_mask_proposals_remove_resolution_scaled_micro_details(self):
         source = Image.new("RGB", (1024, 688), (80, 100, 120))
@@ -757,7 +798,7 @@ class HQEditingTests(unittest.TestCase):
             },
         )
 
-        self.assertGreater(len(calls), 1)
+        self.assertEqual(len(calls), 1)
         self.assertEqual(self.engine.last_hq_stats["mode"], "global_then_hr_tiles")
         self.assertTrue(self.engine.last_hq_stats["enabled"])
         self.assertEqual(result.size, image.size)
@@ -1322,7 +1363,11 @@ class HQEditingTests(unittest.TestCase):
         self.assertEqual(stats["mode"], "global_then_hr_tiles")
         self.assertGreaterEqual(stats["active_tiles"], 1)
         self.assertLess(stats["active_tiles"], stats["grid_tiles"])
-        self.assertEqual(len(calls), stats["active_tiles"] + 1)
+        # Zone uniforme : aucune régénération FIBO par tuile, donc aucun
+        # fantôme possible ; seule la passe globale appelle le modèle.
+        self.assertEqual(stats["generated_tiles"], 0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(stats["mask_selection"], "auto")
         np.testing.assert_array_equal(
             np.asarray(result)[10, 10],
             np.asarray(image)[10, 10],
@@ -1360,7 +1405,8 @@ class HQEditingTests(unittest.TestCase):
         stats = self.engine.last_hq_stats
         self.assertEqual(stats["grid_tiles"], 20)
         self.assertEqual(stats["active_tiles"], 1)
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(stats["generated_tiles"], 0)
+        self.assertEqual(len(calls), 1)
         self.assertEqual(result.getpixel((3000, 2000)), image.getpixel((3000, 2000)))
         self.assertNotEqual(result.getpixel((200, 200)), image.getpixel((200, 200)))
 
@@ -1414,7 +1460,8 @@ class HQEditingTests(unittest.TestCase):
                 "hq_tile_side": 512,
             },
         )
-        self.assertGreater(len(calls), 1)
+        self.assertEqual(len(calls), 1)
+        self.assertGreaterEqual(self.engine.last_hq_stats["active_tiles"], 1)
         self.assertFalse(self.engine.last_hq_stats["change_mask"]["limited_to_user_mask"])
         self.assertNotEqual(result.getpixel((200, 200)), image.getpixel((200, 200)))
 
@@ -1461,10 +1508,11 @@ class HQEditingTests(unittest.TestCase):
         self.assertGreater(stats["global_scale_factor"], 3.0)
         self.assertLess(stats["change_mask"]["raw_coverage"], 0.25)
         bbox = stats["change_mask"]["selection_bbox"]
-        self.assertGreaterEqual(bbox[0], 525)
-        self.assertGreaterEqual(bbox[1], 395)
-        self.assertLessEqual(bbox[2], 1075)
-        self.assertLessEqual(bbox[3], 805)
+        # Dilatation minimale proportionnelle à l'échelle (halo des sujets flous).
+        self.assertGreaterEqual(bbox[0], 470)
+        self.assertGreaterEqual(bbox[1], 350)
+        self.assertLessEqual(bbox[2], 1130)
+        self.assertLessEqual(bbox[3], 850)
 
     def test_global_hr_empty_change_mask_skips_all_hr_tiles(self):
         image = Image.new("RGB", (700, 500), (12, 24, 36))
@@ -1570,14 +1618,14 @@ class HQEditingTests(unittest.TestCase):
         y, x = np.indices((height, width))
         original = Image.fromarray(
             np.stack(
-                (x % 251, y % 251, (x + y) % 251), axis=-1
+                (x * 0.25 + 20, y * 0.35 + 30, (x + y) * 0.15 + 10), axis=-1
             ).astype(np.uint8),
             mode="RGB",
         )
         edited = original.copy()
         edited_array = np.asarray(edited).copy()
         edited_array[:, 330:620] = (
-            (edited_array[:, 330:620].astype(np.int16) + 45) % 256
+            edited_array[:, 330:620].astype(np.int16) + 45
         ).astype(np.uint8)
         edited = Image.fromarray(edited_array, mode="RGB")
         masks = compute_change_masks(
@@ -1621,11 +1669,15 @@ class HQEditingTests(unittest.TestCase):
             len([event for event in progress_events if event["kind"] == "tile"]),
             stats["active_tiles"],
         )
-        self.assertLessEqual(int(difference.max()), 1)
+        # Le grain d'origine est restitué : écart maximal borné, pas de raccord.
+        self.assertLessEqual(int(difference.max()), 4)
+        self.assertEqual(stats["generated_tiles"], 0)
         self.assertLessEqual(float(difference[80:430, 410:520].mean()), 1.0)
 
     def test_hr_details_are_anchored_and_never_repeat_edit_prompt(self):
-        image = Image.new("RGB", (1024, 512), (40, 50, 60))
+        y, x = np.indices((512, 1024))
+        texture = np.where(((x // 3) + (y // 3)) % 2, 168, 88).astype(np.uint8)
+        image = Image.fromarray(np.stack((texture,) * 3, axis=-1), "RGB")
         mask = Image.new("L", image.size, 255)
         calls = []
 
@@ -1636,8 +1688,8 @@ class HQEditingTests(unittest.TestCase):
                 output.paste((140, 150, 160), (150, 100, 650, 400))
                 return output
             width, height = kwargs["img_rgb"].size
-            y, x = np.indices((height, width))
-            pixels = np.where((x + y) % 2, 210, 50).astype(np.uint8)
+            ty, tx = np.indices((height, width))
+            pixels = np.where((tx + ty) % 2, 250, 30).astype(np.uint8)
             return Image.fromarray(np.stack((pixels,) * 3, axis=-1), "RGB")
 
         self.engine._call_pipeline_adaptively = fake_pipeline
@@ -1658,44 +1710,86 @@ class HQEditingTests(unittest.TestCase):
                 "auto_unload_idle": False,
             },
         )
-        self.assertGreater(len(calls), 2)
+        stats = self.engine.last_hq_stats
+        self.assertGreater(stats["generated_tiles"], 0)
+        self.assertEqual(len(calls), stats["generated_tiles"] + 1)
         self.assertEqual(calls[0]["prompt"], "replace the woman with a panda")
         self.assertEqual(calls[0]["prompt_context"], "VHR passe globale 1/4")
         for call in calls[1:]:
             self.assertTrue(call["prompt_context"].startswith("VHR tuile HR "))
+            self.assertEqual(call["prompt"], DETAIL_PROMPT)
             self.assertNotIn("panda", call["prompt"])
-            self.assertIn("Do not enhance sharpness", call["prompt"])
-            self.assertIn("repeated pattern", call["prompt"])
-            self.assertNotIn("crisp high-resolution details", call["prompt"])
-            self.assertNotIn("fine textures", call["prompt"])
-            self.assertIsNotNone(call["mask_l"].getbbox())
-        global_input = calls[0]["img_rgb"].resize(image.size, Image.Resampling.LANCZOS)
-        global_output = calls[0]["img_rgb"].copy()
-        global_output.paste((140, 150, 160), (150, 100, 650, 400))
-        global_output = global_output.resize(image.size, Image.Resampling.LANCZOS)
-        masks = compute_change_masks(
-            image, global_output, comparison_reference=global_input,
-            diff_threshold=24, dilation_px=0, feather_px=0,
+            # Aucun masque natif : FIBO ne doit jamais réinventer la zone.
+            self.assertIsNone(call["mask_l"].getbbox())
+            self.assertEqual(call["reference_count"], 1)
+        result_array = np.asarray(result, dtype=np.float32)
+        inside = result_array[250:450, 350:750, 0]
+        # Basses fréquences ancrées à la passe globale.
+        self.assertLess(abs(float(inside.mean()) - 140.0), 12.0)
+        # Détails restitués, mais jamais plus contrastés que l'original voisin
+        # (±40 niveaux) malgré une sortie de tuile à ±110.
+        detail = inside - np.asarray(
+            Image.fromarray(inside.astype(np.uint8)).filter(
+                ImageFilter.GaussianBlur(radius=6)
+            ),
+            dtype=np.float32,
         )
-        anchor = Image.composite(global_output, image, masks.alpha)
-        difference = np.abs(
-            np.asarray(result).astype(np.int16)
-            - np.asarray(anchor).astype(np.int16)
-        )
-        # Les détails haute fréquence sont préservés bien au-delà de l'ancien plafond ±12
-        self.assertGreater(int(difference.max()), 40)
-        # Les basses fréquences (teintes et composition) restent ancrées à la passe globale
-        result_low = np.asarray(
-            result.filter(ImageFilter.GaussianBlur(radius=12)), dtype=np.float32
-        )
-        anchor_low = np.asarray(
-            anchor.filter(ImageFilter.GaussianBlur(radius=12)), dtype=np.float32
-        )
-        self.assertLess(
-            float(np.abs(result_low[160:360, 260:780] - anchor_low[160:360, 260:780]).mean()),
-            4.0,
-        )
+        self.assertGreater(float(detail.std()), 5.0)
+        self.assertLess(float(np.abs(detail).max()), 75.0)
 
+    def test_blurred_area_removal_never_calls_fibo_tiles_and_keeps_grain(self):
+        rng = np.random.default_rng(5)
+        background = Image.new("RGB", (1600, 1000), (70, 110, 60))
+        draw_noise = np.clip(
+            np.asarray(background, dtype=np.float32)
+            + rng.normal(0.0, 2.0, (1000, 1600, 1)),
+            0,
+            255,
+        ).astype(np.uint8)
+        image = Image.fromarray(draw_noise, "RGB")
+        person = Image.new("L", image.size, 0)
+        person.paste(255, (600, 300, 800, 800))
+        person = person.filter(ImageFilter.GaussianBlur(20))
+        image = Image.composite(
+            Image.new("RGB", image.size, (25, 20, 18)), image, person
+        )
+        calls = []
+
+        def fake_pipeline(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                work = kwargs["img_rgb"].copy()
+                work_array = np.asarray(work).copy()
+                scale = work.width / image.width
+                y0, y1 = int(250 * scale), int(850 * scale)
+                x0, x1 = int(550 * scale), int(850 * scale)
+                work_array[y0:y1, x0:x1] = (70, 110, 60)
+                return Image.fromarray(work_array, "RGB")
+            raise AssertionError("Aucune tuile FIBO attendue en zone floue.")
+
+        self.engine._call_pipeline_adaptively = fake_pipeline
+        result = self.engine.edit_image(
+            image=image,
+            mask=Image.new("L", image.size, 0),
+            prompt="remove the blurred person",
+            settings={
+                "edit_mode": "global_then_hr_tiles",
+                "hr_global_max_side": 512,
+                "hq_tile_side": 512,
+                "auto_unload_idle": False,
+            },
+        )
+        stats = self.engine.last_hq_stats
+        self.assertEqual(len(calls), 1)
+        self.assertGreater(stats["deterministic_tiles"], 0)
+        self.assertEqual(stats["generated_tiles"], 0)
+        inside = np.asarray(result, dtype=np.float32)[450:650, 650:750]
+        # Le sujet flou disparaît sans halo et le grain d'origine est restitué.
+        self.assertLess(
+            float(np.abs(inside.mean(axis=(0, 1)) - (70, 110, 60)).max()), 6.0
+        )
+        self.assertGreater(float(inside[..., 1].std()), 1.0)
+        self.assertLess(float(inside[..., 1].std()), 4.0)
     def test_selective_hr_progress_only_previews_alpha_selected_pixels(self):
         original = Image.new("RGB", (512, 384), (30, 40, 50))
         selection = Image.new("L", original.size, 0)
@@ -1718,10 +1812,13 @@ class HQEditingTests(unittest.TestCase):
         events = []
         self.engine._call_pipeline_adaptively = noisy_pipeline
         self.engine.set_tile_progress_callback(events.append)
+        guidance = Image.composite(
+            Image.new("RGB", original.size, (90, 140, 60)), original, selection
+        )
         run_selective_hr_tiles(
             self.engine,
             full_rgb=original,
-            guidance_hr=original,
+            guidance_hr=guidance,
             masks=masks,
             steps=1,
             guidance_scale=1.0,
@@ -1740,6 +1837,61 @@ class HQEditingTests(unittest.TestCase):
             np.asarray(original)[~mask_array],
         )
         self.assertTrue(np.any(preview_array[mask_array] != np.asarray(original)[mask_array]))
+
+    def test_change_weight_keeps_sharp_unchanged_neighbour_but_removed_object(self):
+        from backend.change_mask import change_weight_map
+
+        rng = np.random.default_rng(9)
+        source_array = np.full((200, 300, 3), 200, dtype=np.uint8)
+        # Personne nette (texturée) qui reste, objet retiré juste à côté.
+        source_array[40:180, 60:120] = rng.integers(0, 60, (140, 60, 3))
+        source_array[60:180, 125:175] = (30, 30, 30)
+        edited_array = source_array.copy()
+        edited_array[60:180, 125:175] = 200
+        weight = change_weight_map(
+            Image.fromarray(source_array), Image.fromarray(edited_array),
+            diff_threshold=24,
+        )
+        self.assertLess(float(weight[100:160, 70:110].mean()), 0.1)
+        self.assertGreater(float(weight[80:170, 135:165].min()), 0.95)
+
+    def test_local_pass_refines_sharp_removal_and_rejects_reappearance(self):
+        y, x = np.indices((1400, 2100))
+        texture = np.where(((x // 4) + (y // 4)) % 2, 190, 120).astype(np.uint8)
+        base = np.stack((texture,) * 3, axis=-1)
+        base[700:1000, 900:1050] = (20, 20, 20)
+        image = Image.fromarray(base, "RGB")
+        for reappear in (False, True):
+            calls = []
+
+            def fake_pipeline(**kwargs):
+                calls.append(kwargs)
+                output = np.asarray(kwargs["img_rgb"]).copy()
+                if len(calls) == 1 or not reappear:
+                    dark = output.max(axis=2) < 60
+                    output[dark] = (155, 155, 155)
+                return Image.fromarray(output, "RGB")
+
+            self.engine._call_pipeline_adaptively = fake_pipeline
+            self.engine.edit_image(
+                image=image,
+                mask=Image.new("L", image.size, 0),
+                prompt="remove the post",
+                seed=3,
+                settings={
+                    "edit_mode": "global_then_hr_tiles",
+                    "hr_global_max_side": 512,
+                    "hq_tile_side": 1024,
+                    "auto_unload_idle": False,
+                },
+            )
+            passes = self.engine.last_hq_stats["change_mask"]["local_passes"]
+            self.assertTrue(passes)
+            self.assertEqual(calls[1]["prompt"], "remove the post")
+            self.assertIsNone(calls[1]["mask_l"].getbbox())
+            self.assertEqual(
+                passes[0]["status"], "rejected" if reappear else "applied"
+            )
 
     def test_merge_fine_details_preserves_crisp_details_and_blocks_large_hallucinations(self):
         # Ancre floue (transition douce) + sortie HR nette (arête franche)
@@ -1825,7 +1977,9 @@ class HQEditingTests(unittest.TestCase):
         )
 
     def test_hr_oom_fallback_does_not_repeat_global_edit(self):
-        image = Image.new("RGB", (900, 600), (20, 30, 40))
+        y, x = np.indices((600, 900))
+        texture = np.where(((x // 3) + (y // 3)) % 2, 150, 30).astype(np.uint8)
+        image = Image.fromarray(np.stack((texture,) * 3, axis=-1), "RGB")
         mask = Image.new("L", image.size, 255)
         calls = []
 

@@ -51,6 +51,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "hr_dilation_px": 16,
     "hr_feather_px": 20,
     "hr_tile_min_coverage": 0.01,
+    "hr_mask_selection_auto": True,
+    "prompt_condense": True,
     **LOW_VRAM_DEFAULTS,
 }
 
@@ -251,6 +253,8 @@ def normalize_settings(settings: dict | None) -> dict[str, Any]:
         "hq_mode",
         "hq_fallback_to_current",
         "hr_auto_enabled",
+        "hr_mask_selection_auto",
+        "prompt_condense",
     ):
         if key in source:
             normalized[key] = _boolean(source[key], key)

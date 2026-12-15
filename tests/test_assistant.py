@@ -111,6 +111,50 @@ class PromptAssistantTests(unittest.TestCase):
                 mode="json",
             )
 
+    def test_long_free_prompt_is_condensed_and_short_or_json_prompts_are_kept(self):
+        long_prompt = (
+            "Supprimez la personne floue en arrière-plan (cycliste et autres "
+            "personnes assises) tout en conservant l'arrière-plan naturel et les "
+            "éléments de la scène intacts, avec une lumière douce du crépuscule."
+        )
+        engine = FiboTurboEngine.__new__(FiboTurboEngine)
+        engine.pipe = Mock(text_encoder=object(), processor=object())
+        engine.emit_log = Mock()
+        captured = {}
+
+        def generate(instruction, vis_img, max_new_tokens):
+            captured["instruction"] = instruction
+            captured["size"] = vis_img.size
+            return '"Remove the blurry cyclist and all seated people in the background."'
+
+        engine._generate_assistant_text_with_qwen = generate
+        condensed = engine.condense_edit_prompt(
+            long_prompt, Image.new("RGB", (3000, 2000))
+        )
+
+        self.assertEqual(
+            condensed,
+            "Remove the blurry cyclist and all seated people in the background.",
+        )
+        self.assertIn(long_prompt, captured["instruction"])
+        self.assertEqual(max(captured["size"]), PROMPT_CONTEXT_MAX_SIDE)
+        self.assertIsNone(engine.condense_edit_prompt(
+            "Supprimer le cycliste", Image.new("RGB", (64, 64))
+        ))
+        self.assertIsNone(engine.condense_edit_prompt(
+            '{"edit_instruction": "' + long_prompt + '"}',
+            Image.new("RGB", (64, 64)),
+        ))
+
+    def test_invalid_condensed_prompt_keeps_original(self):
+        self.assertIsNone(assistant.parse_condensed_prompt(""))
+        self.assertIsNone(assistant.parse_condensed_prompt('{"a": 1}'))
+        self.assertIsNone(assistant.parse_condensed_prompt("x" * 500))
+        self.assertEqual(
+            assistant.parse_condensed_prompt("Instruction: Remove the cyclist."),
+            "Remove the cyclist.",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -80,19 +80,35 @@ peuvent étendre légèrement la sélection autour du masque peint. Il conserve
 l'image originale HR hors de la sélection et fusionne les sorties HR par
 bandes de 256 px avec un cache temporaire, afin de ne pas allouer un accumulateur
 float32 plein cadre. La demande n'est envoyée qu'à la passe initiale ; chaque
-tuile HR reçoit le contexte net de l'original autour de la zone retouchée et
-transfère ses détails haute fréquence par séparation fréquentielle (basses
-fréquences ancrées à la passe initiale), afin de ne pas redessiner le sujet tout
-en restituant des détails aussi fins que l'image originale. En cas de
+tuile HR reçoit le contexte de la zone retouchée **sans masque natif** (FIBO ne
+peut donc rien réinventer : ni personne fantôme, ni texte). La netteté locale
+de l'original décide du traitement de chaque tuile : en zone floue (bokeh,
+arrière-plan), la tuile est un agrandissement fidèle de la passe globale
+complété par le grain photographique d'origine, sans aucune génération ; en
+zone nette, FIBO restitue les détails haute fréquence, plafonnés au niveau de
+l'original voisin (basses fréquences ancrées à la passe initiale). Une zone
+floue reste donc floue. Près de sujets nets, une **passe locale** retouche de
+nouveau la zone sur l'original recadré, à résolution quasi native, et n'est
+conservée que si l'objet retiré ne réapparaît pas ; le bord net des sujets
+voisins non modifiés est préservé. En cas de
 mémoire GPU insuffisante pour toutes les tailles de tuile, le repli conserve la
 passe globale sans relancer la retouche. Le mode est sélectionnable dans **Réglages & VRAM > Mode
 d'édition grande image** ou activable automatiquement au seuil de 16 MP.
+
+Sans masque peint, la case **Mode Auto** de la barre d'outils du masque
+(active par défaut) choisit automatiquement le masque de différences
+« Équilibré », qui suit la forme de chaque élément modifié (jamais un rectangle
+englobant) et ignore les sujets nets simplement redessinés. Décochée, les trois
+propositions sont affichées pour validation manuelle. Un long prompt libre est
+par ailleurs reformulé par Qwen3-VL en une instruction courte qui nomme chaque
+élément à modifier (option désactivable dans les réglages).
 
 Valeurs avancées par défaut :
 
 - passe globale : 1024 px max sur le plus grand côté, alignée sur 16 px et
   plafonnée par le profil modèle ;
-- différence : seuil 24, dilatation 16 px, lissage 20 px ;
+- différence : seuil 24, dilatation 16 px (au moins 2,5 px de la passe
+  globale), lissage 20 px ;
 - sélection HR : au moins 1 % de couverture par tuile ;
 - tuiles HR : taille automatique selon la VRAM, chevauchement 96 px.
 

@@ -12,6 +12,8 @@ function applySettingsToForm(s) {
       document.getElementById("optHQOverlap").value = String(s.hq_overlap_px == null ? 96 : s.hq_overlap_px);
       document.getElementById("optHQFallback").checked = s.hq_fallback_to_current !== false;
       document.getElementById("optHRAuto").checked = Boolean(s.hr_auto_enabled);
+      document.getElementById("optHRMaskAuto").checked = s.hr_mask_selection_auto !== false;
+      document.getElementById("optPromptCondense").checked = s.prompt_condense !== false;
       document.getElementById("optHRAutoThreshold").value = s.hr_auto_threshold_mp == null ? 16 : s.hr_auto_threshold_mp;
       document.getElementById("optHRGlobalSide").value = s.hr_global_max_side == null ? 1024 : s.hr_global_max_side;
       document.getElementById("optHRDiffThreshold").value = s.hr_diff_threshold == null ? 24 : s.hr_diff_threshold;
@@ -64,6 +66,8 @@ function applySettingsToForm(s) {
         hq_tile_batch_size: 1,
         hq_fallback_to_current: document.getElementById("optHQFallback").checked,
         hr_auto_enabled: document.getElementById("optHRAuto").checked,
+        hr_mask_selection_auto: document.getElementById("optHRMaskAuto").checked,
+        prompt_condense: document.getElementById("optPromptCondense").checked,
         hr_auto_threshold_mp: Number(document.getElementById("optHRAutoThreshold").value || 16),
         hr_global_max_side: Number(document.getElementById("optHRGlobalSide").value || 1024),
         hr_diff_threshold: Number(document.getElementById("optHRDiffThreshold").value || 24),

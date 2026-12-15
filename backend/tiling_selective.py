@@ -2,6 +2,7 @@ import gc
 import tempfile
 from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -10,26 +11,51 @@ from PIL import Image, ImageFilter
 
 from backend.change_mask import (
     ChangeMasks,
+    _dilate_binary,
+    _label_components,
+    change_weight_map,
     compute_change_mask_proposals,
-    compute_change_masks,
+    gaussian_blur_array,
+    match_low_frequency_tone,
+    normalized_fill,
+    recommended_proposal_index,
 )
 from backend.cropping import expand_mask_box
 from backend.low_vram.resolution import aligned_resize_dimensions_by_side
 from backend.low_vram.tiling_adapter import apply_vae_tiling, decide_vae_tiling
 
 
+# Les tuiles HR reçoivent l'image déjà retouchée SANS masque natif : un masque
+# grise la zone et force FIBO à l'inventer de nouveau (personnes, textes,
+# objets fantômes). La tuile ne doit que restituer la netteté photographique.
 DETAIL_PROMPT = (
-    "Refine only the masked area of this already-edited image. Preserve the current "
-    "composition exactly and keep the visible result unchanged wherever possible. "
-    "Blend the transition into the immediately adjacent area by matching its local "
-    "color, tone, blur, perspective, and irregular photographic structure. Do not "
-    "enhance sharpness, add grain, invent fine detail, or create any repeated pattern, "
-    "checkerboard, texture tiling, speckle, line, graphic, text, or new object."
+    "Keep this photograph exactly as it is: same composition, objects, "
+    "colors, lighting and depth of field. Only restore the natural "
+    "photographic sharpness of the parts that are already in focus. Do not "
+    "add, remove, move or redraw anything, and do not add any text, letters, "
+    "logo, pattern or person."
 )
 DETAIL_RADIUS = 8.0
 DETAIL_RADIUS_MIN = 6.0
 DETAIL_RADIUS_MAX = 20.0
 MASK_PREVIEW_MAX_SIDE = 1600
+# Énergie (niveaux 8 bits) des détails que la passe globale ne peut pas rendre,
+# mesurée autour de la zone retouchée. En dessous, la zone est floue (bokeh,
+# arrière-plan) : un agrandissement + grain suffit et aucune génération n'a lieu.
+SHARP_DETAIL_THRESHOLD = 2.5
+DETAIL_GAIN_MARGIN = 1.25
+GRAIN_SIGMA = 0.6
+GRAIN_BLOCK_ROWS = 256
+RING_PX = 64
+MIN_RING_PIXELS = 2048
+# Passe locale : utile seulement si elle gagne au moins ×1,8 en résolution.
+LOCAL_PASS_MIN_GAIN = 1.8
+LOCAL_PASS_PAD_RATIO = 0.35
+LOCAL_PASS_MIN_PAD = 96
+LOCAL_PASS_CHANGE_LEVEL = 40.0
+LOCAL_PASS_MAX_REAPPEAR = 0.35
+LOCAL_PASS_MAX_MEDIAN_GAP = 18.0
+LOCAL_PASS_BLEND_PX = 6
 
 
 @dataclass(frozen=True)
@@ -240,6 +266,58 @@ def run_global_edit_pass(
     )
 
 
+def _with_edited_work(
+    result: GlobalEditResult,
+    full_rgb: Image.Image,
+    edited_work: Image.Image,
+) -> GlobalEditResult:
+    cx0, cy0, cx1, cy1 = result.crop_box
+    edited_crop = edited_work.resize(
+        (cx1 - cx0, cy1 - cy0), Image.Resampling.LANCZOS
+    )
+    if result.crop_box == (0, 0, full_rgb.width, full_rgb.height):
+        edited_hr = edited_crop
+    else:
+        edited_hr = full_rgb.copy()
+        edited_hr.paste(edited_crop, (cx0, cy0))
+    return GlobalEditResult(
+        source_work=result.source_work,
+        edited_hr=edited_hr,
+        edited_work=edited_work,
+        work_size=result.work_size,
+        crop_box=result.crop_box,
+        scale_factor=result.scale_factor,
+    )
+
+
+def _weight_alpha_by_change(
+    masks: ChangeMasks,
+    weight_work: np.ndarray,
+    *,
+    full_size: tuple[int, int],
+    crop_box: tuple[int, int, int, int],
+) -> ChangeMasks:
+    x0, y0, x1, y1 = crop_box
+    weight_crop = Image.fromarray(
+        np.rint(np.clip(weight_work, 0.0, 1.0) * 255.0).astype(np.uint8), mode="L"
+    ).resize((x1 - x0, y1 - y0), Image.Resampling.BILINEAR)
+    weight_full = Image.new("L", full_size, 255)
+    weight_full.paste(weight_crop, (x0, y0))
+    alpha = Image.fromarray(
+        np.rint(
+            np.asarray(masks.alpha, dtype=np.float32)
+            * np.asarray(weight_full, dtype=np.float32)
+            / 255.0
+        ).astype(np.uint8),
+        mode="L",
+    )
+    stats = dict(masks.stats)
+    stats["alpha_weighted_by_change"] = True
+    return ChangeMasks(
+        selection=masks.selection, alpha=alpha, raw=masks.raw, stats=stats
+    )
+
+
 def _project_change_mask_to_full(
     masks: ChangeMasks,
     *,
@@ -309,6 +387,7 @@ def _merge_fine_details(
     generated: Image.Image,
     *,
     radius: float = DETAIL_RADIUS,
+    gain: np.ndarray | None = None,
 ) -> Image.Image:
     anchor_rgb = anchor.convert("RGB")
     generated_rgb = generated.convert("RGB")
@@ -326,11 +405,384 @@ def _merge_fine_details(
         dtype=np.float32,
     )
     detail = np.asarray(generated_rgb, dtype=np.float32) - generated_low
+    if gain is not None:
+        detail *= np.clip(gain, 0.0, 1.0)[..., None]
     merged = anchor_low + detail
     return Image.fromarray(
         np.rint(np.clip(merged, 0.0, 255.0)).astype(np.uint8),
         mode="RGB",
     )
+
+
+def _luma(array: np.ndarray) -> np.ndarray:
+    return (
+        array[..., 0] * 0.299 + array[..., 1] * 0.587 + array[..., 2] * 0.114
+    ).astype(np.float32)
+
+
+def _local_rms(values: np.ndarray, sigma: float = 8.0) -> np.ndarray:
+    return np.sqrt(np.maximum(gaussian_blur_array(values * values, sigma), 0.0))
+
+
+def _fill_from_ring(
+    values: np.ndarray, ring: np.ndarray, sigma: float
+) -> np.ndarray:
+    """Interpolation depuis l'anneau, calculée à 1/4 de résolution (lisse)."""
+    factor = 4
+    height, width = values.shape
+    small_h = max(1, (height + factor - 1) // factor)
+    small_w = max(1, (width + factor - 1) // factor)
+    pad_h, pad_w = small_h * factor - height, small_w * factor - width
+    padded_values = np.pad(values * ring, ((0, pad_h), (0, pad_w)))
+    padded_ring = np.pad(ring.astype(np.float32), ((0, pad_h), (0, pad_w)))
+    ring_small = padded_ring.reshape(small_h, factor, small_w, factor).mean(
+        axis=(1, 3)
+    )
+    values_small = padded_values.reshape(
+        small_h, factor, small_w, factor
+    ).sum(axis=(1, 3)) / np.maximum(ring_small * factor * factor, 1e-6)
+    filled_small = normalized_fill(
+        values_small, ring_small, max(1.0, sigma / factor)
+    )
+    return np.asarray(
+        Image.fromarray(filled_small.astype(np.float32), mode="F").resize(
+            (width, height), Image.Resampling.BILINEAR
+        ),
+        dtype=np.float32,
+    )
+
+
+@dataclass(frozen=True)
+class TileAnalysis:
+    sharp_detail: float
+    needs_generation: bool
+    grain_std: tuple[float, float, float]
+    grain_shared: float
+    detail_target: np.ndarray
+
+
+def _analyze_tile(
+    full_rgb: Image.Image,
+    selection: Image.Image,
+    box: tuple[int, int, int, int],
+    *,
+    scale_factor: float,
+    detail_radius: float,
+) -> TileAnalysis:
+    """Mesure, autour de la zone retouchée, la netteté et le grain d'origine.
+
+    - ``sharp_detail`` : énergie des détails que la passe globale ne peut pas
+      restituer (bande entre le grain et l'échelle de la passe globale) ;
+    - ``grain_std``/``grain_shared`` : bruit photographique à reproduire ;
+    - ``detail_target`` : niveau de détail local autorisé, interpolé depuis le
+      voisinage intact (une zone floue reste floue).
+    """
+    x0, y0, x1, y1 = box
+    width, height = full_rgb.size
+    pad = RING_PX * 2
+    ex0, ey0 = max(0, x0 - pad), max(0, y0 - pad)
+    ex1, ey1 = min(width, x1 + pad), min(height, y1 + pad)
+    original = np.asarray(
+        full_rgb.crop((ex0, ey0, ex1, ey1)).convert("RGB"), dtype=np.float32
+    )
+    selected = np.asarray(
+        selection.crop((ex0, ey0, ex1, ey1)), dtype=np.uint8
+    ) > 127
+    ring = _dilate_binary(selected, RING_PX) & ~selected
+    if int(ring.sum()) < MIN_RING_PIXELS:
+        ring = ~selected
+    if int(ring.sum()) < MIN_RING_PIXELS:
+        ring = np.ones_like(selected)
+
+    luma = _luma(original)
+    fine = gaussian_blur_array(luma, 1.0)
+    lost_band = fine - gaussian_blur_array(luma, max(2.0, 0.5 * scale_factor))
+    lost_level = _fill_from_ring(_local_rms(lost_band), ring, 32.0)
+    detail_band = luma - gaussian_blur_array(luma, max(1.0, detail_radius))
+    original_level = _local_rms(detail_band)
+    # Plafond : jamais plus net que l'original à cet endroit ou autour.
+    # Une zone floue reste floue ; un contour net (sujet, objet retiré au
+    # premier plan) retrouve sa netteté au lieu d'un agrandissement mou.
+    detail_target = np.maximum(
+        _fill_from_ring(original_level, ring, 32.0),
+        gaussian_blur_array(original_level, 16.0),
+    )
+
+    inner = selected[y0 - ey0:y1 - ey0, x0 - ex0:x1 - ex0]
+    tile_lost = lost_level[y0 - ey0:y1 - ey0, x0 - ex0:x1 - ex0]
+    sharp_detail = (
+        float(np.percentile(tile_lost[inner], 90)) if inner.any() else 0.0
+    )
+
+    residual = original - gaussian_blur_array(original, 1.0)
+    sample = residual[ring]
+    sample = sample[np.all(np.abs(sample) < 12.0, axis=1)]
+    if sample.shape[0] >= 64 and float(sample.std(axis=0).min()) > 1e-3:
+        grain_std = tuple(float(value) for value in sample.std(axis=0))
+        correlation = np.corrcoef(sample.T)
+        shared = float(np.nan_to_num(np.clip(
+            (correlation[0, 1] + correlation[0, 2] + correlation[1, 2]) / 3.0,
+            0.0,
+            1.0,
+        ), nan=1.0))
+    else:
+        grain_std, shared = (0.0, 0.0, 0.0), 1.0
+    return TileAnalysis(
+        sharp_detail=sharp_detail,
+        needs_generation=sharp_detail >= SHARP_DETAIL_THRESHOLD,
+        grain_std=grain_std,
+        grain_shared=shared,
+        detail_target=detail_target[y0 - ey0:y1 - ey0, x0 - ex0:x1 - ex0],
+    )
+
+
+@lru_cache(maxsize=1)
+def _grain_unit_ratio() -> float:
+    noise = np.random.default_rng(0).standard_normal((256, 256)).astype(np.float32)
+    grain = gaussian_blur_array(noise, GRAIN_SIGMA)
+    grain /= grain.std()
+    return float((grain - gaussian_blur_array(grain, 1.0)).std())
+
+
+@lru_cache(maxsize=6)
+def _grain_block(seed: int, block: int, width: int) -> np.ndarray:
+    rng = np.random.default_rng([int(seed) & 0xFFFFFFFF, int(block)])
+    noise = rng.standard_normal((GRAIN_BLOCK_ROWS, width, 4)).astype(np.float32)
+    grain = gaussian_blur_array(noise, GRAIN_SIGMA)
+    grain /= max(1e-6, float(grain.std()))
+    return grain.astype(np.float16)
+
+
+def _grain_field(
+    box: tuple[int, int, int, int],
+    image_width: int,
+    seed: int,
+    analysis: TileAnalysis,
+) -> np.ndarray:
+    """Grain photographique déterministe, identique pour deux tuiles voisines."""
+    x0, y0, x1, y1 = box
+    rows = []
+    for block in range(y0 // GRAIN_BLOCK_ROWS, (y1 - 1) // GRAIN_BLOCK_ROWS + 1):
+        data = _grain_block(seed, block, image_width)
+        start = max(y0, block * GRAIN_BLOCK_ROWS) - block * GRAIN_BLOCK_ROWS
+        stop = min(y1, (block + 1) * GRAIN_BLOCK_ROWS) - block * GRAIN_BLOCK_ROWS
+        rows.append(data[start:stop, x0:x1].astype(np.float32))
+    field = np.concatenate(rows, axis=0)
+    ratio = _grain_unit_ratio()
+    shared = float(np.sqrt(analysis.grain_shared))
+    own = float(np.sqrt(max(0.0, 1.0 - analysis.grain_shared)))
+    grain = np.empty(field.shape[:2] + (3,), dtype=np.float32)
+    for channel in range(3):
+        amplitude = analysis.grain_std[channel] / max(1e-6, ratio)
+        grain[..., channel] = amplitude * (
+            shared * field[..., 3] + own * field[..., channel]
+        )
+    return grain
+
+
+def _selection_components(
+    selection: Image.Image, *, downscale: int = 8, merge_px: int = 160
+) -> list[tuple[int, int, int, int]]:
+    """Boîtes pleine résolution des groupes de la sélection.
+
+    Les fragments proches (moins de ``merge_px``) sont regroupés : une petite
+    pièce isolée n'offre aucun contexte à FIBO.
+    """
+    small = selection.resize(
+        (
+            max(1, selection.width // downscale),
+            max(1, selection.height // downscale),
+        ),
+        Image.Resampling.BOX,
+    )
+    small_bool = np.asarray(small, dtype=np.uint8) > 0
+    grouped = _dilate_binary(small_bool, max(1, merge_px // downscale // 2))
+    boxes = []
+    for ys, xs in _label_components(grouped):
+        member = small_bool[ys, xs]
+        if not member.any():
+            continue
+        ys, xs = ys[member], xs[member]
+        boxes.append((
+            max(0, int(xs.min()) * downscale),
+            max(0, int(ys.min()) * downscale),
+            min(selection.width, (int(xs.max()) + 1) * downscale),
+            min(selection.height, (int(ys.max()) + 1) * downscale),
+        ))
+    return boxes
+
+
+def _refine_sharp_components(
+    engine: Any,
+    *,
+    full_rgb: Image.Image,
+    edited_hr: Image.Image,
+    masks: ChangeMasks,
+    prompt: str,
+    steps: int,
+    guidance_scale: float,
+    seed: int | None,
+    scale_factor: float,
+    detail_radius: float,
+    work_side: int,
+    diff_threshold: float,
+) -> tuple[Image.Image, Image.Image | None, list[dict[str, Any]]]:
+    """Seconde passe FIBO, à résolution quasi native, sur les zones nettes.
+
+    La passe globale agrandie est floue : près d'un sujet net (personne au
+    premier plan), la zone retouchée paraît molle. Chaque composante nette
+    assez petite est retouchée de nouveau sur l'original recadré, avec la même
+    consigne, puis seule la sélection de la décision globale est reprise. Le
+    résultat n'est retenu que s'il concorde à basse fréquence avec cette
+    décision : un objet retiré qui réapparaîtrait, ou un contenu inventé,
+    entraîne le rejet.
+    """
+    stats: list[dict[str, Any]] = []
+    if scale_factor < LOCAL_PASS_MIN_GAIN:
+        return edited_hr, None, stats
+    refined = Image.new("L", full_rgb.size, 0)
+    result = edited_hr
+    for component_index, box in enumerate(_selection_components(masks.selection)):
+        engine._check_cancelled()
+        analysis = _analyze_tile(
+            full_rgb,
+            masks.selection,
+            box,
+            scale_factor=scale_factor,
+            detail_radius=detail_radius,
+        )
+        if not analysis.needs_generation:
+            continue
+        bx0, by0, bx1, by1 = box
+        pad = max(LOCAL_PASS_MIN_PAD, int(LOCAL_PASS_PAD_RATIO * max(bx1 - bx0, by1 - by0)))
+        crop_box = (
+            max(0, bx0 - pad),
+            max(0, by0 - pad),
+            min(full_rgb.width, bx1 + pad),
+            min(full_rgb.height, by1 + pad),
+        )
+        crop_w, crop_h = crop_box[2] - crop_box[0], crop_box[3] - crop_box[1]
+        local_scale = max(1.0, max(crop_w, crop_h) / float(work_side))
+        record: dict[str, Any] = {
+            "box": list(crop_box),
+            "local_scale": round(local_scale, 2),
+        }
+        if scale_factor / local_scale < LOCAL_PASS_MIN_GAIN:
+            record["status"] = "too_large"
+            stats.append(record)
+            continue
+        work_size = aligned_resize_dimensions_by_side(
+            crop_w, crop_h, min(int(work_side), max(crop_w, crop_h))
+        )
+        source_crop = full_rgb.crop(crop_box)
+        source_work = source_crop.resize(work_size, Image.Resampling.LANCZOS)
+        selection_work = masks.selection.crop(crop_box).resize(
+            work_size, Image.Resampling.NEAREST
+        )
+        guidance_work = edited_hr.crop(crop_box).resize(
+            work_size, Image.Resampling.LANCZOS
+        )
+        _configure_vae(engine, *work_size)
+        if hasattr(engine.pipe, "text_encoder_image_size"):
+            resolver = getattr(engine, "_resolve_text_encoder_image_size", None)
+            engine.pipe.text_encoder_image_size = (
+                resolver(max(work_size), upper_bound=768)
+                if callable(resolver)
+                else min(768, max(256, max(work_size)))
+            )
+        generator = None
+        if seed is not None and str(seed).strip() != "":
+            generator = torch.Generator(device="cpu").manual_seed(
+                int(seed) + 1000 + component_index
+            )
+        engine.emit_log(
+            f"[VHR LOCAL {component_index + 1}] Zone nette {crop_w}x{crop_h} "
+            f"@ ({crop_box[0]},{crop_box[1]}) -> {work_size[0]}x{work_size[1]} px "
+            f"(×{local_scale:.1f} au lieu de ×{scale_factor:.1f})"
+        )
+        with _phase(engine, "tile_step"):
+            # Sans masque natif : une zone grisée pousse FIBO à réinventer
+            # l'objet retiré ; il voit ici l'original et applique la consigne.
+            local_out = engine._call_pipeline_adaptively(
+                prompt=prompt,
+                img_rgb=source_work,
+                mask_l=Image.new("L", work_size, 0),
+                steps=steps,
+                guidance_scale=guidance_scale,
+                width=work_size[0],
+                height=work_size[1],
+                generator=generator,
+                reference_count=1,
+                prompt_context=f"VHR passe locale {component_index + 1}",
+            )
+        engine._check_cancelled()
+        local_out = local_out.convert("RGB")
+        if local_out.size != work_size:
+            local_out = local_out.resize(work_size, Image.Resampling.LANCZOS)
+        selected = np.asarray(selection_work, dtype=np.uint8) > 127
+        local_out, _tone = match_low_frequency_tone(source_work, local_out, selected)
+        # Concordance avec la décision globale, à l'échelle de la passe globale.
+        agreement_sigma = max(1.0, scale_factor / local_scale)
+        local_low = gaussian_blur_array(
+            np.asarray(local_out, dtype=np.float32), agreement_sigma
+        )
+        guidance_low = gaussian_blur_array(
+            np.asarray(guidance_work, dtype=np.float32), agreement_sigma
+        )
+        source_low = gaussian_blur_array(
+            np.asarray(source_work, dtype=np.float32), agreement_sigma
+        )
+        to_global = np.max(np.abs(local_low - guidance_low), axis=2)[selected]
+        to_source = np.max(np.abs(local_low - source_low), axis=2)[selected]
+        removed = np.max(np.abs(guidance_low - source_low), axis=2)[selected]
+        # Réapparition : là où la décision globale a franchement retiré un
+        # objet, la passe locale est restée proche de l'original (à moins d'un
+        # tiers de l'écart retiré). Un simple décalage de contour ne compte pas.
+        changed = removed > LOCAL_PASS_CHANGE_LEVEL
+        reappeared = (
+            float(np.mean(to_source[changed] < removed[changed] / 3.0))
+            if changed.any()
+            else 0.0
+        )
+        median_gap = float(np.median(to_global)) if to_global.size else 0.0
+        record["reappeared_fraction"] = round(reappeared, 3)
+        record["median_gap"] = round(median_gap, 1)
+        if (
+            reappeared > LOCAL_PASS_MAX_REAPPEAR
+            or median_gap > LOCAL_PASS_MAX_MEDIAN_GAP
+        ):
+            record["status"] = "rejected"
+            stats.append(record)
+            engine.emit_log(
+                f"[VHR LOCAL {component_index + 1}] Rejetée (réapparition "
+                f"{reappeared:.0%}, écart médian {median_gap:.0f}) : "
+                "agrandissement conservé."
+            )
+            continue
+        local_crop = local_out.resize((crop_w, crop_h), Image.Resampling.LANCZOS)
+        blend = masks.selection.crop(crop_box).filter(
+            ImageFilter.MaxFilter(2 * LOCAL_PASS_BLEND_PX + 1)
+        ).filter(ImageFilter.GaussianBlur(LOCAL_PASS_BLEND_PX))
+        if result is edited_hr:
+            result = edited_hr.copy()
+        result.paste(
+            Image.composite(local_crop, result.crop(crop_box), blend),
+            crop_box[:2],
+        )
+        refined.paste(
+            Image.composite(
+                Image.new("L", (crop_w, crop_h), 255),
+                refined.crop(crop_box),
+                masks.selection.crop(crop_box),
+            ),
+            crop_box[:2],
+        )
+        record["status"] = "applied"
+        stats.append(record)
+        del local_out, local_crop, source_work, guidance_work
+    if not any(record.get("status") == "applied" for record in stats):
+        return edited_hr, None, stats
+    return result, refined, stats
 
 
 def run_selective_hr_tiles(
@@ -347,6 +799,8 @@ def run_selective_hr_tiles(
     overlap_px: int,
     tile_min_coverage: float,
     detail_radius: float = DETAIL_RADIUS,
+    scale_factor: float = 1.0,
+    refined_mask: Image.Image | None = None,
 ) -> tuple[Image.Image, list[str], dict[str, Any]]:
     grid, active_tiles = _select_active_tiles(
         engine,
@@ -357,7 +811,7 @@ def run_selective_hr_tiles(
         tile_min_coverage,
     )
     if not active_tiles:
-        return full_rgb.copy(), [], {
+        return Image.composite(guidance_hr, full_rgb, masks.alpha), [], {
             "active_tiles": 0,
             "grid_tiles": len(grid),
             "tiles": [],
@@ -389,6 +843,8 @@ def run_selective_hr_tiles(
     tile_records: list[dict[str, Any]] = []
     tiles_stats = []
     active_positions = {(tile["row"], tile["col"]) for tile in active_tiles}
+    grain_seed = int(seed) if seed is not None and str(seed).strip() != "" else 0
+    generative_count = 0
 
     with tempfile.TemporaryFile() as tile_cache:
         for tile_index, tile in enumerate(active_tiles):
@@ -396,56 +852,134 @@ def run_selective_hr_tiles(
             tx0, ty0, tx1, ty1 = tile["box"]
             native_w, native_h = tx1 - tx0, ty1 - ty0
             work_image = guidance_hr.crop(tile["box"]).convert("RGB")
-            work_mask = masks.selection.crop(tile["box"]).convert("L")
-            gpu_w, gpu_h = engine._tile_gpu_dimensions(
-                native_w, native_h, tile_side
+            analysis = _analyze_tile(
+                full_rgb,
+                masks.selection,
+                tile["box"],
+                scale_factor=scale_factor,
+                detail_radius=detail_radius,
             )
-            image_in, mask_in = engine._pad_tile_for_gpu(
-                work_image, work_mask, gpu_w, gpu_h
-            )
-            _configure_vae(engine, gpu_w, gpu_h)
-            if hasattr(engine.pipe, "text_encoder_image_size"):
-                resolver = getattr(engine, "_resolve_text_encoder_image_size", None)
-                engine.pipe.text_encoder_image_size = (
-                    resolver(max(gpu_w, gpu_h), upper_bound=tile_side)
-                    if callable(resolver)
-                    else min(tile_side, max(256, max(gpu_w, gpu_h)))
-                )
-            generator = None
             tile_seed = None
-            if seed is not None and str(seed).strip() != "":
-                tile_seed = int(seed) + tile_index + 1
-                generator = torch.Generator(device="cpu").manual_seed(tile_seed)
-            engine.emit_log(
-                f"[VHR TUILE {tile_index + 1}/{len(active_tiles)}] "
-                f"{native_w}x{native_h} @ ({tx0},{ty0}) -> {gpu_w}x{gpu_h}px"
-            )
-            with _phase(engine, "tile_step"):
-                raw_out = engine._call_pipeline_adaptively(
-                    prompt=DETAIL_PROMPT,
-                    img_rgb=image_in,
-                    mask_l=mask_in,
-                    steps=steps,
-                    guidance_scale=guidance_scale,
-                    width=gpu_w,
-                    height=gpu_h,
-                    generator=generator,
-                    reference_count=max(1, min(4, int(reference_count))),
-                    prompt_context=(
-                        f"VHR tuile HR {tile_index + 1}/"
-                        f"{len(active_tiles)} @ ({tx0},{ty0})"
-                    ),
+            gpu_w, gpu_h = native_w, native_h
+            already_native = False
+            if analysis.needs_generation and refined_mask is not None:
+                tile_selection = np.asarray(
+                    masks.selection.crop(tile["box"]), dtype=np.uint8
+                ) > 127
+                tile_refined = np.asarray(
+                    refined_mask.crop(tile["box"]), dtype=np.uint8
+                ) > 127
+                already_native = bool(
+                    tile_selection.any()
+                    and not np.any(tile_selection & ~tile_refined)
                 )
-            engine._check_cancelled()
-            if raw_out.size != (gpu_w, gpu_h):
-                raw_out = raw_out.resize(
-                    (gpu_w, gpu_h), Image.Resampling.LANCZOS
+            if already_native:
+                # Zone déjà retouchée à résolution native par la passe locale.
+                analysis = TileAnalysis(
+                    sharp_detail=analysis.sharp_detail,
+                    needs_generation=False,
+                    grain_std=analysis.grain_std,
+                    grain_shared=analysis.grain_shared,
+                    detail_target=analysis.detail_target,
                 )
-            patch = _merge_fine_details(
-                work_image,
-                raw_out.convert("RGB").crop((0, 0, native_w, native_h)),
-                radius=detail_radius,
-            )
+                engine.emit_log(
+                    f"[VHR TUILE {tile_index + 1}/{len(active_tiles)}] "
+                    f"{native_w}x{native_h} @ ({tx0},{ty0}) | déjà restituée "
+                    "en résolution native par la passe locale"
+                )
+                patch = work_image.copy()
+            elif analysis.needs_generation:
+                generative_count += 1
+                gpu_w, gpu_h = engine._tile_gpu_dimensions(
+                    native_w, native_h, tile_side
+                )
+                # Masque vide : FIBO voit le contenu déjà décidé et ne fait
+                # que le restituer à la résolution native, sans rien inventer.
+                image_in, mask_in = engine._pad_tile_for_gpu(
+                    work_image,
+                    Image.new("L", work_image.size, 0),
+                    gpu_w,
+                    gpu_h,
+                )
+                _configure_vae(engine, gpu_w, gpu_h)
+                if hasattr(engine.pipe, "text_encoder_image_size"):
+                    resolver = getattr(
+                        engine, "_resolve_text_encoder_image_size", None
+                    )
+                    engine.pipe.text_encoder_image_size = (
+                        resolver(max(gpu_w, gpu_h), upper_bound=tile_side)
+                        if callable(resolver)
+                        else min(tile_side, max(256, max(gpu_w, gpu_h)))
+                    )
+                generator = None
+                if seed is not None and str(seed).strip() != "":
+                    tile_seed = int(seed) + tile_index + 1
+                    generator = torch.Generator(device="cpu").manual_seed(
+                        tile_seed
+                    )
+                engine.emit_log(
+                    f"[VHR TUILE {tile_index + 1}/{len(active_tiles)}] "
+                    f"{native_w}x{native_h} @ ({tx0},{ty0}) -> {gpu_w}x{gpu_h}px "
+                    f"| zone nette (détail={analysis.sharp_detail:.1f}) : "
+                    "restitution FIBO des détails, sans masque"
+                )
+                with _phase(engine, "tile_step"):
+                    raw_out = engine._call_pipeline_adaptively(
+                        prompt=DETAIL_PROMPT,
+                        img_rgb=image_in,
+                        mask_l=mask_in,
+                        steps=steps,
+                        guidance_scale=guidance_scale,
+                        width=gpu_w,
+                        height=gpu_h,
+                        generator=generator,
+                        reference_count=1,
+                        prompt_context=(
+                            f"VHR tuile HR {tile_index + 1}/"
+                            f"{len(active_tiles)} @ ({tx0},{ty0})"
+                        ),
+                    )
+                engine._check_cancelled()
+                if raw_out.size != (gpu_w, gpu_h):
+                    raw_out = raw_out.resize(
+                        (gpu_w, gpu_h), Image.Resampling.LANCZOS
+                    )
+                generated = raw_out.convert("RGB").crop((0, 0, native_w, native_h))
+                generated_array = np.asarray(generated, dtype=np.float32)
+                generated_luma = _luma(generated_array)
+                generated_level = _local_rms(
+                    generated_luma
+                    - gaussian_blur_array(generated_luma, max(1.0, detail_radius))
+                )
+                # Le détail ajouté ne dépasse jamais le niveau de l'original
+                # voisin : une zone floue reste floue, aucun contour fantôme.
+                gain = (
+                    DETAIL_GAIN_MARGIN * analysis.detail_target
+                    / np.maximum(generated_level, 1e-3)
+                )
+                patch = _merge_fine_details(
+                    work_image, generated, radius=detail_radius, gain=gain
+                )
+                del raw_out, generated, generated_array, image_in, mask_in
+            else:
+                engine.emit_log(
+                    f"[VHR TUILE {tile_index + 1}/{len(active_tiles)}] "
+                    f"{native_w}x{native_h} @ ({tx0},{ty0}) | zone floue "
+                    f"(détail={analysis.sharp_detail:.1f}) : agrandissement "
+                    "fidèle + grain d'origine, sans génération"
+                )
+                grain = _grain_field(
+                    tile["box"], full_rgb.width, grain_seed, analysis
+                )
+                patch = Image.fromarray(
+                    np.rint(np.clip(
+                        np.asarray(work_image, dtype=np.float32) + grain,
+                        0.0,
+                        255.0,
+                    )).astype(np.uint8),
+                    mode="RGB",
+                )
+                del grain
             progress_patch = Image.composite(
                 patch,
                 full_rgb.crop(tile["box"]).convert("RGB"),
@@ -466,6 +1000,9 @@ def run_selective_hr_tiles(
                     "box": list(tile["box"]),
                     "gpu_size": [gpu_w, gpu_h],
                     "seed": tile_seed,
+                    "generated": analysis.needs_generation,
+                    "sharp_detail": round(analysis.sharp_detail, 2),
+                    "grain_std": [round(value, 2) for value in analysis.grain_std],
                 }
             )
             engine.emit_tile_progress({
@@ -476,17 +1013,9 @@ def run_selective_hr_tiles(
                 "total": len(active_tiles),
                 "box": list(tile["box"]),
                 "image": progress_patch,
+                "generated": analysis.needs_generation,
             })
-            del (
-                raw_out,
-                patch,
-                progress_patch,
-                image_in,
-                mask_in,
-                work_image,
-                work_mask,
-                patch_bytes,
-            )
+            del patch, progress_patch, work_image, patch_bytes, analysis
             if (tile_index + 1) % 4 == 0:
                 gc.collect()
                 if engine.device == "cuda" and torch.cuda.is_available():
@@ -549,7 +1078,12 @@ def run_selective_hr_tiles(
                 base_strip = full_rgb.crop(
                     (0, y0, full_rgb.width, y1)
                 ).convert("RGB")
-                base_array = np.asarray(base_strip, dtype=np.float32)
+                # Hors tuiles actives, la sélection garde la décision globale :
+                # retomber sur l'original y ferait réapparaître l'objet retiré.
+                base_array = np.asarray(
+                    guidance_hr.crop((0, y0, full_rgb.width, y1)).convert("RGB"),
+                    dtype=np.float32,
+                ).copy()
                 valid = denominator > 1e-6
                 base_array[valid] = (
                     accumulator[valid] / denominator[valid, None]
@@ -573,6 +1107,8 @@ def run_selective_hr_tiles(
     ]
     return final, regions, {
         "active_tiles": len(active_tiles),
+        "generated_tiles": generative_count,
+        "deterministic_tiles": len(active_tiles) - generative_count,
         "grid_tiles": len(grid),
         "tiles": tiles_stats,
     }
@@ -597,6 +1133,7 @@ def run_global_then_hr_edit(
     tile_min_coverage: float,
     has_mask_pixels: bool,
     fallback_to_current: bool,
+    auto_mask_selection: bool = False,
 ) -> tuple[Image.Image, list[str], dict[str, Any]]:
     global_result = run_global_edit_pass(
         engine,
@@ -652,21 +1189,54 @@ def run_global_then_hr_edit(
         ]
     engine.last_vhr_global_image = global_result.edited_work.copy()
     proposal_events = []
+    recommended = recommended_proposal_index(work_proposals)
     for index, (proposal, projected_masks) in enumerate(projected_proposals):
-        preview_bbox = (0, 0, full_rgb.width, full_rgb.height)
-        preview = _build_full_mask_preview(
-            global_result.edited_hr, projected_masks.selection
-        )
         proposal_events.append({
             "index": index,
             "id": proposal.id,
             "label": proposal.label,
-            "box": list(preview_bbox),
+            "box": [0, 0, full_rgb.width, full_rgb.height],
             "coverage": projected_masks.stats["raw_coverage"],
-            "image": preview,
+            "recommended": index == recommended,
+            "image": (
+                None if auto_mask_selection
+                else _build_full_mask_preview(
+                    global_result.edited_hr, projected_masks.selection
+                )
+            ),
         })
-    selected_proposal = engine.request_vhr_mask_selection(proposal_events)
+    if auto_mask_selection:
+        selected_proposal = recommended
+        engine.emit_log(
+            "[VHR MASQUE AUTO] Masque "
+            f"« {work_proposals[selected_proposal].label} » choisi "
+            "automatiquement pour les tuiles."
+        )
+    else:
+        selected_proposal = engine.request_vhr_mask_selection(proposal_events)
     masks = projected_proposals[selected_proposal][1]
+    work_selection = np.asarray(
+        work_proposals[selected_proposal].masks.selection, dtype=np.uint8
+    ) > 127
+    if work_selection.any():
+        # Recale la dérive de teinte de la passe globale sur l'original autour
+        # de la zone retouchée : pas de raccord visible au bord du masque.
+        corrected_work, tone_stats = match_low_frequency_tone(
+            global_result.source_work, global_result.edited_work, work_selection
+        )
+        raw_edited_work = global_result.edited_work
+        masks.stats.update(tone_stats)
+        global_result = _with_edited_work(global_result, full_rgb, corrected_work)
+        masks = _weight_alpha_by_change(
+            masks,
+            change_weight_map(
+                global_result.source_work,
+                raw_edited_work,
+                diff_threshold=diff_threshold,
+            ),
+            full_size=full_rgb.size,
+            crop_box=global_result.crop_box,
+        )
     mask_bbox = masks.selection.getbbox()
     if mask_bbox:
         mx0, my0, mx1, my1 = mask_bbox
@@ -721,9 +1291,39 @@ def run_global_then_hr_edit(
     global_work_size = list(global_result.work_size)
     global_crop_box = list(global_result.crop_box)
     global_scale_factor = global_result.scale_factor
-    guidance_hr = Image.composite(global_result.edited_hr, full_rgb, masks.alpha)
+    edited_hr = global_result.edited_hr
     del global_result
     detail_radius = _detail_radius_for_scale(global_scale_factor)
+    refined_mask = None
+    local_stats: list[dict[str, Any]] = []
+    if tile_sides:
+        try:
+            edited_hr, refined_mask, local_stats = _refine_sharp_components(
+                engine,
+                full_rgb=full_rgb,
+                edited_hr=edited_hr,
+                masks=masks,
+                prompt=prompt,
+                steps=steps,
+                guidance_scale=guidance_scale,
+                seed=seed,
+                scale_factor=global_scale_factor,
+                detail_radius=detail_radius,
+                work_side=int(tile_sides[0]),
+                diff_threshold=diff_threshold,
+            )
+        except Exception as exc:
+            if not engine._is_cuda_oom(exc):
+                raise
+            gc.collect()
+            if engine.device == "cuda" and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            engine.emit_log(
+                f"[VHR LOCAL OOM] Passe locale ignorée : {exc}"
+            )
+    masks.stats["local_passes"] = local_stats
+    guidance_hr = Image.composite(edited_hr, full_rgb, masks.alpha)
+    del edited_hr
     attempts = []
     last_oom = None
     for tile_side in tile_sides:
@@ -742,6 +1342,8 @@ def run_global_then_hr_edit(
                 overlap_px=overlap_px,
                 tile_min_coverage=tile_min_coverage,
                 detail_radius=detail_radius,
+                scale_factor=global_scale_factor,
+                refined_mask=refined_mask,
             )
             engine.emit_tile_progress({
                 "kind": "stage",
@@ -764,6 +1366,10 @@ def run_global_then_hr_edit(
                 "overlap_px": overlap_px,
                 "attempts": attempts,
                 "change_mask": masks.stats,
+                "mask_selection": (
+                    "auto" if auto_mask_selection else "manual"
+                ),
+                "mask_proposal": work_proposals[selected_proposal].id,
                 **tile_stats,
                 "fallback": False,
             }

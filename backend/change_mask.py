@@ -20,6 +20,196 @@ class ChangeMaskProposal:
     masks: ChangeMasks
 
 
+RECOMMENDED_PROPOSAL_ID = "balanced"
+COARSE_DIFF_DIVISOR = 256.0
+FILL_SIGMA_STEPS = (1.0, 3.0, 9.0, 27.0)
+TEXTURE_SCORE_GAIN = 4.0
+# Un pixel net (énergie de détail moyenne ≥ 4 niveaux) resté identique à la
+# passe globale (écart < 30 % du seuil) n'est jamais remplacé par la dilatation.
+PROTECT_SCORE_RATIO = 0.3
+PROTECT_SHARPNESS = 4.0
+TONE_CORRECTION_LIMIT = 12.0
+CHANGE_WEIGHT_LOW = 0.5
+CHANGE_WEIGHT_HIGH = 1.5
+
+
+def recommended_proposal_index(proposals: list[Any]) -> int:
+    """Index unique de la proposition recommandée (par identifiant)."""
+    for index, proposal in enumerate(proposals):
+        proposal_id = (
+            proposal.get("id") if isinstance(proposal, dict)
+            else getattr(proposal, "id", None)
+        )
+        if proposal_id == RECOMMENDED_PROPOSAL_ID:
+            return index
+    return 0 if not proposals else min(1, len(proposals) - 1)
+
+
+def coarse_diff_radius(size: tuple[int, int]) -> float:
+    return max(1.0, min(size) / COARSE_DIFF_DIVISOR)
+
+
+def _texture_energy(luma: np.ndarray, radius: float) -> np.ndarray:
+    high = luma - gaussian_blur_array(luma, 1.0)
+    return np.sqrt(np.maximum(gaussian_blur_array(high * high, 2.0 * radius), 0.0))
+
+
+def _luma_array(rgb: np.ndarray) -> np.ndarray:
+    return (
+        rgb[..., 0] * 0.299 + rgb[..., 1] * 0.587 + rgb[..., 2] * 0.114
+    ).astype(np.float32)
+
+
+def _box_blur(array: np.ndarray, radius: int) -> np.ndarray:
+    out = array.astype(np.float32, copy=False)
+    if radius <= 0:
+        return out
+    width = 2 * radius + 1
+    for axis in (0, 1):
+        length = out.shape[axis]
+        pad = [(0, 0)] * out.ndim
+        if radius <= 4:
+            pad[axis] = (radius, radius)
+            padded = np.pad(out, pad, mode="edge")
+            total = np.zeros_like(out)
+            for offset in range(width):
+                window = [slice(None)] * out.ndim
+                window[axis] = slice(offset, offset + length)
+                total += padded[tuple(window)]
+            out = total / np.float32(width)
+            continue
+        pad[axis] = (radius + 1, radius)
+        cumulative = np.cumsum(
+            np.pad(out, pad, mode="edge"), axis=axis, dtype=np.float32
+        )
+        upper = [slice(None)] * out.ndim
+        lower = [slice(None)] * out.ndim
+        upper[axis] = slice(width, width + length)
+        lower[axis] = slice(0, length)
+        out = (
+            cumulative[tuple(upper)] - cumulative[tuple(lower)]
+        ) / np.float32(width)
+    return out
+
+
+def gaussian_blur_array(array: np.ndarray, sigma: float) -> np.ndarray:
+    """Flou gaussien approché (trois flous boîte) sur tableau float."""
+    if sigma <= 0.0:
+        return array.astype(np.float32, copy=False)
+    if sigma < 1.0:
+        # Noyau 3 points [a, 1-2a, a] de même variance que la gaussienne.
+        side = np.float32(sigma * sigma / 2.0)
+        out = array.astype(np.float32, copy=False)
+        for axis in (0, 1):
+            pad = [(0, 0)] * out.ndim
+            pad[axis] = (1, 1)
+            padded = np.pad(out, pad, mode="edge")
+            length = out.shape[axis]
+            before = [slice(None)] * out.ndim
+            centre = [slice(None)] * out.ndim
+            after = [slice(None)] * out.ndim
+            before[axis] = slice(0, length)
+            centre[axis] = slice(1, length + 1)
+            after[axis] = slice(2, length + 2)
+            out = (
+                padded[tuple(centre)] * (np.float32(1.0) - 2 * side)
+                + (padded[tuple(before)] + padded[tuple(after)]) * side
+            )
+        return out
+    radius = max(1, int(round((np.sqrt(4.0 * sigma * sigma + 1.0) - 1.0) / 2.0)))
+    out = array.astype(np.float32, copy=False)
+    for _ in range(3):
+        out = _box_blur(out, radius)
+    return out
+
+
+def normalized_fill(
+    values: np.ndarray,
+    weights: np.ndarray,
+    base_sigma: float,
+) -> np.ndarray:
+    """Interpole des valeurs connues (poids > 0) vers les zones inconnues.
+
+    Convolution normalisée multi-échelle : purement déterministe, elle ne peut
+    produire que des transitions lisses issues du voisinage.
+    """
+    weights = np.clip(weights.astype(np.float32, copy=False), 0.0, 1.0)
+    expand = (lambda arr: arr[..., None]) if values.ndim == 3 else (lambda arr: arr)
+    if float(weights.sum()) <= 1e-6:
+        return np.zeros_like(values, dtype=np.float32)
+    numerator = np.zeros_like(values, dtype=np.float32)
+    denominator = np.zeros(weights.shape, dtype=np.float32)
+    weighted = values.astype(np.float32) * expand(weights)
+    for factor in FILL_SIGMA_STEPS:
+        sigma = max(1.0, float(base_sigma) * factor)
+        numerator += gaussian_blur_array(weighted, sigma)
+        denominator += gaussian_blur_array(weights, sigma)
+    fallback = (
+        weighted.reshape(-1, values.shape[-1]).sum(axis=0)
+        if values.ndim == 3 else weighted.sum()
+    ) / max(1e-6, float(weights.sum()))
+    filled = numerator / np.maximum(expand(denominator), 1e-6)
+    missing = denominator <= 1e-4
+    if np.any(missing):
+        filled[missing] = fallback
+    return filled
+
+
+def _erode_binary(mask_bool: np.ndarray, radius: int) -> np.ndarray:
+    if radius <= 0 or not mask_bool.any():
+        return mask_bool
+    padded = np.pad(~mask_bool, radius + 1, mode="constant", constant_values=False)
+    return ~_dilate_binary(padded, radius)[radius + 1:-radius - 1, radius + 1:-radius - 1]
+
+
+def _label_components(mask_bool: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
+    height, width = mask_bool.shape
+    visited = np.zeros_like(mask_bool, dtype=bool)
+    components = []
+    for start_y, start_x in zip(*np.nonzero(mask_bool)):
+        if visited[start_y, start_x]:
+            continue
+        stack = [(int(start_y), int(start_x))]
+        visited[start_y, start_x] = True
+        ys: list[int] = []
+        xs: list[int] = []
+        while stack:
+            y, x = stack.pop()
+            ys.append(y)
+            xs.append(x)
+            for ny, nx in (
+                (y - 1, x - 1), (y - 1, x), (y - 1, x + 1),
+                (y, x - 1), (y, x + 1),
+                (y + 1, x - 1), (y + 1, x), (y + 1, x + 1),
+            ):
+                if (
+                    0 <= ny < height
+                    and 0 <= nx < width
+                    and mask_bool[ny, nx]
+                    and not visited[ny, nx]
+                ):
+                    visited[ny, nx] = True
+                    stack.append((ny, nx))
+        components.append((np.asarray(ys), np.asarray(xs)))
+    return components
+
+
+def _fill_component_holes(mask_bool: np.ndarray) -> np.ndarray:
+    """Comble les trous enclos de chaque composante, sans rectangle englobant."""
+    result = mask_bool.copy()
+    for ys, xs in _label_components(mask_bool):
+        y0, y1 = int(ys.min()), int(ys.max()) + 1
+        x0, x1 = int(xs.min()), int(xs.max()) + 1
+        component = np.zeros((y1 - y0, x1 - x0), dtype=bool)
+        component[ys - y0, xs - x0] = True
+        left = np.maximum.accumulate(component, axis=1)
+        right = np.maximum.accumulate(component[:, ::-1], axis=1)[:, ::-1]
+        top = np.maximum.accumulate(component, axis=0)
+        bottom = np.maximum.accumulate(component[::-1], axis=0)[::-1]
+        result[y0:y1, x0:x1] |= left & right & top & bottom
+    return result
+
+
 def _sample_colour_offset(
     reference: Image.Image,
     edited: Image.Image,
@@ -259,18 +449,46 @@ def _build_masks_from_raw(
     dilation_px: int,
     feather_px: int,
     stats: dict[str, Any],
+    close_radius: int = 0,
+    protected: np.ndarray | None = None,
 ) -> ChangeMasks:
     raw = Image.fromarray(raw_bool.astype(np.uint8) * 255, mode="L")
-    dilated = _dilate_mask_image(raw, max(0, int(dilation_px)))
-    selection = Image.new("L", raw.size, 0)
-    region_box = dilated.getbbox()
-    if region_box is not None:
-        selection.paste(255, region_box)
+    # Chaque région détectée garde sa propre forme : un rectangle englobant
+    # unique engloberait les sujets intacts situés entre deux changements.
+    shaped = raw_bool
+    if close_radius > 0 and shaped.any():
+        shaped = _erode_binary(
+            _dilate_binary(shaped, close_radius), close_radius
+        ) | shaped
+    if shaped.any():
+        shaped = _fill_component_holes(shaped)
+    shaped_image = Image.fromarray(shaped.astype(np.uint8) * 255, mode="L")
+    selection = _dilate_mask_image(shaped_image, max(0, int(dilation_px)))
+    keep = None
+    if protected is not None and protected.any():
+        # La dilatation et le fondu ne doivent pas déborder sur un contenu net
+        # resté identique (bord d'une personne voisine) : l'agrandissement de
+        # la passe globale y remplacerait l'original par une version floue.
+        keep = ~(np.asarray(protected, dtype=bool) & ~raw_bool)
+        selection = Image.fromarray(
+            ((np.asarray(selection, dtype=np.uint8) > 127) & keep).astype(np.uint8)
+            * 255,
+            mode="L",
+        )
     if feather_px > 0:
         alpha_source = _dilate_mask_image(selection, max(0, int(feather_px)))
         alpha = alpha_source.filter(
             ImageFilter.GaussianBlur(radius=max(1.0, feather_px * 0.6))
         )
+        if keep is not None:
+            soft_keep = gaussian_blur_array(keep.astype(np.float32), 1.0)
+            alpha = Image.fromarray(
+                np.rint(
+                    np.asarray(alpha, dtype=np.float32)
+                    * np.maximum(soft_keep, raw_bool.astype(np.float32))
+                ).astype(np.uint8),
+                mode="L",
+            )
     else:
         alpha = selection
     total_pixels = max(1, size[0] * size[1])
@@ -305,44 +523,40 @@ def compute_change_mask_proposals(
         )
     source_rgb = source.convert("RGB")
     edited_rgb = edited.convert("RGB")
-    source_array = np.asarray(source_rgb, dtype=np.float32)
-    edited_array = np.asarray(edited_rgb, dtype=np.float32)
+    # Comparaison à basse fréquence : une passe globale FIBO redessine souvent
+    # les textures fines des sujets intacts (tissus, cheveux) sans les modifier
+    # réellement ; seuls les changements de couleur/forme à l'échelle de la
+    # scène doivent piloter le masque automatique.
+    coarse_radius = coarse_diff_radius(source.size)
+    source_array = gaussian_blur_array(
+        np.asarray(source_rgb, dtype=np.float32), coarse_radius
+    )
+    edited_array = gaussian_blur_array(
+        np.asarray(edited_rgb, dtype=np.float32), coarse_radius
+    )
     channel_offset = np.median(
         edited_array - source_array, axis=(0, 1)
     ).astype(np.float32)
     channel_offset = np.clip(channel_offset, -8.0, 8.0)
     residual = edited_array - source_array - channel_offset[None, None, :]
-    colour_strength = np.max(np.abs(residual), axis=2)
-
-    source_luma = source_rgb.convert("L")
-    edited_luma = edited_rgb.convert("L")
-    source_low = np.asarray(
-        source_luma.filter(ImageFilter.GaussianBlur(radius=1.5)),
-        dtype=np.float32,
+    score = np.max(np.abs(residual), axis=2)
+    # Énergie de texture locale : un vrai changement de contraste ou de
+    # matière la modifie fortement, un simple redessin FIBO presque pas.
+    source_luma_full = np.asarray(source_rgb.convert("L"), dtype=np.float32)
+    edited_luma_full = np.asarray(edited_rgb.convert("L"), dtype=np.float32)
+    texture_strength = np.abs(
+        _texture_energy(edited_luma_full, coarse_radius)
+        - _texture_energy(source_luma_full, coarse_radius)
     )
-    edited_low = np.asarray(
-        edited_luma.filter(ImageFilter.GaussianBlur(radius=1.5)),
-        dtype=np.float32,
-    )
-    coarse_strength = np.abs(
-        (edited_low - source_low)
-        - float(np.median(edited_low - source_low))
-    )
-    source_high = np.asarray(source_luma, dtype=np.float32) - source_low
-    edited_high = np.asarray(edited_luma, dtype=np.float32) - edited_low
-    structure_strength = np.abs(edited_high - source_high)
-    score = (
-        colour_strength * 0.55
-        + coarse_strength * 0.75
-        + structure_strength * 0.7
-    )
+    score = np.maximum(score, TEXTURE_SCORE_GAIN * texture_strength)
+    allowed = None
     if selection_limit is not None:
         if selection_limit.size != source.size:
             raise ValueError("Le masque de sélection doit avoir les dimensions comparées.")
         allowed = np.asarray(selection_limit.convert("L"), dtype=np.uint8) > 127
         score = np.where(allowed, score, 0.0)
 
-    noise_sample = score[score > 0]
+    noise_sample = score[allowed] if allowed is not None else score.ravel()
     noise_median = float(np.median(noise_sample)) if noise_sample.size else 0.0
     noise_mad = (
         float(np.median(np.abs(noise_sample - noise_median)))
@@ -353,10 +567,21 @@ def compute_change_mask_proposals(
     image_pixels = max(1, source.width * source.height)
     adaptive_area = max(8, int(round(image_pixels * 0.00008)))
     scale_radius = max(1, int(round(min(source.size) / 384.0)))
+    # Netteté locale de l'original : une passe globale redessine les sujets
+    # nets (tissus, cheveux) avec de légers écarts ; ces zones exigent un
+    # changement nettement plus fort pour entrer dans le masque automatique.
+    source_luma = source_luma_full
+    sharpness = gaussian_blur_array(
+        np.abs(source_luma - gaussian_blur_array(source_luma, 1.0)),
+        2.0 * coarse_radius,
+    )
+    protected = (score < PROTECT_SCORE_RATIO * base_threshold) & (
+        sharpness >= PROTECT_SHARPNESS
+    )
     profiles = (
-        ("precise", "Précis", 1.0, 4.5, 92.0, 1.20, 1, 4, 0.16, 0.82),
-        ("balanced", "Équilibré", 0.7, 2.8, 86.0, 0.70, 2, 8, 0.07, 0.90),
-        ("context", "Avec contexte", 0.15, 0.8, 76.0, 0.35, 3, 0, 0.0, 1.0),
+        ("precise", "Précis", 1.0, 4.5, 92.0, 1.20, 1, 4, 0.16, 0.82, 1.8),
+        ("balanced", "Équilibré", 0.7, 2.8, 86.0, 0.70, 2, 0, 0.0, 1.0, 1.6),
+        ("context", "Avec contexte", 0.15, 0.8, 76.0, 0.35, 3, 0, 0.0, 1.0, 1.2),
     )
     proposals = []
     for (
@@ -370,16 +595,22 @@ def compute_change_mask_proposals(
         maximum_components,
         minimum_relative_mass,
         target_cumulative_mass,
+        core_ratio,
     ) in profiles:
         percentile_threshold = (
             float(np.percentile(noise_sample, percentile))
             if noise_sample.size
             else 0.0
         )
+        # La part adaptative (bruit de fond) est plafonnée : si le changement
+        # couvre l'essentiel de la zone analysée, ses propres valeurs ne
+        # doivent pas devenir le « bruit » qui l'exclurait du masque.
         threshold = max(
             base_threshold * threshold_ratio,
-            noise_median + noise_mad * mad_ratio,
-            percentile_threshold,
+            min(
+                max(noise_median + noise_mad * mad_ratio, percentile_threshold),
+                base_threshold * 2.0,
+            ),
         )
         minimum_area = max(6, int(round(adaptive_area * area_ratio)))
         raw_bool = _clean_adaptive_components(
@@ -388,8 +619,21 @@ def compute_change_mask_proposals(
             minimum_area=minimum_area,
             bridge_radius=max(1, scale_radius + bridge_scale - 1),
         )
-        if selection_limit is not None:
+        if allowed is not None:
             raw_bool &= allowed
+        rejected_components = 0
+        if raw_bool.any():
+            strong = np.zeros_like(raw_bool)
+            for ys, xs in _label_components(raw_bool):
+                required = max(threshold, base_threshold * (
+                    core_ratio
+                    + min(1.0, 0.05 * float(sharpness[ys, xs].mean()))
+                ))
+                if float(np.percentile(score[ys, xs], 98)) >= required:
+                    strong[ys, xs] = True
+                else:
+                    rejected_components += 1
+            raw_bool = strong
         if maximum_components > 0:
             raw_bool = _select_salient_components(
                 raw_bool,
@@ -398,17 +642,38 @@ def compute_change_mask_proposals(
                 minimum_relative_mass=minimum_relative_mass,
                 target_cumulative_mass=target_cumulative_mass,
             )
+        # Prolonge chaque région dans sa frange faible connexe (halo flou d'un
+        # sujet supprimé) pour ne pas laisser de contour fantôme ; la frange ne
+        # s'étend pas dans un sujet net simplement redessiné.
+        fringe_reach = max(2, int(np.ceil(3.0 * coarse_radius)))
+        weak = score >= base_threshold * 0.25 * (1.0 + 0.1 * sharpness)
+        fringe_pixels = 0
+        if raw_bool.any():
+            before = int(raw_bool.sum())
+            for _ in range(fringe_reach):
+                grown = (_dilate_binary(raw_bool, 1) & weak) | raw_bool
+                if np.array_equal(grown, raw_bool):
+                    break
+                raw_bool = grown
+            fringe_pixels = int(raw_bool.sum()) - before
         masks = _build_masks_from_raw(
             raw_bool,
             source.size,
-            dilation_px=dilation_px,
+            dilation_px=max(
+                int(dilation_px), int(np.ceil(2.5 * coarse_radius))
+            ),
             feather_px=feather_px,
+            close_radius=max(1, int(round(2.0 * coarse_radius))),
+            protected=protected,
             stats={
-                "method": "multiscale_structural",
+                "method": "coarse_structural",
                 "proposal": proposal_id,
                 "colour_offset": [
                     round(float(value), 2) for value in channel_offset
                 ],
+                "coarse_radius": round(coarse_radius, 2),
+                "fringe_pixels": fringe_pixels,
+                "rejected_weak_components": rejected_components,
                 "noise_median": round(noise_median, 2),
                 "noise_mad": round(noise_mad, 2),
                 "score_threshold": round(threshold, 2),
@@ -593,3 +858,104 @@ def compute_change_masks(
         "limited_to_user_mask": limit_l is not None,
     }
     return ChangeMasks(selection=selection, alpha=alpha, raw=raw, stats=stats)
+
+
+def match_low_frequency_tone(
+    source: Image.Image,
+    edited: Image.Image,
+    changed: np.ndarray,
+    *,
+    sigma: float | None = None,
+) -> tuple[Image.Image, dict[str, Any]]:
+    """Recale la dérive de teinte basse fréquence de la passe globale.
+
+    Le décalage mesuré hors des zones modifiées est interpolé à l'intérieur,
+    ce qui supprime les raccords visibles sans toucher au contenu retouché.
+    """
+    if source.size != edited.size:
+        raise ValueError("La correction de ton exige des images de même taille.")
+    radius = coarse_diff_radius(source.size)
+    sigma = float(sigma) if sigma is not None else 6.0 * radius
+    source_array = np.asarray(source.convert("RGB"), dtype=np.float32)
+    edited_array = np.asarray(edited.convert("RGB"), dtype=np.float32)
+    protected = _dilate_binary(
+        np.asarray(changed, dtype=bool), max(1, int(round(2.0 * radius)))
+    )
+    weights = (~protected).astype(np.float32)
+    if float(weights.mean()) < 0.02:
+        return edited.convert("RGB"), {"tone_correction": False}
+    # Les contours nets (légèrement redessinés par la passe globale) donnent
+    # des écarts trompeurs : ils pèsent peu dans l'estimation de la dérive.
+    source_luma = _luma_array(source_array)
+    edge_energy = gaussian_blur_array(
+        np.abs(source_luma - gaussian_blur_array(source_luma, 1.0)), radius
+    )
+    weights *= 1.0 / (1.0 + (edge_energy / 3.0) ** 2)
+    offset = gaussian_blur_array(source_array, radius) - gaussian_blur_array(
+        edited_array, radius
+    )
+    correction = normalized_fill(offset, weights, sigma)
+    # Seule une légère dérive est corrigée ; un écart franc hors sélection est
+    # une retouche voulue (recolorisation), qu'il ne faut pas annuler.
+    magnitude = np.max(np.abs(correction), axis=2, keepdims=True)
+    correction *= np.clip(
+        (2.0 * TONE_CORRECTION_LIMIT - magnitude) / TONE_CORRECTION_LIMIT,
+        0.0,
+        1.0,
+    )
+    corrected = np.clip(edited_array + correction, 0.0, 255.0)
+    return (
+        Image.fromarray(np.rint(corrected).astype(np.uint8), mode="RGB"),
+        {
+            "tone_correction": True,
+            "tone_offset_mean": round(float(np.abs(correction).mean()), 2),
+        },
+    )
+
+
+def change_weight_map(
+    source: Image.Image,
+    edited: Image.Image,
+    *,
+    diff_threshold: float,
+) -> np.ndarray:
+    """Poids 0..1 de remplacement par la passe globale.
+
+    Là où l'original est net et que la passe globale ne l'a pas réellement
+    modifié (contour d'une personne simplement redessiné), le poids tombe à 0 :
+    l'original HR reste visible au lieu d'une version agrandie floue. En zone
+    floue, le poids reste à 1 pour effacer tout le halo d'un sujet supprimé.
+    """
+    radius = coarse_diff_radius(source.size)
+    source_array = np.asarray(source.convert("RGB"), dtype=np.float32)
+    edited_array = np.asarray(edited.convert("RGB"), dtype=np.float32)
+    change = np.max(
+        np.abs(
+            gaussian_blur_array(edited_array, 1.0)
+            - gaussian_blur_array(source_array, 1.0)
+        ),
+        axis=2,
+    )
+    threshold = max(1.0, float(diff_threshold))
+    weight = np.clip(
+        (change - CHANGE_WEIGHT_LOW * threshold)
+        / ((CHANGE_WEIGHT_HIGH - CHANGE_WEIGHT_LOW) * threshold),
+        0.0,
+        1.0,
+    )
+    # Les structures fines d'un objet retiré (rayons, câbles) restent couvertes
+    # lorsqu'elles bordent un changement franc.
+    strong = weight >= 0.999
+    weight = np.maximum(
+        weight,
+        _dilate_binary(strong, max(1, int(round(2.0 * radius)))).astype(np.float32),
+    )
+    weight = gaussian_blur_array(weight, 1.0)
+    luma = _luma_array(source_array)
+    sharpness = gaussian_blur_array(
+        np.abs(luma - gaussian_blur_array(luma, 1.0)), 2.0 * radius
+    )
+    sharp = np.clip(
+        (sharpness - PROTECT_SHARPNESS * 0.5) / PROTECT_SHARPNESS, 0.0, 1.0
+    )
+    return np.clip(np.maximum(weight, 1.0 - sharp), 0.0, 1.0).astype(np.float32)

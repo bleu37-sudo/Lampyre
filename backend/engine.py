@@ -26,8 +26,8 @@ from backend.config import (
     save_config,
 )
 from backend import (
-    assistant, cropping, editing, hardware, offload, tiling, tiling_edit,
-    tiling_selective, upscaling,
+    assistant, change_mask, cropping, editing, hardware, offload, tiling,
+    tiling_edit, tiling_selective, upscaling,
 )
 from backend.low_vram.exceptions import ResolutionPolicyRequiredError
 from backend.low_vram.resolution import (
@@ -149,7 +149,7 @@ class FiboTurboEngine:
 
     def request_vhr_mask_selection(self, proposals: list[dict[str, Any]]) -> int:
         if self._vhr_mask_selection_callback is None:
-            return len(proposals) - 1
+            return change_mask.recommended_proposal_index(proposals)
         selected = self._vhr_mask_selection_callback(proposals)
         if not isinstance(selected, int) or not 0 <= selected < len(proposals):
             raise RuntimeError("Sélection de masque VHR invalide.")
@@ -1846,6 +1846,7 @@ class FiboTurboEngine:
         tile_min_coverage: float,
         has_mask_pixels: bool,
         fallback_to_current: bool,
+        auto_mask_selection: bool = False,
     ) -> tuple[Image.Image, list[str], dict]:
         return tiling_selective.run_global_then_hr_edit(
             self,
@@ -1865,6 +1866,7 @@ class FiboTurboEngine:
             tile_min_coverage=tile_min_coverage,
             has_mask_pixels=has_mask_pixels,
             fallback_to_current=fallback_to_current,
+            auto_mask_selection=auto_mask_selection,
         )
 
     def _extract_output_image(self, out) -> Image.Image:
@@ -2573,6 +2575,54 @@ class FiboTurboEngine:
         return assistant.clean_generated_text(
             proc.tokenizer.decode(generated_ids, skip_special_tokens=True)
         )
+
+    def condense_edit_prompt(
+        self,
+        prompt: str,
+        image: Image.Image,
+        mask: Image.Image | None = None,
+    ) -> str | None:
+        """Reformule un long prompt libre en instruction courte pour FIBO.
+
+        Retourne ``None`` (prompt conservé) si la reformulation est impossible.
+        """
+        if not assistant.should_condense_prompt(prompt):
+            return None
+        if (
+            getattr(self.pipe, "text_encoder", None) is None
+            or getattr(self.pipe, "processor", None) is None
+        ):
+            return None
+        vis_img = image.convert("RGB")
+        if mask is not None:
+            bbox = mask.convert("L").point(
+                lambda value: 255 if value >= 128 else 0
+            ).getbbox()
+            if bbox is not None:
+                vis_img = vis_img.crop(bbox)
+        vis_img.thumbnail(
+            (PROMPT_CONTEXT_MAX_SIDE, PROMPT_CONTEXT_MAX_SIDE),
+            Image.Resampling.LANCZOS,
+        )
+        try:
+            generated = self._generate_assistant_text_with_qwen(
+                instruction=assistant.condense_instruction(prompt),
+                vis_img=vis_img,
+                max_new_tokens=64,
+            )
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            if self._is_cuda_oom(exc):
+                self.flush_vram("reformulation du prompt")
+            self.emit_log(
+                f"[PROMPT] Reformulation indisponible ({exc}) ; prompt d'origine conservé."
+            )
+            return None
+        condensed = assistant.parse_condensed_prompt(generated)
+        if condensed is None:
+            self.emit_log("[PROMPT] Reformulation invalide ; prompt d'origine conservé.")
+        return condensed
 
     @serialized_operation
     def enhance_prompt(

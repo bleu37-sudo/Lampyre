@@ -266,6 +266,19 @@ class ServerEndpointTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(server._vhr_mask_selection_state["selected"], 0)
 
+    def test_vhr_mask_proposals_mark_the_balanced_profile_as_recommended(self):
+        events = []
+        server._vhr_mask_selection_state["event"].set()
+        server._vhr_mask_selection_state["selected"] = 1
+        with patch.object(server, "_publish_tile_progress", lambda _id, event: events.append(event)):
+            selected = server._await_vhr_mask_selection("reco", [
+                {"index": 0, "id": "precise"},
+                {"index": 1, "id": "balanced"},
+                {"index": 2, "id": "context"},
+            ])
+        self.assertEqual(selected, 1)
+        self.assertEqual(events[0]["recommended"], 1)
+
     def test_tile_progress_returns_incremental_encoded_patches(self):
         progress_id = "test-progress"
         server._begin_tile_progress(progress_id)

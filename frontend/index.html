@@ -350,6 +350,12 @@
             <input type="range" id="maskHue" min="0" max="360" value="0" />
           </div>
         </div>
+        <div class="mask-tools-row">
+          <label class="checkbox-row mask-auto-toggle" title="Choisit automatiquement le masque VHR quand aucun masque n'est dessiné" aria-label="Choisit automatiquement le masque VHR quand aucun masque n'est dessiné">
+            <input type="checkbox" id="optHRMaskAuto" checked />
+            <span>Mode Auto</span>
+          </label>
+        </div>
       </div>
 
     <aside class="settings-drawer" id="settingsDrawer">
@@ -496,6 +502,11 @@
         <label class="checkbox-row">
           <input type="checkbox" id="optHRAuto" />
           <span>Activer automatiquement le mode Très haute résolution au-delà d'un seuil</span>
+        </label>
+
+        <label class="checkbox-row">
+          <input type="checkbox" id="optPromptCondense" checked />
+          <span>Reformuler automatiquement les longs prompts en instruction courte</span>
         </label>
 
         <div class="field-group">

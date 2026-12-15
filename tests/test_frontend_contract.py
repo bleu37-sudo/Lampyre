@@ -312,6 +312,8 @@ class FrontendContractTests(unittest.TestCase):
             "optHRDilation",
             "optHRFeather",
             "optHRTileCoverage",
+            "optHRMaskAuto",
+            "optPromptCondense",
         ):
             self.assertIn(f'id="{setting_id}"', self.html)
         for value in ("standard", "tiles", "global_then_hr_tiles"):
@@ -323,8 +325,14 @@ class FrontendContractTests(unittest.TestCase):
             "hr_dilation_px",
             "hr_feather_px",
             "hr_tile_min_coverage",
+            "hr_mask_selection_auto",
+            "prompt_condense",
         ):
             self.assertIn(setting, self.script)
+        toolbar = self.html[
+            self.html.index('id="maskToolbar"'):self.html.index('id="settingsDrawer"')
+        ]
+        self.assertIn('id="optHRMaskAuto"', toolbar)
 
     def test_resolution_modal_uses_a_slider_and_explains_compute_time(self):
         self.assertIn("Choisir la résolution de l’image", self.source)
