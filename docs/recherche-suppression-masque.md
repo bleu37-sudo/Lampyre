@@ -42,9 +42,13 @@ journal montrait la vraie cause des fantômes :
    mesurée hors du masque et interpolée à l'intérieur (pas de raccord).
 5. **Tuiles adaptatives** : pour chaque tuile, l'énergie de détail que la
    passe globale ne peut pas rendre est mesurée dans l'original autour de la
-   zone :
-   - **zone floue** (< 2,5 niveaux) : agrandissement fidèle + grain
-     photographique mesuré sur l'original, **aucun appel FIBO** ;
+   zone, puis comparée à celle que le bruit seul y produirait. La signature du
+   bruit (rapport bande perdue / bande la plus fine) est **calibrée
+   automatiquement sur chaque image** (blocs les moins structurés d'une grille
+   couvrant l'image) : aucun seuil absolu, valable du bokeh à la peau nette.
+   - **zone floue** (bande ≤ ×1,3 le bruit, ou détail manquant < 0,6 niveau) :
+     agrandissement fidèle + grain photographique mesuré sur l'original,
+     **aucun appel FIBO** ;
    - **zone nette** : FIBO **sans masque natif** (il ne peut rien réinventer),
      prompt de restitution stricte, détails plafonnés au niveau local de
      l'original.

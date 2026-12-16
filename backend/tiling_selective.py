@@ -39,10 +39,24 @@ DETAIL_RADIUS = 8.0
 DETAIL_RADIUS_MIN = 6.0
 DETAIL_RADIUS_MAX = 20.0
 MASK_PREVIEW_MAX_SIDE = 1600
-# Énergie (niveaux 8 bits) des détails que la passe globale ne peut pas rendre,
-# mesurée autour de la zone retouchée. En dessous, la zone est floue (bokeh,
-# arrière-plan) : un agrandissement + grain suffit et aucune génération n'a lieu.
-SHARP_DETAIL_THRESHOLD = 2.5
+# Zone nette ou floue, calibrée automatiquement sur chaque image : dans une
+# zone floue (bokeh, brouillard, fond), la bande de détails perdue par la passe
+# globale ne contient que du bruit, dont le rapport à la bande la plus fine est
+# une signature propre à l'image (mesurée sur l'image elle-même). Une zone est
+# nette lorsque cette bande dépasse nettement ce que le bruit seul y produit et
+# que le détail manquant est visible. En zone floue, agrandissement + grain.
+SHARP_NOISE_MARGIN = 1.3
+SHARP_SIGNAL_MIN = 0.6
+NOISE_RATIO_MIN = 0.1
+NOISE_RATIO_MAX = 0.45
+NOISE_RATIO_PERCENTILE = 10.0
+NOISE_GRID = (16, 12)
+NOISE_BLOCK_PX = 96
+NOISE_MIN_FINE = 0.2
+# Au-delà, la bande fine n'est plus du bruit de capteur mais de la structure
+# (texture très fine) : la normalisation par le bruit est plafonnée.
+NOISE_MAX_FINE = 6.0
+NOISE_MIN_BLOCKS = 8
 DETAIL_GAIN_MARGIN = 1.25
 GRAIN_SIGMA = 0.6
 GRAIN_BLOCK_ROWS = 256
@@ -459,6 +473,61 @@ class TileAnalysis:
     grain_std: tuple[float, float, float]
     grain_shared: float
     detail_target: np.ndarray
+    sharp_ratio: float = 0.0
+
+
+def _lost_and_fine_bands(
+    luma: np.ndarray, scale_factor: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Bande perdue par l'agrandissement de la passe globale, et bande fine."""
+    fine = gaussian_blur_array(luma, 1.0)
+    lost = fine - gaussian_blur_array(luma, max(2.0, 0.5 * float(scale_factor)))
+    return lost, luma - fine
+
+
+def estimate_noise_signature(
+    full_rgb: Image.Image, scale_factor: float
+) -> float:
+    """Signature spectrale du bruit de l'image (bande perdue / bande fine).
+
+    Mesurée sur une grille de blocs répartis sur toute l'image : les blocs les
+    moins structurés (flou, aplats bruités) ne contiennent que du bruit et
+    donnent le rapport propre à cet appareil / cette compression. Les blocs
+    écrêtés ou sans bruit sont ignorés ; sans référence fiable, la valeur
+    haute (prudente : moins de zones jugées nettes) est retenue.
+    """
+    width, height = full_rgb.size
+    columns, rows = NOISE_GRID
+    half = NOISE_BLOCK_PX // 2
+    pad = max(8, int(np.ceil(1.5 * max(2.0, 0.5 * float(scale_factor)))))
+    ratios = []
+    for row in range(rows):
+        for column in range(columns):
+            cx = int((column + 0.5) * width / columns)
+            cy = int((row + 0.5) * height / rows)
+            x0, y0 = max(0, cx - half - pad), max(0, cy - half - pad)
+            x1, y1 = min(width, cx + half + pad), min(height, cy + half + pad)
+            if x1 - x0 <= 2 * pad or y1 - y0 <= 2 * pad:
+                continue
+            luma = _luma(np.asarray(
+                full_rgb.crop((x0, y0, x1, y1)).convert("RGB"), dtype=np.float32
+            ))
+            core = (slice(pad, -pad), slice(pad, -pad))
+            mean_level = float(luma[core].mean())
+            if mean_level < 6.0 or mean_level > 249.0:
+                continue
+            lost, fine = _lost_and_fine_bands(luma, scale_factor)
+            fine_rms = float(np.sqrt(np.mean(fine[core] ** 2)))
+            if fine_rms < NOISE_MIN_FINE or fine_rms > NOISE_MAX_FINE:
+                continue
+            ratios.append(float(np.sqrt(np.mean(lost[core] ** 2))) / fine_rms)
+    if len(ratios) < NOISE_MIN_BLOCKS:
+        return NOISE_RATIO_MAX
+    return float(np.clip(
+        np.percentile(ratios, NOISE_RATIO_PERCENTILE),
+        NOISE_RATIO_MIN,
+        NOISE_RATIO_MAX,
+    ))
 
 
 def _analyze_tile(
@@ -468,11 +537,14 @@ def _analyze_tile(
     *,
     scale_factor: float,
     detail_radius: float,
+    noise_ratio: float = NOISE_RATIO_MAX,
 ) -> TileAnalysis:
     """Mesure, autour de la zone retouchée, la netteté et le grain d'origine.
 
-    - ``sharp_detail`` : énergie des détails que la passe globale ne peut pas
-      restituer (bande entre le grain et l'échelle de la passe globale) ;
+    - ``sharp_detail`` : amplitude (niveaux 8 bits) des détails que la passe
+      globale ne peut pas restituer, bruit déduit ;
+    - ``sharp_ratio`` : énergie de cette bande rapportée à celle que le bruit
+      seul y produirait (``noise_ratio`` : signature du bruit de l'image) ;
     - ``grain_std``/``grain_shared`` : bruit photographique à reproduire ;
     - ``detail_target`` : niveau de détail local autorisé, interpolé depuis le
       voisinage intact (une zone floue reste floue).
@@ -495,9 +567,12 @@ def _analyze_tile(
         ring = np.ones_like(selected)
 
     luma = _luma(original)
-    fine = gaussian_blur_array(luma, 1.0)
-    lost_band = fine - gaussian_blur_array(luma, max(2.0, 0.5 * scale_factor))
+    lost_band, fine_band = _lost_and_fine_bands(luma, scale_factor)
     lost_level = _fill_from_ring(_local_rms(lost_band), ring, 32.0)
+    noise_level = float(noise_ratio) * np.minimum(
+        _fill_from_ring(_local_rms(fine_band), ring, 32.0), NOISE_MAX_FINE
+    )
+    del lost_band, fine_band
     detail_band = luma - gaussian_blur_array(luma, max(1.0, detail_radius))
     original_level = _local_rms(detail_band)
     # Plafond : jamais plus net que l'original à cet endroit ou autour.
@@ -509,10 +584,16 @@ def _analyze_tile(
     )
 
     inner = selected[y0 - ey0:y1 - ey0, x0 - ex0:x1 - ex0]
-    tile_lost = lost_level[y0 - ey0:y1 - ey0, x0 - ex0:x1 - ex0]
-    sharp_detail = (
-        float(np.percentile(tile_lost[inner], 90)) if inner.any() else 0.0
-    )
+    tile_lost = lost_level[y0 - ey0:y1 - ey0, x0 - ex0:x1 - ex0][inner]
+    tile_noise = noise_level[y0 - ey0:y1 - ey0, x0 - ex0:x1 - ex0][inner]
+    if inner.any():
+        signal = np.sqrt(np.maximum(tile_lost ** 2 - tile_noise ** 2, 0.0))
+        sharp_detail = float(np.percentile(signal, 90))
+        sharp_ratio = float(np.percentile(
+            tile_lost / np.maximum(tile_noise, 0.1), 90
+        ))
+    else:
+        sharp_detail, sharp_ratio = 0.0, 0.0
 
     residual = original - gaussian_blur_array(original, 1.0)
     sample = residual[ring]
@@ -529,10 +610,14 @@ def _analyze_tile(
         grain_std, shared = (0.0, 0.0, 0.0), 1.0
     return TileAnalysis(
         sharp_detail=sharp_detail,
-        needs_generation=sharp_detail >= SHARP_DETAIL_THRESHOLD,
+        needs_generation=(
+            sharp_ratio >= SHARP_NOISE_MARGIN
+            and sharp_detail >= SHARP_SIGNAL_MIN
+        ),
         grain_std=grain_std,
         grain_shared=shared,
         detail_target=detail_target[y0 - ey0:y1 - ey0, x0 - ex0:x1 - ex0],
+        sharp_ratio=sharp_ratio,
     )
 
 
@@ -626,6 +711,7 @@ def _refine_sharp_components(
     detail_radius: float,
     work_side: int,
     diff_threshold: float,
+    noise_ratio: float = NOISE_RATIO_MAX,
 ) -> tuple[Image.Image, Image.Image | None, list[dict[str, Any]]]:
     """Seconde passe FIBO, à résolution quasi native, sur les zones nettes.
 
@@ -650,6 +736,7 @@ def _refine_sharp_components(
             box,
             scale_factor=scale_factor,
             detail_radius=detail_radius,
+            noise_ratio=noise_ratio,
         )
         if not analysis.needs_generation:
             continue
@@ -801,6 +888,7 @@ def run_selective_hr_tiles(
     detail_radius: float = DETAIL_RADIUS,
     scale_factor: float = 1.0,
     refined_mask: Image.Image | None = None,
+    noise_ratio: float | None = None,
 ) -> tuple[Image.Image, list[str], dict[str, Any]]:
     grid, active_tiles = _select_active_tiles(
         engine,
@@ -840,6 +928,8 @@ def run_selective_hr_tiles(
         ],
     })
     rendered = full_rgb.copy()
+    if noise_ratio is None:
+        noise_ratio = estimate_noise_signature(full_rgb, scale_factor)
     tile_records: list[dict[str, Any]] = []
     tiles_stats = []
     active_positions = {(tile["row"], tile["col"]) for tile in active_tiles}
@@ -858,6 +948,7 @@ def run_selective_hr_tiles(
                 tile["box"],
                 scale_factor=scale_factor,
                 detail_radius=detail_radius,
+                noise_ratio=noise_ratio,
             )
             tile_seed = None
             gpu_w, gpu_h = native_w, native_h
@@ -881,6 +972,7 @@ def run_selective_hr_tiles(
                     grain_std=analysis.grain_std,
                     grain_shared=analysis.grain_shared,
                     detail_target=analysis.detail_target,
+                    sharp_ratio=analysis.sharp_ratio,
                 )
                 engine.emit_log(
                     f"[VHR TUILE {tile_index + 1}/{len(active_tiles)}] "
@@ -920,7 +1012,8 @@ def run_selective_hr_tiles(
                 engine.emit_log(
                     f"[VHR TUILE {tile_index + 1}/{len(active_tiles)}] "
                     f"{native_w}x{native_h} @ ({tx0},{ty0}) -> {gpu_w}x{gpu_h}px "
-                    f"| zone nette (détail={analysis.sharp_detail:.1f}) : "
+                    f"| zone nette (détail={analysis.sharp_detail:.1f}, "
+                    f"×{analysis.sharp_ratio:.1f} le bruit) : "
                     "restitution FIBO des détails, sans masque"
                 )
                 with _phase(engine, "tile_step"):
@@ -965,7 +1058,8 @@ def run_selective_hr_tiles(
                 engine.emit_log(
                     f"[VHR TUILE {tile_index + 1}/{len(active_tiles)}] "
                     f"{native_w}x{native_h} @ ({tx0},{ty0}) | zone floue "
-                    f"(détail={analysis.sharp_detail:.1f}) : agrandissement "
+                    f"(détail={analysis.sharp_detail:.1f}, "
+                    f"×{analysis.sharp_ratio:.1f} le bruit) : agrandissement "
                     "fidèle + grain d'origine, sans génération"
                 )
                 grain = _grain_field(
@@ -1002,6 +1096,7 @@ def run_selective_hr_tiles(
                     "seed": tile_seed,
                     "generated": analysis.needs_generation,
                     "sharp_detail": round(analysis.sharp_detail, 2),
+                    "sharp_ratio": round(analysis.sharp_ratio, 2),
                     "grain_std": [round(value, 2) for value in analysis.grain_std],
                 }
             )
@@ -1110,6 +1205,7 @@ def run_selective_hr_tiles(
         "generated_tiles": generative_count,
         "deterministic_tiles": len(active_tiles) - generative_count,
         "grid_tiles": len(grid),
+        "noise_ratio": round(float(noise_ratio), 3),
         "tiles": tiles_stats,
     }
 
@@ -1294,6 +1390,12 @@ def run_global_then_hr_edit(
     edited_hr = global_result.edited_hr
     del global_result
     detail_radius = _detail_radius_for_scale(global_scale_factor)
+    noise_ratio = estimate_noise_signature(full_rgb, global_scale_factor)
+    engine.emit_log(
+        f"[VHR CALIBRATION] Signature du bruit de l'image : {noise_ratio:.2f} "
+        f"(auto) ; zone nette si la bande de détails dépasse "
+        f"×{SHARP_NOISE_MARGIN:.1f} ce niveau."
+    )
     refined_mask = None
     local_stats: list[dict[str, Any]] = []
     if tile_sides:
@@ -1311,6 +1413,7 @@ def run_global_then_hr_edit(
                 detail_radius=detail_radius,
                 work_side=int(tile_sides[0]),
                 diff_threshold=diff_threshold,
+                noise_ratio=noise_ratio,
             )
         except Exception as exc:
             if not engine._is_cuda_oom(exc):
@@ -1344,6 +1447,7 @@ def run_global_then_hr_edit(
                 detail_radius=detail_radius,
                 scale_factor=global_scale_factor,
                 refined_mask=refined_mask,
+                noise_ratio=noise_ratio,
             )
             engine.emit_tile_progress({
                 "kind": "stage",

@@ -14,7 +14,9 @@ from backend.change_mask import (
 from backend.engine import DEFAULT_SETTINGS, FiboTurboEngine, normalize_settings
 from backend.tiling_selective import (
     DETAIL_PROMPT,
+    _analyze_tile,
     _merge_fine_details,
+    estimate_noise_signature,
     run_global_then_hr_edit,
     run_selective_hr_tiles,
 )
@@ -1790,6 +1792,48 @@ class HQEditingTests(unittest.TestCase):
         )
         self.assertGreater(float(inside[..., 1].std()), 1.0)
         self.assertLess(float(inside[..., 1].std()), 4.0)
+
+    def test_sharpness_is_calibrated_on_image_noise_not_absolute_level(self):
+        from backend.change_mask import gaussian_blur_array
+
+        rng = np.random.default_rng(12)
+        height, width = 1000, 1600
+        # Même grain photographique partout (bruit corrélé, comme un capteur).
+        luma = 120.0 + 2.5 * gaussian_blur_array(
+            rng.standard_normal((height, width)).astype(np.float32), 0.6
+        )
+        # À gauche : texture nette de faible contraste (peau), sous l'ancien
+        # seuil absolu. À droite : bokeh très contrasté mais sans détail fin.
+        skin = gaussian_blur_array(
+            rng.standard_normal((height, width)).astype(np.float32), 1.5
+        )
+        bokeh = gaussian_blur_array(
+            rng.standard_normal((height, width)).astype(np.float32), 14.0
+        )
+        luma[:, :800] += 3.0 * skin[:, :800] / skin.std()
+        luma[:, 800:] += 25.0 * bokeh[:, 800:] / bokeh.std()
+        image = Image.fromarray(
+            np.stack((np.clip(luma, 0, 255).astype(np.uint8),) * 3, axis=-1),
+            "RGB",
+        )
+        scale = 5.9
+        noise_ratio = estimate_noise_signature(image, scale)
+        results = {}
+        for name, box in (("skin", (250, 350, 550, 650)), ("bokeh", (1050, 350, 1350, 650))):
+            selection = Image.new("L", image.size, 0)
+            selection.paste(255, box)
+            tile = (box[0] - 100, box[1] - 100, box[2] + 100, box[3] + 100)
+            results[name] = _analyze_tile(
+                image,
+                selection,
+                tile,
+                scale_factor=scale,
+                detail_radius=17.0,
+                noise_ratio=noise_ratio,
+            )
+        self.assertLess(results["skin"].sharp_detail, 2.5)
+        self.assertTrue(results["skin"].needs_generation)
+        self.assertFalse(results["bokeh"].needs_generation)
     def test_selective_hr_progress_only_previews_alpha_selected_pixels(self):
         original = Image.new("RGB", (512, 384), (30, 40, 50))
         selection = Image.new("L", original.size, 0)

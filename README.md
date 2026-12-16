@@ -82,7 +82,8 @@ bandes de 256 px avec un cache temporaire, afin de ne pas allouer un accumulateu
 float32 plein cadre. La demande n'est envoyée qu'à la passe initiale ; chaque
 tuile HR reçoit le contexte de la zone retouchée **sans masque natif** (FIBO ne
 peut donc rien réinventer : ni personne fantôme, ni texte). La netteté locale
-de l'original décide du traitement de chaque tuile : en zone floue (bokeh,
+de l'original, rapportée au bruit propre à l'image (calibré automatiquement à
+chaque retouche), décide du traitement de chaque tuile : en zone floue (bokeh,
 arrière-plan), la tuile est un agrandissement fidèle de la passe globale
 complété par le grain photographique d'origine, sans aucune génération ; en
 zone nette, FIBO restitue les détails haute fréquence, plafonnés au niveau de
