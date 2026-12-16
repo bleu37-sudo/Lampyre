@@ -197,6 +197,17 @@ class FrontendContractTests(unittest.TestCase):
         finally_start = enhancement_flow.rindex("} finally {")
         finally_flow = enhancement_flow[finally_start:]
         self.assertNotIn('document.getElementById("promptInput").focus()', finally_flow)
+        self.assertNotIn("expandPromptEditor()", enhancement_flow)
+        self.assertIn("collapsePromptEditor()", enhancement_flow)
+        self.assertIn("revealPromptEnhancement()", finally_flow)
+
+    def test_prompt_enhancement_result_reopens_without_focusing(self):
+        start = self.script.index("function revealPromptEnhancement()")
+        end = self.script.index("function togglePromptEditor()", start)
+        reveal_flow = self.script[start:end]
+        self.assertIn('shell.classList.add("expanded")', reveal_flow)
+        self.assertNotIn(".focus()", reveal_flow)
+        self.assertIn("requestAnimationFrame(initialisePromptResizer)", reveal_flow)
 
     def test_mask_tools_and_binary_save_contract(self):
         self.assertNotIn("fillMaskBtn", self.source)

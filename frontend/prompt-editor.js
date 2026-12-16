@@ -69,10 +69,21 @@
       const shell = document.getElementById("promptEditorShell");
       const input = document.getElementById("promptInput");
       if (!shell) return;
+      if (input && document.activeElement === input) input.blur();
       shell.classList.remove("expanded");
       input.setAttribute("aria-expanded", "false");
       input.scrollTop = 0;
       input.scrollLeft = 0;
+      updatePromptEditorControls();
+    }
+
+    function revealPromptEnhancement() {
+      const shell = document.getElementById("promptEditorShell");
+      const input = document.getElementById("promptInput");
+      if (!shell || !enhancedPromptPreview) return;
+      shell.classList.add("expanded");
+      input.setAttribute("aria-expanded", "true");
+      requestAnimationFrame(initialisePromptResizer);
       updatePromptEditorControls();
     }
 
@@ -187,7 +198,7 @@
         imageLoaded
         && (mode === "json" || document.getElementById("promptUseImageContext").checked)
       );
-      expandPromptEditor();
+      collapsePromptEditor();
       serverProcessing = true;
       setProcessingState(
         true,
@@ -245,6 +256,7 @@
       } finally {
         serverProcessing = false;
         setProcessingState(false);
+        revealPromptEnhancement();
         updatePromptEditorControls();
       }
     }
