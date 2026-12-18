@@ -31,6 +31,18 @@ PROTECT_SHARPNESS = 4.0
 TONE_CORRECTION_LIMIT = 12.0
 CHANGE_WEIGHT_LOW = 0.5
 CHANGE_WEIGHT_HIGH = 1.5
+# Raccords sur surface continue (peau, ciel) entre une zone reprise de la
+# passe globale et une zone gardée d'origine : propagation guidée par les
+# contours (portée 8 % du côté de la passe), arrêtée par tout contour
+# dépassant 3× le gradient médian de l'image.
+SEAM_SPATIAL_RATIO = 0.08
+SEAM_RANGE = 12.0
+SEAM_EDGE_MULTIPLIER = 3.0
+SEAM_BAND_PX = 2
+SEAM_LIMIT_MARGIN_PX = 3
+SEAM_SMOOTH_GRADIENT = 3.0
+SEAM_INTERIOR_WEIGHT = 0.01
+SEAM_MIN_SIDE = 16
 
 
 def recommended_proposal_index(proposals: list[Any]) -> int:
@@ -858,6 +870,136 @@ def compute_change_masks(
         "limited_to_user_mask": limit_l is not None,
     }
     return ChangeMasks(selection=selection, alpha=alpha, raw=raw, stats=stats)
+
+
+def edge_aware_filter(
+    values: np.ndarray,
+    cost_x: np.ndarray,
+    cost_y: np.ndarray,
+    sigma: float,
+    iterations: int = 3,
+) -> np.ndarray:
+    """Filtre récursif à transformée de domaine (Gastal & Oliveira, 2011).
+
+    ``cost_x``/``cost_y`` (≥ 1) allongent la distance entre pixels voisins :
+    un contour coûteux arrête la diffusion. ``values`` est (H, W, C).
+    """
+    out = values.astype(np.float32, copy=True)
+    for index in range(iterations):
+        sigma_h = (
+            float(sigma) * np.sqrt(3.0) * 2.0 ** (iterations - index - 1)
+            / np.sqrt(4.0 ** iterations - 1.0)
+        )
+        decay = np.exp(-np.sqrt(2.0) / max(sigma_h, 1e-3))
+        weight_x = np.power(decay, cost_x)[..., None].astype(np.float32)
+        weight_y = np.power(decay, cost_y)[..., None].astype(np.float32)
+        for x in range(1, out.shape[1]):
+            out[:, x] += weight_x[:, x - 1] * (out[:, x - 1] - out[:, x])
+        for x in range(out.shape[1] - 2, -1, -1):
+            out[:, x] += weight_x[:, x] * (out[:, x + 1] - out[:, x])
+        for y in range(1, out.shape[0]):
+            out[y] += weight_y[y - 1] * (out[y - 1] - out[y])
+        for y in range(out.shape[0] - 2, -1, -1):
+            out[y] += weight_y[y] * (out[y + 1] - out[y])
+    return out
+
+
+def reconcile_false_seams(
+    source: Image.Image,
+    edited: Image.Image,
+    alpha: np.ndarray,
+    *,
+    limit: np.ndarray | None = None,
+    max_drift: float = 48.0,
+) -> tuple[Image.Image, dict[str, Any]]:
+    """Supprime les raccords de teinte sur une surface continue.
+
+    Le masque de changements peut ne reprendre qu'une partie d'une même
+    surface (visage dont la passe globale a dérivé de teinte) : chaque bord
+    entre partie reprise et partie gardée d'origine qui traverse une zone sans
+    contour devient une marche visible. L'écart mesuré juste à l'intérieur de
+    ces bords est diffusé dans la partie reprise en suivant la surface et
+    retranché ; un vrai contour (bord d'un objet recoloré, d'un bijou) arrête
+    la diffusion, et un bord où la retouche se raccorde déjà (objet retiré sur
+    un fond reproduit) n'apporte aucune correction. Les bords du masque peint
+    sont des choix de l'utilisateur : ils ne sont pas corrigés.
+    """
+    source_array = np.asarray(source.convert("RGB"), dtype=np.float32)
+    edited_array = np.asarray(edited.convert("RGB"), dtype=np.float32)
+    height, width = alpha.shape
+    if (
+        source_array.shape[:2] != alpha.shape
+        or edited_array.shape != source_array.shape
+        or min(height, width) < SEAM_MIN_SIDE
+    ):
+        return edited.convert("RGB"), {"seams_reconciled": False}
+    adopted = alpha >= 0.5
+    kept = ~adopted
+    if limit is not None:
+        kept &= _erode_binary(np.asarray(limit, dtype=bool), SEAM_LIMIT_MARGIN_PX)
+    band = _dilate_binary(kept, SEAM_BAND_PX) & adopted
+    if not band.any():
+        return edited.convert("RGB"), {"seams_reconciled": False}
+
+    def gradient(array: np.ndarray) -> np.ndarray:
+        rows, columns = np.gradient(gaussian_blur_array(_luma_array(array), 1.0))
+        return np.hypot(rows, columns)
+
+    band &= np.maximum(gradient(source_array), gradient(edited_array)) < SEAM_SMOOTH_GRADIENT
+    difference = gaussian_blur_array(edited_array - source_array, 1.5)
+    # Un écart franc au bord n'est pas une dérive de teinte mais une retouche
+    # (recoloration) : il ne sert jamais de référence de raccord.
+    band &= np.max(np.abs(difference), axis=2) < float(max_drift)
+    if not band.any():
+        return edited.convert("RGB"), {"seams_reconciled": False}
+    guide = np.concatenate(
+        (gaussian_blur_array(source_array, 1.5), gaussian_blur_array(edited_array, 1.5)),
+        axis=2,
+    )
+    step_x = np.abs(np.diff(guide, axis=1)).sum(axis=2)
+    step_y = np.abs(np.diff(guide, axis=0)).sum(axis=2)
+    # Seuil relatif à l'image : modelé et grain de peau ne sont pas des
+    # contours ; un bord d'objet l'est.
+    edge_level = SEAM_EDGE_MULTIPLIER * float(
+        np.median(np.concatenate((step_x.ravel(), step_y.ravel())))
+    )
+    spatial = SEAM_SPATIAL_RATIO * max(height, width)
+    stretch = spatial / SEAM_RANGE
+    cost_x = 1.0 + stretch * np.maximum(step_x - edge_level, 0.0)
+    cost_y = 1.0 + stretch * np.maximum(step_y - edge_level, 0.0)
+    del guide, step_x, step_y
+    band_weight = band.astype(np.float32)
+    filtered = edge_aware_filter(
+        np.concatenate(
+            (
+                difference * band_weight[..., None],
+                band_weight[..., None],
+                adopted[..., None].astype(np.float32),
+            ),
+            axis=2,
+        ),
+        cost_x,
+        cost_y,
+        spatial,
+    )
+    # Normalisation par la masse reprise atteignable : loin de tout raccord
+    # (intérieur d'un objet recoloré, isolé par ses contours), la
+    # correction s'éteint au lieu d'être extrapolée.
+    correction = filtered[..., :3] / np.maximum(
+        filtered[..., 3] + SEAM_INTERIOR_WEIGHT * filtered[..., 4], 1e-6
+    )[..., None]
+    correction *= np.clip(alpha / 0.5, 0.0, 1.0)[..., None]
+    corrected = np.clip(edited_array - correction, 0.0, 255.0)
+    magnitude = np.max(np.abs(correction), axis=2)
+    return (
+        Image.fromarray(np.rint(corrected).astype(np.uint8), mode="RGB"),
+        {
+            "seams_reconciled": True,
+            "seam_pixels": int(band.sum()),
+            "seam_correction_p99": round(float(np.percentile(magnitude[adopted], 99)), 2)
+            if adopted.any() else 0.0,
+        },
+    )
 
 
 def match_low_frequency_tone(

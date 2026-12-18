@@ -188,7 +188,7 @@ class OomRecoveryTests(unittest.TestCase):
         engine._small_vram_tuning = SimpleNamespace(qwen_resident_vram_mb=5000.0)
         engine._vram_cap_mb = 6310.0
         with patch("torch.cuda.memory_reserved", return_value=int(4231 * 1024 ** 2)):
-            self.assertAlmostEqual(engine._qwen_residency_budget_mb(), 1379.0, delta=1.0)
+            self.assertAlmostEqual(engine._qwen_residency_budget_mb(), 579.0, delta=1.0)
         with patch("torch.cuda.memory_reserved", return_value=int(6000 * 1024 ** 2)):
             self.assertEqual(engine._qwen_residency_budget_mb(), 0.0)
         engine._small_vram_tuning = None
@@ -204,17 +204,23 @@ class PromptCacheOomTests(unittest.TestCase):
 
         class _Pipe:
             text_encoder_image_size = 512
+            default_sample_size = 8
+            vae_scale_factor = 8
+            image_processor = SimpleNamespace(
+                preprocess=lambda images, **_kwargs: (images, images)
+            )
 
             def encode_prompt(self, prompt=None, image=None, device=None):
                 raise torch.cuda.OutOfMemoryError(USER_OOM_MESSAGE)
 
         engine.pipe = _Pipe()
+        image = Image.new("RGB", (32, 32))
         with self.assertRaises(torch.cuda.OutOfMemoryError):
             engine._try_apply_cached_prompt_embeds(
-                {"prompt": "x"},
+                {"prompt": "x", "image": image, "width": 32, "height": 32},
                 {"prompt", "prompt_embeds"},
                 "x",
-                Image.new("RGB", (32, 32)),
+                image,
                 32,
                 32,
                 1,

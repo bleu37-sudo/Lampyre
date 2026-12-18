@@ -38,6 +38,8 @@ function applySettingsToForm(s) {
         s.small_vram_optimizations !== "off";
       document.getElementById("optTransformerWeightFormat").value =
         s.transformer_weight_format || "auto";
+      document.getElementById("optModelVariant").value = s.model_variant || "official";
+      document.getElementById("optNf4Cache").checked = s.transformer_nf4_cache !== "off";
       document.getElementById("optTransformerPinning").value =
         s.transformer_pinning || "auto";
       document.getElementById("optTransformerPlacement").value =
@@ -94,6 +96,8 @@ function applySettingsToForm(s) {
         quantization_mode: "none",
         small_vram_optimizations: document.getElementById("optSmallVramOptimizations").checked ? "auto" : "off",
         transformer_weight_format: document.getElementById("optTransformerWeightFormat").value,
+        model_variant: document.getElementById("optModelVariant").value,
+        transformer_nf4_cache: document.getElementById("optNf4Cache").checked ? "auto" : "off",
         transformer_pinning: document.getElementById("optTransformerPinning").value,
         transformer_placement: document.getElementById("optTransformerPlacement").value,
         prefetch_blocks: Number(document.getElementById("optPrefetchBlocks").value || 0),

@@ -85,15 +85,7 @@ def build_bnb_quantization_config(
     if mode == "bnb_int8":
         bnb_cfg = DiffusersBnbConfig(load_in_8bit=True)
     else:
-        if legacy_spec is not None:
-            compute_name = getattr(legacy_spec, "nf4_compute_dtype", "float16")
-            compute_dtype = getattr(torch_module, compute_name, torch_module.float16)
-        elif load_dtype is not None:
-            # Un calcul NF4 en FP16 sur un modèle BF16 (ou l'inverse) fait promouvoir
-            # les activations en FP32 et casse l'attention du DiT.
-            compute_dtype = load_dtype
-        else:
-            compute_dtype = torch_module.float16
+        compute_dtype = resolve_nf4_compute_dtype(legacy_spec, torch_module, load_dtype)
         bnb_cfg = DiffusersBnbConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
@@ -107,6 +99,33 @@ def build_bnb_quantization_config(
         return PipelineQuantizationConfig(quant_mapping=mapping)
     except Exception:
         return bnb_cfg
+
+
+def set_bnb_compute_dtype(module: Any, compute_dtype: Any) -> int:
+    """Fixe `compute_dtype` de tous les `Linear4bit` (poids NF4 pré-quantifiés ou en cache).
+
+    Un checkpoint NF4 sérialisé fige son dtype de calcul (souvent BF16) ; il doit suivre la
+    même règle que la quantification à la volée (dtype legacy, sinon dtype de chargement).
+    """
+    if module is None or compute_dtype is None or not hasattr(module, "modules"):
+        return 0
+    changed = 0
+    for child in module.modules():
+        if type(child).__name__ != "Linear4bit":
+            continue
+        if getattr(child, "compute_dtype", None) != compute_dtype:
+            child.compute_dtype = compute_dtype
+            changed += 1
+    return changed
+
+
+def resolve_nf4_compute_dtype(legacy_spec: Any, torch_module: Any, load_dtype: Any) -> Any:
+    if legacy_spec is not None:
+        compute_name = getattr(legacy_spec, "nf4_compute_dtype", "float16")
+        return getattr(torch_module, compute_name, torch_module.float16)
+    # Un calcul NF4 en FP16 sur un modèle BF16 (ou l'inverse) fait promouvoir
+    # les activations en FP32 et casse l'attention du DiT.
+    return load_dtype if load_dtype is not None else torch_module.float16
 
 
 def build_torchao_quantization_config() -> Any | None:

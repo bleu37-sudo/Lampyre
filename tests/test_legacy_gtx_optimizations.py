@@ -365,6 +365,11 @@ class LegacyGTXQuantizationAndEngineTests(unittest.TestCase):
 
         class _FakePipe:
             text_encoder_image_size = 512
+            default_sample_size = 8
+            vae_scale_factor = 8
+            image_processor = SimpleNamespace(
+                preprocess=lambda images, **_kwargs: (images, images)
+            )
 
             def encode_prompt(self, prompt=None, image=None, device=None):
                 assert isinstance(image, list) and len(image) == 1

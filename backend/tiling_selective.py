@@ -10,19 +10,24 @@ import torch
 from PIL import Image, ImageFilter
 
 from backend.change_mask import (
+    CHANGE_WEIGHT_HIGH,
     ChangeMasks,
     _dilate_binary,
     _label_components,
     change_weight_map,
+    coarse_diff_radius,
     compute_change_mask_proposals,
     gaussian_blur_array,
     match_low_frequency_tone,
     normalized_fill,
     recommended_proposal_index,
+    reconcile_false_seams,
 )
+from backend.colorimetry import match_global_color
 from backend.cropping import expand_mask_box
 from backend.low_vram.resolution import aligned_resize_dimensions_by_side
 from backend.low_vram.tiling_adapter import apply_vae_tiling, decide_vae_tiling
+from backend.texture_restore import requests_smoothing, restore_native_texture
 
 
 # Les tuiles HR reçoivent l'image déjà retouchée SANS masque natif : un masque
@@ -58,6 +63,11 @@ NOISE_MIN_FINE = 0.2
 NOISE_MAX_FINE = 6.0
 NOISE_MIN_BLOCKS = 8
 DETAIL_GAIN_MARGIN = 1.25
+# Fusion des tuiles : le détail FIBO ne prend la main que s'il dépasse celui
+# de l'ancre (pleinement à ×1,5), mesuré sur un voisinage de σ = 3 px.
+MERGE_LEVEL_SIGMA = 3.0
+MERGE_TAKEOVER_RATIO = 1.5
+MERGE_FINE_SIGMA = 1.5
 GRAIN_SIGMA = 0.6
 GRAIN_BLOCK_ROWS = 256
 RING_PX = 64
@@ -70,6 +80,22 @@ LOCAL_PASS_CHANGE_LEVEL = 40.0
 LOCAL_PASS_MAX_REAPPEAR = 0.35
 LOCAL_PASS_MAX_MEDIAN_GAP = 18.0
 LOCAL_PASS_BLEND_PX = 6
+# Carte « inchangé » : seuil calibré sur la fidélité de la passe globale hors
+# sélection (p90 de l'écart), plafonné pour qu'un retrait discret ne soit
+# jamais pris pour de l'inchangé (le détail natif ferait réapparaître l'objet).
+UNCHANGED_PERCENTILE = 90.0
+UNCHANGED_CAP_RATIO = 0.25
+UNCHANGED_MIN_LEVEL = 1.0
+UNCHANGED_MIN_SAMPLES = 2000
+UNCHANGED_MIN_SHARE = 0.05
+# Effacement d'une structure de l'original (fil, mèche, poussière) : trop
+# discret pour l'écart brut, il se lit comme une régression locale de la
+# différence sur la structure d'origine (≈ −1 si effacée, ≈ 0 si intacte ou
+# bruit), mesurée par rapport à l'adoucissement propre de la passe hors
+# sélection.
+ERASED_STRUCTURE_SIGMA = 1.5
+ERASED_WINDOW_SIGMA = 2.0
+ERASED_LEVEL = 0.5
 
 
 @dataclass(frozen=True)
@@ -403,6 +429,12 @@ def _merge_fine_details(
     radius: float = DETAIL_RADIUS,
     gain: np.ndarray | None = None,
 ) -> Image.Image:
+    """Basses fréquences de l'ancre + le plus riche des deux détails.
+
+    Le détail plafonné de la sortie FIBO ne remplace celui de l'ancre que là
+    où il est plus fort : une ancre déjà nette (passe globale peu agrandie,
+    contenu nouveau aux contours francs) n'est jamais adoucie par la tuile.
+    """
     anchor_rgb = anchor.convert("RGB")
     generated_rgb = generated.convert("RGB")
     if generated_rgb.size != anchor_rgb.size:
@@ -410,6 +442,7 @@ def _merge_fine_details(
             "La tuile de détails et son ancre doivent être de même taille."
         )
     blur_radius = max(1.0, float(radius))
+    anchor_array = np.asarray(anchor_rgb, dtype=np.float32)
     anchor_low = np.asarray(
         anchor_rgb.filter(ImageFilter.GaussianBlur(radius=blur_radius)),
         dtype=np.float32,
@@ -421,7 +454,30 @@ def _merge_fine_details(
     detail = np.asarray(generated_rgb, dtype=np.float32) - generated_low
     if gain is not None:
         detail *= np.clip(gain, 0.0, 1.0)[..., None]
-    merged = anchor_low + detail
+    anchor_detail = anchor_array - anchor_low
+    merged = anchor_low.copy()
+    # Choix par bande de fréquences : l'ancre garde ses contours francs, la
+    # sortie FIBO apporte le grain fin là où l'ancre (agrandie) n'en a pas.
+    fine = min(MERGE_FINE_SIGMA, blur_radius)
+    for anchor_band, generated_band in (
+        (
+            anchor_detail - gaussian_blur_array(anchor_detail, fine),
+            detail - gaussian_blur_array(detail, fine),
+        ),
+        (
+            gaussian_blur_array(anchor_detail, fine),
+            gaussian_blur_array(detail, fine),
+        ),
+    ):
+        anchor_level = _local_rms(_luma(anchor_band), MERGE_LEVEL_SIGMA)
+        generated_level = _local_rms(_luma(generated_band), MERGE_LEVEL_SIGMA)
+        # Part du détail généré : 0 tant que l'ancre est au moins aussi
+        # riche, 1 dès que la sortie FIBO apporte nettement plus.
+        ratio = generated_level / np.maximum(anchor_level, 1e-3)
+        use_generated = np.clip(
+            (ratio - 1.0) / (MERGE_TAKEOVER_RATIO - 1.0), 0.0, 1.0
+        )[..., None]
+        merged += (1.0 - use_generated) * anchor_band + use_generated * generated_band
     return Image.fromarray(
         np.rint(np.clip(merged, 0.0, 255.0)).astype(np.uint8),
         mode="RGB",
@@ -872,6 +928,141 @@ def _refine_sharp_components(
     return result, refined, stats
 
 
+def _unchanged_map(
+    source_work: Image.Image,
+    edited_work: Image.Image,
+    work_selection: np.ndarray,
+    *,
+    diff_threshold: float,
+    full_size: tuple[int, int],
+    crop_box: tuple[int, int, int, int],
+) -> tuple[Image.Image | None, dict[str, Any]]:
+    """Où la passe globale a reproduit l'original (L plein cadre, 255).
+
+    Écart mesuré à la résolution de la passe ; seuil calibré hors sélection,
+    là où rien n'a été changé : il absorbe l'erreur propre de la passe
+    (aller-retour VAE) sur cette image. Sans référence fiable (presque tout
+    le cadre sélectionné), aucune zone n'est déclarée inchangée.
+    """
+    source = np.asarray(source_work.convert("RGB"), dtype=np.float32)
+    edited = np.asarray(edited_work.convert("RGB"), dtype=np.float32)
+    difference = np.max(
+        np.abs(gaussian_blur_array(edited, 1.0) - gaussian_blur_array(source, 1.0)),
+        axis=2,
+    )
+    radius = coarse_diff_radius(source_work.size)
+    outside = ~_dilate_binary(work_selection, int(np.ceil(2.0 * radius)) + 1)
+    samples = difference[outside]
+    if samples.size < max(UNCHANGED_MIN_SAMPLES, UNCHANGED_MIN_SHARE * difference.size):
+        return None, {"calibrated": False}
+    cap = max(UNCHANGED_MIN_LEVEL, UNCHANGED_CAP_RATIO * float(diff_threshold))
+    measured = float(np.percentile(samples, UNCHANGED_PERCENTILE))
+    low = float(np.clip(measured, UNCHANGED_MIN_LEVEL, cap))
+    high = 2.0 * low
+    unchanged = np.clip((high - difference) / (high - low), 0.0, 1.0)
+    # Structure de l'original effacée par la retouche, même trop discrète
+    # pour l'écart brut : un retrait fin ne doit pas revenir avec le natif.
+    source_luma = _luma(source)
+    structure = source_luma - gaussian_blur_array(source_luma, ERASED_STRUCTURE_SIGMA)
+    change = _luma(edited) - source_luma
+    energy = gaussian_blur_array(structure * structure, ERASED_WINDOW_SIGMA)
+    coefficient = gaussian_blur_array(
+        change * structure, ERASED_WINDOW_SIGMA
+    ) / (energy + low * low)
+    reference = outside & (energy > 4.0 * low * low)
+    baseline = (
+        float(np.median(coefficient[reference]))
+        if int(reference.sum()) >= UNCHANGED_MIN_SAMPLES // 4
+        else 0.0
+    )
+    erased = (coefficient - baseline) < -ERASED_LEVEL
+    unchanged[_dilate_binary(erased, 1)] = 0.0
+    # Comme change_weight_map : les structures fines d'un objet retiré
+    # (rayons, câbles) qui bordent un changement franc restent « modifiées ».
+    strong = difference >= CHANGE_WEIGHT_HIGH * float(diff_threshold)
+    unchanged[_dilate_binary(strong, max(1, int(round(2.0 * radius))))] = 0.0
+    x0, y0, x1, y1 = crop_box
+    full = Image.new("L", full_size, 0)
+    full.paste(
+        Image.fromarray(
+            np.rint(unchanged * 255.0).astype(np.uint8), mode="L"
+        ).resize((x1 - x0, y1 - y0), Image.Resampling.BILINEAR),
+        (x0, y0),
+    )
+    return full, {
+        "calibrated": True,
+        "measured_p90": round(measured, 2),
+        "threshold": round(low, 2),
+        "capped": measured > cap,
+        "erased_baseline": round(baseline, 3),
+        "erased_share": round(float(erased.mean()), 4),
+    }
+
+
+def _restore_native_texture(
+    engine: Any,
+    full_rgb: Image.Image,
+    image: Image.Image,
+    masks: ChangeMasks,
+    scale_factor: float,
+    unchanged: Image.Image | None = None,
+    borrow_texture: bool = True,
+) -> tuple[Image.Image, dict[str, Any]]:
+    """Détail natif de la zone retouchée (voir texture_restore).
+
+    Étape d'embellissement : une erreur n'annule jamais la retouche, l'image
+    est alors rendue telle quelle (l'annulation reste propagée).
+    """
+    engine._check_cancelled()
+    if not borrow_texture:
+        engine.emit_log(
+            "[VHR TEXTURE] Lissage demandé : détail natif non restitué."
+        )
+        return image, {"applied": False, "smoothing_requested": True}
+    try:
+        with _phase(engine, "hr_composite"):
+            restored, stats = restore_native_texture(
+                full_rgb,
+                image,
+                masks.alpha,
+                _selection_components(masks.selection),
+                scale_factor,
+                unchanged=unchanged,
+                check_cancelled=engine._check_cancelled,
+            )
+    except InterruptedError:
+        raise
+    except Exception as exc:
+        gc.collect()
+        engine.emit_log(
+            f"[VHR TEXTURE] Étape ignorée ({type(exc).__name__}: {exc}) ; "
+            "retouche conservée sans restitution du détail natif."
+        )
+        return image, {"applied": False, "error": f"{type(exc).__name__}: {exc}"}
+    if stats["applied"]:
+        applied = stats["regions"]
+        blocks = sum(item.get("blocks", 0) for item in applied)
+        rejected = sum(item.get("rejected_blocks", 0) for item in applied)
+        share = float(np.mean([item["unchanged_share"] for item in applied]))
+        tracked = (1.0 - share) * float(np.mean([
+            item.get("tracked_share", 0.0) for item in applied
+        ]))
+        engine.emit_log(
+            f"[VHR TEXTURE] {share:.0%} de la zone inchangée : détail de "
+            f"l'original rendu à l'identique ; {tracked:.0%} déplacée ou "
+            "déformée : détail de l'original suivi jusqu'à sa nouvelle place ; "
+            f"{max(0.0, 1.0 - share - tracked):.0%} nouvelle : micro-texture "
+            f"empruntée ({blocks} blocs"
+            + (f", dont {rejected} sans source semblable, laissés tels quels"
+               if rejected else "")
+            + ")."
+        )
+        errors = [item["tracking_error"] for item in applied if "tracking_error" in item]
+        if errors:
+            engine.emit_log(f"[VHR TEXTURE] Suivi du détail ignoré ({errors[0]}).")
+    return restored, stats
+
+
 def run_selective_hr_tiles(
     engine: Any,
     *,
@@ -889,6 +1080,8 @@ def run_selective_hr_tiles(
     scale_factor: float = 1.0,
     refined_mask: Image.Image | None = None,
     noise_ratio: float | None = None,
+    unchanged: Image.Image | None = None,
+    borrow_texture: bool = True,
 ) -> tuple[Image.Image, list[str], dict[str, Any]]:
     grid, active_tiles = _select_active_tiles(
         engine,
@@ -899,9 +1092,19 @@ def run_selective_hr_tiles(
         tile_min_coverage,
     )
     if not active_tiles:
-        return Image.composite(guidance_hr, full_rgb, masks.alpha), [], {
+        final, texture_stats = _restore_native_texture(
+            engine,
+            full_rgb,
+            Image.composite(guidance_hr, full_rgb, masks.alpha),
+            masks,
+            scale_factor,
+            unchanged,
+            borrow_texture,
+        )
+        return final, [], {
             "active_tiles": 0,
             "grid_tiles": len(grid),
+            "native_texture": texture_stats,
             "tiles": [],
         }
 
@@ -1196,6 +1399,9 @@ def run_selective_hr_tiles(
                 )
                 del accumulator, denominator
         final = rendered
+    final, texture_stats = _restore_native_texture(
+        engine, full_rgb, final, masks, scale_factor, unchanged, borrow_texture
+    )
     regions = [
         f"Tuiles VHR {tile_side}px @ sélection {tile['box'][0]},{tile['box'][1]}"
         for tile in active_tiles
@@ -1206,6 +1412,7 @@ def run_selective_hr_tiles(
         "deterministic_tiles": len(active_tiles) - generative_count,
         "grid_tiles": len(grid),
         "noise_ratio": round(float(noise_ratio), 3),
+        "native_texture": texture_stats,
         "tiles": tiles_stats,
     }
 
@@ -1230,7 +1437,14 @@ def run_global_then_hr_edit(
     has_mask_pixels: bool,
     fallback_to_current: bool,
     auto_mask_selection: bool = False,
+    user_prompt: str | None = None,
+    color_fidelity: bool = True,
 ) -> tuple[Image.Image, list[str], dict[str, Any]]:
+    # L'intention se lit dans la demande d'origine : une reformulation (JSON
+    # anglais) peut contenir « smoothly » sans demander de lissage.
+    borrow_texture = not requests_smoothing(
+        user_prompt if user_prompt is not None else prompt
+    )
     global_result = run_global_edit_pass(
         engine,
         full_rgb=full_rgb,
@@ -1314,7 +1528,43 @@ def run_global_then_hr_edit(
     work_selection = np.asarray(
         work_proposals[selected_proposal].masks.selection, dtype=np.uint8
     ) > 127
+    unchanged = None
+    unchanged_stats: dict[str, Any] = {"calibrated": False}
     if work_selection.any():
+        if color_fidelity:
+            # Dominante globale de la passe (balance, exposition) retirée
+            # avant tout : transformation globale, aucun contenu ne revient.
+            reference = ~_dilate_binary(
+                work_selection,
+                max(2, int(round(2.0 * coarse_diff_radius(global_result.work_size)))),
+            )
+            try:
+                matched, color_stats = match_global_color(
+                    np.asarray(global_result.source_work.convert("RGB"), dtype=np.float32),
+                    np.asarray(global_result.edited_work.convert("RGB"), dtype=np.float32),
+                    reference,
+                )
+            except Exception as exc:
+                matched, color_stats = None, {
+                    "color_matched": False, "reason": f"{type(exc).__name__}: {exc}"
+                }
+            masks.stats["color_match"] = color_stats
+            if color_stats.get("color_matched"):
+                global_result = _with_edited_work(
+                    global_result,
+                    full_rgb,
+                    Image.fromarray(np.rint(np.clip(matched, 0, 255)).astype(np.uint8), mode="RGB"),
+                )
+                engine.emit_log(
+                    "[COLORIMÉTRIE] Dominante de la passe globale retirée : ΔE00 "
+                    f"{color_stats['delta_e_before']:.2f} → "
+                    f"{color_stats['delta_e_after']:.2f} hors zone modifiée."
+                )
+            else:
+                engine.emit_log(
+                    "[COLORIMÉTRIE] Aucune dominante corrigée "
+                    f"({color_stats.get('reason')})."
+                )
         # Recale la dérive de teinte de la passe globale sur l'original autour
         # de la zone retouchée : pas de raccord visible au bord du masque.
         corrected_work, tone_stats = match_low_frequency_tone(
@@ -1333,6 +1583,45 @@ def run_global_then_hr_edit(
             full_size=full_rgb.size,
             crop_box=global_result.crop_box,
         )
+        # Raccords de teinte sur une même surface (visage repris par morceaux) :
+        # la partie reprise est recalée sur l'original le long de ces bords.
+        alpha_work = np.asarray(
+            masks.alpha.crop(global_result.crop_box).resize(
+                global_result.work_size, Image.Resampling.BILINEAR
+            ),
+            dtype=np.float32,
+        ) / 255.0
+        reconciled_work, seam_stats = reconcile_false_seams(
+            global_result.source_work,
+            global_result.edited_work,
+            alpha_work,
+            limit=(
+                np.asarray(work_limit, dtype=np.uint8) > 127
+                if work_limit is not None
+                else None
+            ),
+            max_drift=2.0 * float(diff_threshold),
+        )
+        masks.stats.update(seam_stats)
+        if seam_stats.get("seams_reconciled"):
+            global_result = _with_edited_work(
+                global_result, full_rgb, reconciled_work
+            )
+            engine.emit_log(
+                "[VHR RACCORDS] Teinte de la retouche recalée sur l'original le "
+                "long des raccords sans contour (correction p99 "
+                f"{seam_stats['seam_correction_p99']:.1f} niveaux)."
+            )
+        if borrow_texture:
+            unchanged, unchanged_stats = _unchanged_map(
+                global_result.source_work,
+                global_result.edited_work,
+                work_selection,
+                diff_threshold=diff_threshold,
+                full_size=full_rgb.size,
+                crop_box=global_result.crop_box,
+            )
+        masks.stats["unchanged_map"] = unchanged_stats
     mask_bbox = masks.selection.getbbox()
     if mask_bbox:
         mx0, my0, mx1, my1 = mask_bbox
@@ -1425,6 +1714,21 @@ def run_global_then_hr_edit(
                 f"[VHR LOCAL OOM] Passe locale ignorée : {exc}"
             )
     masks.stats["local_passes"] = local_stats
+    if unchanged is not None and refined_mask is not None:
+        # Zone retouchée de nouveau par la passe locale : un retrait invisible
+        # à la résolution globale ne doit pas revenir avec le détail natif.
+        unchanged = Image.fromarray(np.minimum(
+            np.asarray(unchanged, dtype=np.uint8),
+            255 - np.asarray(refined_mask, dtype=np.uint8),
+        ), mode="L")
+    if unchanged_stats.get("calibrated"):
+        engine.emit_log(
+            "[VHR CALIBRATION] Fidélité de la passe globale hors sélection : "
+            f"écart p90 {unchanged_stats['measured_p90']:.1f} niveaux ; seuil "
+            f"« inchangé » {unchanged_stats['threshold']:.1f}"
+            + (" (plafonné)" if unchanged_stats["capped"] else "")
+            + "."
+        )
     guidance_hr = Image.composite(edited_hr, full_rgb, masks.alpha)
     del edited_hr
     attempts = []
@@ -1448,6 +1752,8 @@ def run_global_then_hr_edit(
                 scale_factor=global_scale_factor,
                 refined_mask=refined_mask,
                 noise_ratio=noise_ratio,
+                unchanged=unchanged,
+                borrow_texture=borrow_texture,
             )
             engine.emit_tile_progress({
                 "kind": "stage",
@@ -1494,13 +1800,23 @@ def run_global_then_hr_edit(
                 "[VHR FALLBACK] Tuiles HR épuisées ; conservation de la "
                 "décision globale sans relancer la retouche."
             )
-            return guidance_hr, ["Passe globale VHR sans raffinement HR"], {
+            fallback, texture_stats = _restore_native_texture(
+                engine,
+                full_rgb,
+                guidance_hr,
+                masks,
+                global_scale_factor,
+                unchanged,
+                borrow_texture,
+            )
+            return fallback, ["Passe globale VHR sans raffinement HR"], {
                 "enabled": True,
                 "mode": "global_then_hr_tiles",
                 "global_size": global_work_size,
                 "active_tiles": 0,
                 "attempts": attempts,
                 "change_mask": masks.stats,
+                "native_texture": texture_stats,
                 "tiles": [],
                 "fallback": True,
             }

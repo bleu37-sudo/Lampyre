@@ -646,6 +646,46 @@ class HQEditingTests(unittest.TestCase):
         self.engine._query_vram_mb = lambda: (0.0, 0.0)
         self.engine._get_pipe_call_params = lambda: {"prompt", "image", "mask_image"}
 
+    def test_standard_edit_removes_fibo_color_cast_but_keeps_recolor(self):
+        rng = np.random.default_rng(21)
+        height, width = 600, 800
+        y, x = np.indices((height, width))
+        base = np.stack((80 + 80 * x / width, 110 + 50 * y / height, 160 - 40 * x / width), axis=-1)
+        image = Image.fromarray(np.clip(base + rng.normal(0, 2, base.shape), 0, 255).astype(np.uint8))
+        mask = Image.new("L", image.size, 0)
+        mask.paste(255, (300, 200, 500, 400))
+
+        def fake_pipeline(**kwargs):
+            work = np.asarray(kwargs["img_rgb"], dtype=np.float32)
+            selected = np.asarray(kwargs["mask_l"], dtype=np.uint8) > 127
+            ys, xs = np.nonzero(selected)
+            cy, cx = int(ys.mean()), int(xs.mean())
+            # Retouche voulue : carré rouge au centre du masque.
+            work[cy - 30:cy + 30, cx - 30:cx + 30] = (200, 40, 40)
+            # Dominante typique d'une passe : plus chaud et plus clair partout.
+            work = np.clip(work * (1.05, 1.0, 0.94) + (4, 2, -3), 0, 255)
+            return Image.fromarray(work.astype(np.uint8))
+
+        self.engine._call_pipeline_adaptively = fake_pipeline
+        settings = {"edit_mode": "standard", "auto_unload_idle": False}
+        results = {}
+        for fidelity in (False, True):
+            results[fidelity] = np.asarray(self.engine.edit_image(
+                image=image, mask=mask, prompt="ajoute un carré rouge",
+                settings={**settings, "color_fidelity": fidelity},
+            ), dtype=np.float32)
+        original = np.asarray(image, dtype=np.float32)
+        # Parties du masque que la retouche ne devait pas toucher.
+        untouched = np.zeros((height, width), dtype=bool)
+        untouched[220:380, 320:480] = True
+        untouched[255:345, 355:445] = False
+        drift = {k: float(np.abs(v[untouched] - original[untouched]).mean()) for k, v in results.items()}
+        self.assertGreater(drift[False], 3.0)
+        self.assertLess(drift[True], 1.5)
+        red = results[True][280:320, 380:420].mean(axis=(0, 1))
+        self.assertGreater(red[0], 185)
+        self.assertLess(red[1], 60)
+
     def test_tiled_edit_preserves_output_size_and_pixels_outside_mask(self):
         image = Image.new("RGB", (900, 700), (10, 20, 30))
         mask = Image.new("L", image.size, 0)
@@ -1714,8 +1754,16 @@ class HQEditingTests(unittest.TestCase):
         )
         stats = self.engine.last_hq_stats
         self.assertGreater(stats["generated_tiles"], 0)
+        # Le filet de sécurité ne doit jamais masquer un défaut de l'étape
+        # (agrandissement ×1,3 : l'étape n'a pas lieu d'agir ici).
+        self.assertNotIn("error", stats["native_texture"])
         self.assertEqual(len(calls), stats["generated_tiles"] + 1)
-        self.assertEqual(calls[0]["prompt"], "replace the woman with a panda")
+        from backend.colorimetry import PROMPT_FIDELITY_CLAUSE
+
+        self.assertEqual(
+            calls[0]["prompt"],
+            f"replace the woman with a panda. {PROMPT_FIDELITY_CLAUSE}",
+        )
         self.assertEqual(calls[0]["prompt_context"], "VHR passe globale 1/4")
         for call in calls[1:]:
             self.assertTrue(call["prompt_context"].startswith("VHR tuile HR "))
@@ -1834,6 +1882,476 @@ class HQEditingTests(unittest.TestCase):
         self.assertLess(results["skin"].sharp_detail, 2.5)
         self.assertTrue(results["skin"].needs_generation)
         self.assertFalse(results["bokeh"].needs_generation)
+
+    def test_native_texture_is_borrowed_from_intact_neighbourhood(self):
+        from backend.change_mask import gaussian_blur_array
+        from backend.texture_restore import restore_native_texture
+
+        rng = np.random.default_rng(4)
+        height, width = 900, 1200
+        _, x = np.indices((height, width))
+        luma = 90.0 + 60.0 * x / width + 20.0 * gaussian_blur_array(
+            rng.standard_normal((height, width)).astype(np.float32), 0.7
+        )
+        original = Image.fromarray(
+            np.stack((np.clip(luma, 0, 255).astype(np.uint8),) * 3, axis=-1),
+            "RGB",
+        )
+        scale = 6.0
+        upscaled = original.resize(
+            (width // 6, height // 6), Image.Resampling.LANCZOS
+        ).resize((width, height), Image.Resampling.LANCZOS)
+        box = (450, 300, 750, 600)
+        alpha = Image.new("L", original.size, 0)
+        alpha.paste(255, box)
+        alpha = alpha.filter(ImageFilter.GaussianBlur(8))
+        edited = Image.composite(upscaled, original, alpha)
+        restored, stats = restore_native_texture(
+            original, edited, alpha, [box], scale
+        )
+
+        def fine(image):
+            values = np.asarray(image.crop((500, 350, 700, 550)), dtype=np.float32)
+            luma_crop = values.mean(axis=2)
+            return luma_crop - gaussian_blur_array(luma_crop, 3.0), values
+
+        original_fine, _ = fine(original)
+        edited_fine, edited_values = fine(edited)
+        restored_fine, restored_values = fine(restored)
+        self.assertTrue(stats["applied"])
+        self.assertLess(edited_fine.std(), 0.4 * original_fine.std())
+        self.assertGreater(restored_fine.std(), 0.7 * original_fine.std())
+        self.assertLess(restored_fine.std(), 1.2 * original_fine.std())
+        # Seule la micro-texture change : modelé et teinte restent ceux de la
+        # retouche.
+        low_shift = np.abs(
+            gaussian_blur_array(restored_values, 6.0)
+            - gaussian_blur_array(edited_values, 6.0)
+        )
+        self.assertLess(float(low_shift.mean()), 1.0)
+        outside = np.asarray(alpha) == 0
+        np.testing.assert_array_equal(
+            np.asarray(restored)[outside], np.asarray(original)[outside]
+        )
+
+    def test_native_texture_adds_nothing_without_similar_source(self):
+        from backend.texture_restore import restore_native_texture
+
+        rng = np.random.default_rng(8)
+        original_array = np.clip(
+            128.0 + rng.normal(0.0, 6.0, (700, 900, 1)), 0, 255
+        ).astype(np.uint8).repeat(3, axis=2)
+        original = Image.fromarray(original_array, "RGB")
+        box = (330, 230, 570, 470)
+        alpha = Image.new("L", original.size, 0)
+        alpha.paste(255, box)
+        # Objet nouveau, clair et lisse : rien d'aussi clair alentour.
+        edited = original.copy()
+        edited.paste((235, 235, 235), box)
+        restored, _ = restore_native_texture(
+            original, edited, alpha, [box], 6.0
+        )
+        inside = np.asarray(restored, dtype=np.int16)[260:440, 360:540]
+        self.assertLessEqual(int(np.abs(inside - 235).max()), 1)
+
+    def test_native_detail_survives_zones_touching_every_border(self):
+        from backend.texture_restore import restore_native_texture
+
+        rng = np.random.default_rng(2)
+        image = Image.fromarray(
+            np.clip(128 + rng.normal(0, 8, (300, 400, 3)), 0, 255).astype(np.uint8)
+        )
+        boxes = (
+            (100, 290, 300, 300), (390, 100, 400, 200), (380, 290, 400, 300),
+            (100, 0, 300, 8), (0, 100, 8, 200), (200, 150, 206, 156),
+        )
+        for box in boxes:
+            alpha = Image.new("L", image.size, 0)
+            alpha.paste(255, box)
+            for value in (None, 0, 255):
+                unchanged = None if value is None else Image.new("L", image.size, value)
+                with self.subTest(box=box, unchanged=value):
+                    output, _ = restore_native_texture(
+                        image, image, alpha, [box], 6.0, unchanged=unchanged
+                    )
+                    self.assertEqual(output.size, image.size)
+
+    def test_unchanged_zone_gets_exact_native_detail_and_removal_no_halo(self):
+        from backend.change_mask import gaussian_blur_array
+        from backend.texture_restore import restore_native_texture
+
+        rng = np.random.default_rng(6)
+        height, width = 800, 1200
+        y, x = np.indices((height, width))
+        background = 120.0 + 15.0 * gaussian_blur_array(
+            rng.standard_normal((height, width)).astype(np.float32), 0.7
+        )
+        background[:, :250] = 8.0
+        disc = (y - 400) ** 2 + (x - 700) ** 2 < 90 ** 2
+        original_luma = background.copy()
+        original_luma[disc] = 30.0
+
+        def rgb(values):
+            return Image.fromarray(
+                np.stack((np.clip(values, 0, 255).astype(np.uint8),) * 3, axis=-1)
+            )
+
+        original, target = rgb(original_luma), rgb(background)
+        upscaled = target.resize((200, 133), Image.Resampling.LANCZOS).resize(
+            (width, height), Image.Resampling.LANCZOS
+        )
+        box = (150, 150, 1000, 650)
+        alpha = Image.new("L", original.size, 0)
+        alpha.paste(255, box)
+        alpha = alpha.filter(ImageFilter.GaussianBlur(10))
+        edited = Image.composite(upscaled, original, alpha)
+        changed = Image.fromarray((disc * 255).astype(np.uint8)).filter(
+            ImageFilter.MaxFilter(41)
+        )
+        unchanged = Image.fromarray(255 - np.asarray(changed))
+        restored, stats = restore_native_texture(
+            original, edited, alpha, [box], 6.0, unchanged=unchanged
+        )
+        result = np.asarray(restored, dtype=np.float32).mean(axis=2)
+        self.assertTrue(stats["applied"])
+        # Intact (aplat noir et texture) : détail de l'original à l'identique.
+        np.testing.assert_allclose(
+            result[200:600, 170:240], background[200:600, 170:240], atol=1.0
+        )
+        intact = result[200:600, 300:500] - background[200:600, 300:500]
+        self.assertLess(float(np.abs(intact).mean()), 1.0)
+        # Objet retiré : pas de retour, pas de halo autour.
+        distance = np.sqrt((y - 400) ** 2 + (x - 700) ** 2)
+        ring = (distance > 115) & (distance < 170)
+        halo = np.abs(
+            gaussian_blur_array(result, 12.0) - gaussian_blur_array(background, 12.0)
+        )[ring]
+        self.assertLess(float(halo.max()), 1.5)
+        self.assertLess(abs(float(result[disc].mean()) - 120.0), 3.0)
+
+    def test_displaced_content_gets_its_own_native_detail_back(self):
+        from backend.change_mask import gaussian_blur_array
+        import backend.texture_restore as texture_restore
+
+        rng = np.random.default_rng(11)
+        height, width = 640, 800
+        y, x = np.indices((height, width))
+        # Mèches/sourcils : traits fins contrastés sur une texture de peau.
+        luma = 140.0 + 6.0 * gaussian_blur_array(
+            rng.standard_normal((height, width)).astype(np.float32), 0.7
+        )
+        for _ in range(120):
+            cx, cy = rng.uniform(150, 650), rng.uniform(150, 490)
+            angle = rng.uniform(0, np.pi)
+            along = (x - cx) * np.cos(angle) + (y - cy) * np.sin(angle)
+            across = -(x - cx) * np.sin(angle) + (y - cy) * np.cos(angle)
+            luma -= 70.0 * np.exp(-(across / 0.9) ** 2) * (np.abs(along) < 25)
+        luma = np.clip(luma, 0, 255)
+        original = Image.fromarray(np.stack((luma.astype(np.uint8),) * 3, axis=-1))
+        shift = (14, 9)
+        moved = np.roll(luma, shift, axis=(0, 1))
+        # La retouche déplace le contenu et perd le détail fin (×4).
+        soft = Image.fromarray(moved.astype(np.uint8)).resize(
+            (width // 4, height // 4), Image.Resampling.LANCZOS
+        ).resize((width, height), Image.Resampling.LANCZOS)
+        edited = Image.fromarray(np.stack((np.asarray(soft),) * 3, axis=-1))
+        box = (100, 100, 700, 540)
+        alpha = Image.new("L", original.size, 0)
+        alpha.paste(255, box)
+        unchanged = Image.new("L", original.size, 0)
+
+        def fine(image):
+            values = np.asarray(image, dtype=np.float32).mean(axis=2)
+            return (values - gaussian_blur_array(values, 2.0))[200:440, 200:600]
+
+        target = fine(Image.fromarray(np.stack((moved.astype(np.uint8),) * 3, axis=-1)))
+
+        def correlation(image):
+            return float(np.corrcoef(fine(image).ravel(), target.ravel())[0, 1])
+
+        tracked, stats = texture_restore.restore_native_texture(
+            original, edited, alpha, [box], 4.0, unchanged=unchanged
+        )
+        with patch.object(texture_restore, "align_original", return_value=None):
+            borrowed, _ = texture_restore.restore_native_texture(
+                original, edited, alpha, [box], 4.0, unchanged=unchanged
+            )
+        self.assertGreater(stats["regions"][0]["tracked_share"], 0.3)
+        # Le détail d'origine revient à sa nouvelle place, pas une texture
+        # empruntée ailleurs.
+        self.assertGreater(correlation(tracked), 0.8)
+        self.assertLess(correlation(borrowed), 0.6)
+        # Modelé et teinte restent ceux de la retouche.
+        low_shift = np.abs(
+            gaussian_blur_array(np.asarray(tracked, dtype=np.float32), 6.0)
+            - gaussian_blur_array(np.asarray(edited, dtype=np.float32), 6.0)
+        )[150:490, 150:650]
+        self.assertLess(float(low_shift.mean()), 1.0)
+
+    def test_tracking_never_brings_back_a_removed_object(self):
+        from backend.change_mask import _dilate_binary, gaussian_blur_array
+        from backend.texture_restore import restore_native_texture
+
+        rng = np.random.default_rng(12)
+        height, width = 600, 800
+        y, x = np.indices((height, width))
+        background = 120.0 + 25.0 * np.sin(x / 9.0) * np.sin(y / 11.0)
+        background += 4.0 * gaussian_blur_array(
+            rng.standard_normal((height, width)).astype(np.float32), 0.7
+        )
+        disc = (y - 300) ** 2 + (x - 400) ** 2 < 70 ** 2
+        # Objet à retirer : même teinte moyenne, trame fine et anneau net.
+        weave = 120.0 + 40.0 * np.sign(np.sin(x * 1.4) * np.sin(y * 1.4))
+        original_luma = np.where(disc, weave, background)
+        ring = np.abs(np.sqrt((y - 300) ** 2 + (x - 400) ** 2) - 70) < 2
+        original_luma[ring] = 20.0
+
+        def rgb(values):
+            return Image.fromarray(
+                np.stack((np.clip(values, 0, 255).astype(np.uint8),) * 3, axis=-1)
+            )
+
+        shift = (6, 10)
+        original = rgb(original_luma)
+        edited = rgb(np.roll(background, shift, axis=(0, 1))).resize(
+            (200, 150), Image.Resampling.LANCZOS
+        ).resize((width, height), Image.Resampling.LANCZOS)
+        box = (150, 100, 650, 500)
+        alpha = Image.new("L", original.size, 0)
+        alpha.paste(255, box)
+        restored, _ = restore_native_texture(
+            original, edited, alpha, [box], 4.0,
+            unchanged=Image.new("L", original.size, 0),
+        )
+        values = np.asarray(restored, dtype=np.float32).mean(axis=2)
+        moved_disc = np.roll(disc, shift, axis=(0, 1))
+        core = moved_disc & ~_dilate_binary(~moved_disc, 6)
+        fine = values - gaussian_blur_array(values, 2.0)
+        background_fine = np.roll(background, shift, axis=(0, 1))
+        background_fine -= gaussian_blur_array(background_fine, 2.0)
+        # La trame de l'objet retiré (±40) ne revient pas : la zone garde au
+        # plus le grain du fond.
+        self.assertLess(float(fine[core].std()), 2.0 * float(background_fine[core].std()))
+        moved_ring = np.roll(ring, shift, axis=(0, 1))
+        self.assertGreater(float(values[moved_ring].mean()), 100.0)
+
+    def test_unchanged_map_flags_erased_fine_structure_but_not_global_softening(self):
+        from backend.change_mask import gaussian_blur_array
+        from backend.tiling_selective import _unchanged_map
+
+        rng = np.random.default_rng(7)
+        height, width, work = 1200, 1800, (307, 205)
+        background = 120.0 + 15.0 * gaussian_blur_array(
+            rng.standard_normal((height, width)).astype(np.float32), 0.7
+        )
+        y, x = np.indices((height, width))
+        # Fil fin et discret (2 px, −25) : à la résolution de la passe
+        # globale, son retrait est noyé dans le bruit de l'écart brut.
+        wire = (np.abs((y - 600) - 0.3 * (x - 900)) < 1.0) & (x > 1000) & (x < 1600)
+        with_wire = background.copy()
+        with_wire[wire] -= 25.0
+
+        def rgb(values):
+            return Image.fromarray(
+                np.stack((np.clip(values, 0, 255).astype(np.uint8),) * 3, axis=-1)
+            )
+
+        def work_image(values, soften=0.0):
+            array = np.asarray(
+                rgb(values).resize(work, Image.Resampling.LANCZOS), dtype=np.float32
+            )
+            if soften:
+                array = gaussian_blur_array(array, soften)
+            array += rng.normal(0.0, 0.8, array.shape)
+            return Image.fromarray(np.clip(array, 0, 255).astype(np.uint8))
+
+        selection = np.zeros((work[1], work[0]), dtype=bool)
+        selection[60:160, 150:290] = True
+        source = rgb(with_wire).resize(work, Image.Resampling.LANCZOS)
+        erased, stats = _unchanged_map(
+            source, work_image(background), selection,
+            diff_threshold=24.0, full_size=(width, height),
+            crop_box=(0, 0, width, height),
+        )
+        self.assertTrue(stats["calibrated"])
+        self.assertLess(
+            float((np.asarray(erased, dtype=np.float32) / 255.0)[wire].mean()), 0.1
+        )
+        # Adoucissement général de la passe (aller-retour VAE) : rien n'est
+        # pris pour un effacement, le détail natif reste rendu.
+        softened, _ = _unchanged_map(
+            rgb(background).resize(work, Image.Resampling.LANCZOS),
+            work_image(background, soften=0.6), selection,
+            diff_threshold=24.0, full_size=(width, height),
+            crop_box=(0, 0, width, height),
+        )
+        zone = np.asarray(
+            Image.fromarray(selection.astype(np.uint8) * 255).resize(
+                (width, height), Image.Resampling.NEAREST
+            )
+        ) > 127
+        self.assertGreater(
+            float((np.asarray(softened, dtype=np.float32) / 255.0)[zone].mean()), 0.9
+        )
+
+    def test_unchanged_map_requires_reference_outside_selection(self):
+        from backend.tiling_selective import _unchanged_map
+
+        image = Image.new("RGB", (200, 150), (90, 90, 90))
+        unchanged, stats = _unchanged_map(
+            image, image, np.ones((150, 200), dtype=bool),
+            diff_threshold=24.0, full_size=(200, 150), crop_box=(0, 0, 200, 150),
+        )
+        self.assertIsNone(unchanged)
+        self.assertFalse(stats["calibrated"])
+
+    def test_smoothing_requests_disable_native_detail(self):
+        from backend.texture_restore import requests_smoothing
+
+        for prompt in ("lisse la peau", "Adoucis le visage", "smooth the skin",
+                       "airbrush her face", "débruite la photo"):
+            with self.subTest(prompt=prompt):
+                self.assertTrue(requests_smoothing(prompt))
+        for prompt in ("supprime la montre", "supprime la personne floue",
+                       "remove the blurred person and blend smoothly", "", None):
+            with self.subTest(prompt=prompt):
+                self.assertFalse(requests_smoothing(prompt))
+
+    def test_native_detail_failure_keeps_edit_but_cancellation_propagates(self):
+        from backend.tiling_selective import _restore_native_texture
+
+        image = Image.new("RGB", (64, 64), (10, 20, 30))
+        selection = Image.new("L", image.size, 255)
+        masks = ChangeMasks(
+            selection=selection, alpha=selection, raw=selection, stats={}
+        )
+        logs = []
+        self.engine.emit_log = logs.append
+        with patch(
+            "backend.tiling_selective.restore_native_texture",
+            side_effect=MemoryError("plus de mémoire"),
+        ):
+            result, stats = _restore_native_texture(
+                self.engine, image, image, masks, 6.0
+            )
+        self.assertIs(result, image)
+        self.assertFalse(stats["applied"])
+        self.assertTrue(any("ignorée" in line for line in logs))
+        with patch(
+            "backend.tiling_selective.restore_native_texture",
+            side_effect=InterruptedError(),
+        ), self.assertRaises(InterruptedError):
+            _restore_native_texture(self.engine, image, image, masks, 6.0)
+
+    def test_overlapping_regions_are_processed_once_in_any_order(self):
+        from backend.texture_restore import restore_native_texture
+
+        rng = np.random.default_rng(9)
+        image = Image.fromarray(
+            np.clip(128 + rng.normal(0, 10, (700, 1000, 3)), 0, 255).astype(np.uint8)
+        )
+        boxes = [(300, 300, 420, 420), (520, 320, 640, 440)]
+        alpha = Image.new("L", image.size, 0)
+        for box in boxes:
+            alpha.paste(255, box)
+        edited = image.filter(ImageFilter.GaussianBlur(4))
+        edited = Image.composite(edited, image, alpha)
+        first, stats = restore_native_texture(image, edited, alpha, boxes, 6.0)
+        second, _ = restore_native_texture(image, edited, alpha, boxes[::-1], 6.0)
+        self.assertEqual(len(stats["regions"]), 1)
+        np.testing.assert_array_equal(np.asarray(first), np.asarray(second))
+
+    def test_changed_flat_dark_area_never_gets_neighbouring_dark_weave(self):
+        from backend.texture_restore import restore_native_texture
+
+        rng = np.random.default_rng(11)
+        height, width = 900, 1200
+        y, x = np.indices((height, width))
+        luma = 10.0 + 0.2 * rng.standard_normal((height, width))
+        # Peau claire texturée à droite, sangle tissée sombre en haut à gauche.
+        skin = x >= 700
+        luma[skin] = 180.0 + 6.0 * rng.standard_normal(int(skin.sum()))
+        weave = (y < 300) & (x < 400)
+        luma[weave] = 14.0 + 8.0 * (((x[weave] // 3) + (y[weave] // 3)) % 2)
+        original = Image.fromarray(
+            np.stack((np.clip(luma, 0, 255).astype(np.uint8),) * 3, axis=-1)
+        )
+        # Bracelet retiré : la zone devient un aplat sombre, au bord de la peau.
+        box = (520, 400, 760, 640)
+        edited_luma = luma.copy()
+        edited_luma[400:640, 520:700] = 10.0
+        edited = Image.fromarray(
+            np.stack((np.clip(edited_luma, 0, 255).astype(np.uint8),) * 3, axis=-1)
+        )
+        alpha = Image.new("L", original.size, 0)
+        alpha.paste(255, box)
+        restored, _ = restore_native_texture(
+            original, edited, alpha, [box], 6.0,
+            unchanged=Image.new("L", original.size, 0),
+        )
+        dark = np.asarray(restored, dtype=np.float32).mean(axis=2)[420:620, 540:660]
+        self.assertLess(float(dark.std()), 0.8)
+        self.assertLess(float(np.abs(dark - 10.0).max()), 4.0)
+
+    def test_false_seams_on_one_surface_are_reconciled_but_real_edits_kept(self):
+        from backend.change_mask import gaussian_blur_array, reconcile_false_seams
+
+        rng = np.random.default_rng(13)
+        height, width = 300, 400
+        y, x = np.indices((height, width))
+        # Joue : modelé lisse et grain ; chapeau : disque aux bords francs.
+        skin = 120.0 + 30.0 * np.sin(x / 90.0) + 2.0 * rng.standard_normal((height, width))
+        hat = (y - 80) ** 2 + (x - 300) ** 2 < 50 ** 2
+        source_luma = np.where(hat, 60.0, skin)
+        edited_luma = source_luma + 15.0          # dérive de teinte de la passe
+        edited_luma[hat] = 200.0                  # recoloration voulue
+        alpha = np.zeros((height, width), dtype=np.float32)
+        alpha[:, 150:] = 1.0                      # visage repris en partie seulement
+        alpha[120:200, 220:300] = 0.0             # « trou » gardé d'origine
+
+        def rgb(values):
+            return Image.fromarray(
+                np.stack((np.clip(values, 0, 255).astype(np.uint8),) * 3, axis=-1)
+            )
+
+        result, stats = reconcile_false_seams(rgb(source_luma), rgb(edited_luma), alpha)
+        output = np.asarray(result, dtype=np.float32).mean(axis=2)
+        self.assertTrue(stats["seams_reconciled"])
+        # Raccord visible = marche du résidu (composé − original) à la frontière.
+        before = alpha * (edited_luma - source_luma)
+        after = alpha * (output - source_luma)
+
+        def seam_step(values, rows, left, right):
+            smooth = gaussian_blur_array(values, 2.0)
+            return float(np.abs(smooth[rows, left] - smooth[rows, right]).mean())
+
+        rows = slice(20, 110)
+        self.assertGreater(seam_step(before, rows, 145, 155), 10.0)
+        self.assertLess(seam_step(after, rows, 145, 155), 3.0)
+        self.assertGreater(seam_step(before, slice(130, 190), 215, 225), 10.0)
+        self.assertLess(seam_step(after, slice(130, 190), 215, 225), 3.0)
+        # La recoloration bordée d'un vrai contour est conservée.
+        np.testing.assert_allclose(output[hat & (alpha > 0)].mean(), 200.0, atol=4.0)
+        # Un objet retiré sur un fond déjà raccord n'est pas corrigé.
+        removed, _ = reconcile_false_seams(rgb(source_luma), rgb(np.where(hat, skin, source_luma)), alpha)
+        removed = np.asarray(removed, dtype=np.float32).mean(axis=2)
+        self.assertLess(float(np.abs(removed - np.where(hat, skin, source_luma))[hat].mean()), 2.0)
+
+    def test_false_seam_reconciliation_ignores_painted_mask_borders(self):
+        from backend.change_mask import reconcile_false_seams
+
+        source = Image.new("RGB", (200, 160), (110, 110, 110))
+        edited = Image.new("RGB", (200, 160), (150, 150, 150))
+        alpha = np.zeros((160, 200), dtype=np.float32)
+        alpha[40:120, 50:150] = 1.0
+        limit = alpha > 0.5
+        output, stats = reconcile_false_seams(source, edited, alpha, limit=limit)
+        self.assertFalse(stats["seams_reconciled"])
+        np.testing.assert_array_equal(np.asarray(output), np.asarray(edited))
+        tiny, stats = reconcile_false_seams(
+            Image.new("RGB", (8, 8)), Image.new("RGB", (8, 8)), np.ones((8, 8), np.float32)
+        )
+        self.assertFalse(stats["seams_reconciled"])
     def test_selective_hr_progress_only_previews_alpha_selected_pixels(self):
         original = Image.new("RGB", (512, 384), (30, 40, 50))
         selection = Image.new("L", original.size, 0)
@@ -1931,11 +2449,32 @@ class HQEditingTests(unittest.TestCase):
             )
             passes = self.engine.last_hq_stats["change_mask"]["local_passes"]
             self.assertTrue(passes)
-            self.assertEqual(calls[1]["prompt"], "remove the post")
+            texture = self.engine.last_hq_stats["native_texture"]
+            self.assertTrue(texture["applied"])
+            self.assertNotIn("error", texture)
+            self.assertTrue(calls[1]["prompt"].startswith("remove the post. "))
             self.assertIsNone(calls[1]["mask_l"].getbbox())
             self.assertEqual(
                 passes[0]["status"], "rejected" if reappear else "applied"
             )
+
+    def test_merge_never_softens_an_already_sharp_tile_input(self):
+        # Anneau net (contenu nouveau) dans l'ancre ; la sortie FIBO est plus
+        # douce et son détail est plafonné au niveau de la peau voisine.
+        y, x = np.indices((256, 256))
+        radius = np.hypot(y - 128, x - 128)
+        ring = (np.abs(radius - 60) < 3).astype(np.float32)
+        anchor_array = 90.0 + 140.0 * ring
+        anchor = Image.fromarray(np.stack((anchor_array.astype(np.uint8),) * 3, axis=-1))
+        generated = anchor.filter(ImageFilter.GaussianBlur(2.5))
+        merged = _merge_fine_details(
+            anchor, generated, radius=6.0,
+            gain=np.full((256, 256), 0.2, dtype=np.float32),
+        )
+        result = np.asarray(merged, dtype=np.float32)[..., 0]
+        self.assertGreater(float(result[ring > 0].mean()), 215.0)
+        halo = (np.abs(radius - 60) > 8) & (np.abs(radius - 60) < 14)
+        self.assertLess(float(np.abs(result[halo] - 90.0).mean()), 2.0)
 
     def test_merge_fine_details_preserves_crisp_details_and_blocks_large_hallucinations(self):
         # Ancre floue (transition douce) + sortie HR nette (arête franche)

@@ -4,8 +4,15 @@ import logging
 import time
 
 import torch
+import numpy as np
 from PIL import Image
 
+from backend.colorimetry import (
+    PROMPT_FIDELITY_CLAUSE,
+    match_global_color,
+    requests_global_color_change,
+)
+from backend.change_mask import _dilate_binary
 from backend.config import DEFAULT_SETTINGS, resolve_edit_mode
 
 logger = logging.getLogger("LampyreEditing")
@@ -13,7 +20,83 @@ VAE_TILING_THRESHOLD = 512
 MIN_HQ_FALLBACK_SIDE = 512
 
 
+def _with_color_fidelity(prompt: str) -> str:
+    try:
+        structured_prompt = json.loads(prompt)
+    except json.JSONDecodeError:
+        structured_prompt = None
+    if isinstance(structured_prompt, dict):
+        constraints = structured_prompt.get("constraints")
+        if not isinstance(constraints, list):
+            constraints = []
+        constraints.append(PROMPT_FIDELITY_CLAUSE)
+        structured_prompt["constraints"] = constraints
+        return json.dumps(structured_prompt, ensure_ascii=False)
+    text = prompt.rstrip()
+    separator = " " if not text or text[-1] in ".!?" else ". "
+    return f"{text}{separator}{PROMPT_FIDELITY_CLAUSE}"
+
+
+def _match_patch_color(
+    engine,
+    source_crop: Image.Image,
+    edited_patch: Image.Image,
+    mask_crop: Image.Image,
+    label: str,
+) -> Image.Image:
+    """Retire la dominante de couleur de la sortie FIBO (mesurée hors masque).
+
+    Correction globale du patch : elle s'applique aussi au contenu nouveau et
+    supprime la marche de couleur au bord du masque. Étape facultative : une
+    erreur la saute sans annuler la retouche.
+    """
+    try:
+        size = edited_patch.size
+        source = np.asarray(
+            source_crop.convert("RGB").resize(size, Image.Resampling.LANCZOS)
+            if source_crop.size != size else source_crop.convert("RGB"),
+            dtype=np.float32,
+        )
+        edited = np.asarray(edited_patch.convert("RGB"), dtype=np.float32)
+        mask = np.asarray(
+            mask_crop.convert("L").resize(size, Image.Resampling.NEAREST),
+            dtype=np.uint8,
+        ) > 127
+        reference = ~_dilate_binary(mask, max(2, round(0.01 * max(size))))
+        corrected, stats = match_global_color(source, edited, reference)
+    except InterruptedError:
+        raise
+    except Exception as exc:
+        engine.emit_log(f"[COLORIMÉTRIE] Correction ignorée ({type(exc).__name__}: {exc}).")
+        return edited_patch
+    if not stats.get("color_matched"):
+        engine.emit_log(
+            f"[COLORIMÉTRIE] {label} : aucune dominante corrigée ({stats.get('reason')})."
+        )
+        return edited_patch
+    engine.emit_log(
+        f"[COLORIMÉTRIE] {label} : dominante de la retouche retirée, ΔE00 "
+        f"{stats['delta_e_before']:.2f} → {stats['delta_e_after']:.2f} sur la "
+        f"zone non retouchée (correction {stats['strength_delta_e']:.1f} ΔE00)."
+    )
+    return Image.fromarray(np.rint(np.clip(corrected, 0, 255)).astype(np.uint8), mode="RGB")
+
+
 def build_effective_prompt(
+    prompt: str,
+    has_mask_pixels: bool,
+    has_native_mask: bool,
+    color_fidelity: bool = False,
+) -> str:
+    """Prompt envoyé à FIBO ; ``color_fidelity`` ajoute la consigne de
+    préservation des couleurs (sauf retouche globale de couleur demandée)."""
+    effective = _build_effective_prompt(prompt, has_mask_pixels, has_native_mask)
+    if color_fidelity and not requests_global_color_change(prompt):
+        return _with_color_fidelity(effective)
+    return effective
+
+
+def _build_effective_prompt(
     prompt: str,
     has_mask_pixels: bool,
     has_native_mask: bool,
@@ -118,10 +201,23 @@ def edit_image(
             clean_prompt = condensed
         engine._check_cancelled()
 
+    # La retouche globale de couleur/lumière se lit dans la demande d'origine
+    # comme dans sa reformulation : elle n'est alors ni « préservée » ni
+    # corrigée.
+    color_fidelity = bool(merged_settings.get("color_fidelity", True)) and not (
+        requests_global_color_change(prompt)
+        or requests_global_color_change(clean_prompt)
+    )
+    if merged_settings.get("color_fidelity", True) and not color_fidelity:
+        engine.emit_log(
+            "[COLORIMÉTRIE] Retouche globale de couleur ou de lumière demandée : "
+            "pas de correction de dominante."
+        )
     effective_prompt = build_effective_prompt(
         clean_prompt,
         has_mask_pixels=has_mask_pixels,
         has_native_mask=has_native_mask,
+        color_fidelity=color_fidelity,
     )
 
     edit_mode = engine._resolve_request_edit_mode(
@@ -191,6 +287,8 @@ def edit_image(
                     auto_mask_selection=bool(
                         merged_settings.get("hr_mask_selection_auto", True)
                     ),
+                    user_prompt=prompt,
+                    color_fidelity=color_fidelity,
                 )
             )
         except InterruptedError:
@@ -479,6 +577,11 @@ def edit_image(
                     (target_w, target_h), Image.Resampling.LANCZOS
                 )
             raw_out = raw_out.crop((0, 0, native_w, native_h))
+
+        if has_mask_pixels and color_fidelity:
+            raw_out = _match_patch_color(
+                engine, work_img, raw_out, work_mask, region_label
+            )
 
         if has_mask_pixels:
             final_img = engine._paste_back_seamlessly(

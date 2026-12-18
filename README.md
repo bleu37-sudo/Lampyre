@@ -29,29 +29,68 @@ Lampyre détecte automatiquement la carte NVIDIA et sélectionne une distributio
 - PyTorch CUDA 12.4 pour les autres GPU NVIDIA compatibles ;
 - repli de diagnostic en mode CPU lorsque CUDA n'est pas disponible.
 
-Les profils 6 Go / 8 Go utilisent l'offload par blocs, le streaming asynchrone, le recadrage intelligent, les tuiles et les politiques anti-dépassement WDDM. Les performances réelles dépendent du pilote, de la VRAM réellement disponible et du modèle chargé.
+Les profils 6 à 24 Go utilisent l'offload par blocs, le streaming asynchrone, le recadrage intelligent, les tuiles et les politiques anti-dépassement WDDM. Les performances réelles dépendent du pilote, de la VRAM réellement disponible et du modèle chargé.
 
-Sur toutes les cartes 6–8 Go, l'optimisation dédiée réduit le coût de transfert
+Sélection automatique du format du transformer FIBO selon la VRAM :
+
+| VRAM | Profil | Transformer | Placement |
+|---|---|---|---|
+| ≤ 6,6 Go | `6gb` | FP8 stockage | streaming par blocs |
+| ≤ 9,2 Go | `8gb` | NF4 | résident en VRAM |
+| ≤ 12,8 Go | `12gb` | NF4 | résident en VRAM |
+| ≤ 20,5 Go | `16gb` | NF4 (FP8 stockage sans `bitsandbytes`) | résident en VRAM |
+| ≤ 28 Go | `24gb` | BF16 natif | résident en VRAM (text encoder en streaming) |
+| > 28 Go | `high` | BF16 natif | tout le pipeline en VRAM |
+
+Sur toutes les cartes 6–24 Go, l'optimisation dédiée réduit le coût de transfert
 du transformer FIBO :
 
-- stockage FP8 avec calcul FP16/BF16 (`fp8_storage`) ;
+- stockage FP8 avec calcul FP16/BF16 (`fp8_storage`), résident sur 16 Go sans `bitsandbytes` ;
 - INT8 weight-only via TorchAO lorsqu'il est disponible ;
-- NF4 via `bitsandbytes` sur 8 Go lorsqu'il peut rester résident en VRAM ;
+- NF4 via `bitsandbytes` sur 8, 12 et 16 Go lorsqu'il peut rester résident en VRAM
+  (sur 12 Go, cela évite aussi de garder 15 Go de poids BF16 en RAM) ;
+- cache NF4 local du transformer : après le premier chargement, le transformer
+  quantifié est réutilisé depuis `data\models\Fibo-2.0-edit-turbo-nf4-cache`
+  (~4,2 Go) au lieu d'être requantifié à chaque lancement ;
 - épinglage persistant ou partiel des poids CPU selon la RAM libre ;
-- cache des embeddings Qwen3-VL pour les multi-rendus ;
+- cache des embeddings Qwen3-VL pour les multi-rendus (mêmes embeddings que le
+  pipeline : image prétraitée et masque compris) ;
 - diagnostics PCIe, format des poids, placement et temps par phase.
 
 Les formats sont sélectionnables dans **Réglages & VRAM > Options Low-VRAM
-avancées**. Le mode `Automatique` conserve les cartes ≥ 12 Go en comportement
+avancées**. Le mode `Automatique` conserve les cartes > 28 Go en comportement
 natif. Les changements de format ou de placement exigent **Appliquer & recharger
 le modèle**. Le format `NF4` est replié vers FP8 si le backend n'est pas
-disponible ou si la VRAM estimée ne suffit pas pour le placement résident.
+disponible ; un transformer résident qui ne tient pas dans la VRAM disponible
+repasse en streaming par blocs.
+
+### Variantes des poids sur disque
+
+| Variante | Espace disque | Cartes | Contenu |
+|---|---|---|---|
+| Officielle BF16 (défaut) | ~25,5 Go | toutes | dépôt Bria complet |
+| Hybride NF4 | ~13,4 Go | 8, 12 et 16 Go | transformer NF4 + text encoder, VAE et polices officiels |
+| NF4 complète | ~7,4 Go | 12 et 16 Go | transformer et text encoder Qwen3-VL en NF4 |
+
+Les variantes NF4 utilisent un transformer pré-quantifié par la communauté
+(`userisnotavailable/Fibo-2.0-edit-turbo-6GB-VRAM`, révision figée, tailles
+vérifiées), sous la même licence CC BY-NC 4.0 que FIBO et non vérifié par Bria.
+Les fichiers officiels (polices, VAE, text encoder) exigent toujours le jeton et
+l'acceptation des conditions Bria ; s'ils sont déjà présents localement, ils sont
+réutilisés par lien dur, sans retéléchargement ni double occupation du disque.
+En profil 6 Go, en profil ≥ 24 Go ou sans `bitsandbytes`, la variante
+officielle est utilisée automatiquement.
+
+Le pilote NVIDIA peut déborder silencieusement dans la RAM partagée (5 à 10 fois
+plus lent). Lampyre plafonne déjà son allocateur dans la VRAM dédiée ; vous pouvez
+aussi régler « CUDA – Sysmem Fallback Policy » sur « Prefer No Sysmem Fallback »
+pour `runtime\python.exe` dans le panneau de configuration NVIDIA.
 
 ## Prérequis
 - Windows 10 / 11 (64 bits)
 - Carte graphique NVIDIA compatible CUDA (**6 Go de VRAM visé ; validation matérielle recommandée selon le modèle**)
 - 16 Go de RAM minimum (**32 Go recommandés**)
-- ~30 Go d'espace disque libre pour le modèle local
+- ~30 Go d'espace disque libre pour le modèle local (~8 à 14 Go avec une variante NF4)
 - Compte [Hugging Face](https://huggingface.co/briaai/Fibo-2.0-edit-turbo) (conditions du modèle acceptées + jeton *Read*)
 
 ## Mode Low-VRAM
@@ -88,13 +127,45 @@ arrière-plan), la tuile est un agrandissement fidèle de la passe globale
 complété par le grain photographique d'origine, sans aucune génération ; en
 zone nette, FIBO restitue les détails haute fréquence, plafonnés au niveau de
 l'original voisin (basses fréquences ancrées à la passe initiale). Une zone
-floue reste donc floue. Près de sujets nets, une **passe locale** retouche de
+floue reste donc floue. Enfin, le **détail natif** (pores, poils, grain,
+fibres, contours nets), que l'agrandissement efface et que FIBO ne recrée pas,
+est rendu : là où la passe globale n'a rien changé (seuil calibré
+automatiquement sur sa fidélité hors sélection), le détail de l'original est
+restitué à l'identique ; là où le contenu s'est déplacé ou déformé (sourire,
+regard, tête qui pivote), l'original est recalé par flux optique et son détail
+(sourcils, cils, mèches, contours) est rendu à sa nouvelle place, seulement là
+où la retouche montre la même structure au même contraste (un objet retiré ou
+un œil fermé ne reviennent jamais) ; là où le contenu est nouveau, la
+micro-texture est
+empruntée à l'original intact voisin, bloc par bloc, sans motif sur les
+aplats, et jamais au-delà du niveau de détail de l'original voisin. Les
+raccords de teinte sur une même surface (visage repris par morceaux) sont
+recalés sur l'original, sans toucher aux vrais contours. Une demande de
+lissage (« lisse la peau ») désactive la restitution du détail.
+Près de sujets nets, une **passe locale** retouche de
 nouveau la zone sur l'original recadré, à résolution quasi native, et n'est
 conservée que si l'objet retiré ne réapparaît pas ; le bord net des sujets
 voisins non modifiés est préservé. En cas de
 mémoire GPU insuffisante pour toutes les tailles de tuile, le repli conserve la
 passe globale sans relancer la retouche. Le mode est sélectionnable dans **Réglages & VRAM > Mode
 d'édition grande image** ou activable automatiquement au seuil de 16 MP.
+
+**Fidélité colorimétrique** (réglage `color_fidelity`, actif par défaut). FIBO
+déplace légèrement la balance des couleurs de toute la zone qu'il redessine
+(dominante de 1 à 3 ΔE00). Dans les deux modes, la dérive est mesurée en
+CIEDE2000 sur les pixels que la retouche ne devait pas changer, puis retirée
+par une transformation **globale** (gain et décalage par canal, comme une
+« correspondance de la couleur ») : elle s'applique aussi au contenu nouveau,
+supprime la marche de couleur au bord du masque et ne peut faire réapparaître
+aucun objet retiré. Une dérive trop forte pour en être une (virage, exposition
+voulue) n'est jamais corrigée. Le prompt envoyé à FIBO reçoit en outre une
+consigne de préservation des couleurs, de la balance des blancs et des tons
+chair, qui réduit les changements parasites hors de la cible. Une demande de
+retouche globale de la couleur ou de la lumière (« noir et blanc », « plus
+chaud », « augmente le contraste », « white balance »…) désactive ces deux
+mesures. Le test `Tester_Images.bat` rapporte, pour chaque image, le ΔE00 et la
+dominante (ΔL/Δa/Δb) des parties du masque non redessinées ; au-delà de 2 ΔE00
+(seuil perceptible pour un œil exercé), le cas passe en ALERTE.
 
 Sans masque peint, la case **Mode Auto** de la barre d'outils du masque
 (active par défaut) choisit automatiquement le masque de différences
@@ -171,6 +242,22 @@ runtime\python.exe -m pip check
 runtime\python.exe scripts\check_low_vram.py --cpu
 runtime\python.exe scripts\check_low_vram.py --cuda
 ```
+
+Vérification réelle de chaque modèle (FIBO dans tous ses formats et variantes,
+assistant Qwen3-VL, Molmo2-4B/8B, Kandinsky ImageSR) sur la machine :
+
+```bat
+runtime\python.exe scripts\check_models.py --list
+runtime\python.exe scripts\check_models.py --quick
+runtime\python.exe scripts\check_models.py --cases F1,F4,S1
+```
+
+Le rapport (`report.md`, `report.json`, images produites) est écrit dans
+`data\tests\check_models_<date>\`. Les cartes 6/8/12 Go et les GTX 1660 / 1070 Ti
+sont simulées sur une carte plus grande via `LAMPYRE_SIMULATE_VRAM_MB`,
+`LAMPYRE_SIMULATE_GPU_NAME` et `LAMPYRE_SIMULATE_COMPUTE_CAPABILITY` (mémoire,
+réglages et chemins de code ; pas la vitesse ni le PCIe). Le même contrôle est
+disponible dans la suite de tests avec `set LAMPYRE_MODEL_SMOKE=1`.
 
 Les versions applicatives testées sont figées dans `constraints.txt`. Les
 versions PyTorch/torchvision sont séparées dans `constraints-cu124.txt` et

@@ -24,6 +24,8 @@ CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "vram_profile": "auto",
+    "model_variant": "official",
+    "transformer_nf4_cache": "auto",
     "legacy_gtx_optimizations": "auto",
     "small_vram_optimizations": "auto",
     "transformer_weight_format": "auto",
@@ -53,6 +55,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "hr_tile_min_coverage": 0.01,
     "hr_mask_selection_auto": True,
     "prompt_condense": True,
+    # Fidélité colorimétrique : dominante de la retouche retirée et consigne
+    # de préservation des couleurs ajoutée au prompt (hors retouche globale
+    # de la couleur ou de la lumière).
+    "color_fidelity": True,
     **LOW_VRAM_DEFAULTS,
 }
 
@@ -65,6 +71,7 @@ LEGACY_HQ_SETTINGS = {
 }
 HQ_OVERLAP_CHOICES = (64, 96, 128)
 EDIT_MODES = ("standard", "tiles", "global_then_hr_tiles")
+MODEL_VARIANTS = ("official", "hybrid_nf4", "full_nf4")
 HR_SETTING_ALIASES = {
     "auto_hr_enabled": "hr_auto_enabled",
     "auto_hr_threshold_mp": "hr_auto_threshold_mp",
@@ -134,7 +141,17 @@ def normalize_settings(settings: dict | None) -> dict[str, Any]:
     if "vram_profile" in source:
         value = str(source["vram_profile"]).strip().lower()
         normalized["vram_profile"] = (
-            value if value in ("auto", "6gb", "8gb", "high") else "auto"
+            value if value in ("auto", "6gb", "8gb", "12gb", "16gb", "24gb", "high") else "auto"
+        )
+    if "model_variant" in source:
+        value = str(source["model_variant"]).strip().lower()
+        normalized["model_variant"] = (
+            value if value in MODEL_VARIANTS else DEFAULT_SETTINGS["model_variant"]
+        )
+    if "transformer_nf4_cache" in source:
+        value = str(source["transformer_nf4_cache"]).strip().lower()
+        normalized["transformer_nf4_cache"] = (
+            value if value in ("auto", "off") else "auto"
         )
     if "legacy_gtx_optimizations" in source:
         value = str(source["legacy_gtx_optimizations"]).strip().lower()
@@ -255,6 +272,7 @@ def normalize_settings(settings: dict | None) -> dict[str, Any]:
         "hr_auto_enabled",
         "hr_mask_selection_auto",
         "prompt_condense",
+        "color_fidelity",
     ):
         if key in source:
             normalized[key] = _boolean(source[key], key)

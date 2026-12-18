@@ -18,6 +18,79 @@ _GTX_1070_PATTERN = re.compile(
     r"\bgtx\s*1070(?P<ti>\s*ti)?\b", re.IGNORECASE
 )
 
+# Variables réservées aux tests (scripts/check_models.py) : simulent une petite carte
+# sur une grande. Elles reproduisent la mémoire et les chemins de code, pas la vitesse.
+SIMULATE_VRAM_ENV = "LAMPYRE_SIMULATE_VRAM_MB"
+SIMULATE_VRAM_IGNORE_ENV = "LAMPYRE_SIMULATE_VRAM_IGNORE_MB"
+SIMULATE_GPU_NAME_ENV = "LAMPYRE_SIMULATE_GPU_NAME"
+SIMULATE_CC_ENV = "LAMPYRE_SIMULATE_COMPUTE_CAPABILITY"
+
+
+def simulated_vram_mb() -> float | None:
+    raw = os.environ.get(SIMULATE_VRAM_ENV, "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def _simulated_ignored_mb() -> float:
+    try:
+        return max(0.0, float(os.environ.get(SIMULATE_VRAM_IGNORE_ENV, "0") or 0))
+    except ValueError:
+        return 0.0
+
+
+def simulated_compute_capability() -> tuple[int, int] | None:
+    raw = os.environ.get(SIMULATE_CC_ENV, "").strip()
+    if not raw:
+        return None
+    try:
+        major_text, _, minor_text = raw.partition(".")
+        return int(major_text), int(minor_text or 0)
+    except ValueError:
+        return None
+
+
+def apply_vram_simulation(total_mb: float, free_mb: float) -> tuple[float, float]:
+    """Ramène (total, libre) à la VRAM simulée en conservant la mémoire déjà utilisée.
+
+    LAMPYRE_SIMULATE_VRAM_IGNORE_MB retire de « l'utilisé » la VRAM des autres applications
+    de la grande carte, absente d'une vraie petite carte.
+    """
+    simulated = simulated_vram_mb()
+    if simulated is None or total_mb <= 0:
+        return total_mb, free_mb
+    used_mb = max(0.0, float(total_mb) - float(free_mb) - _simulated_ignored_mb())
+    sim_total = min(float(simulated), float(total_mb))
+    return round(sim_total, 1), round(max(0.0, sim_total - used_mb), 1)
+
+
+def cuda_mem_get_info(torch_module: Any) -> tuple[int, int]:
+    """`torch.cuda.mem_get_info()` (octets libres, octets totaux), simulation incluse."""
+    free_bytes, total_bytes = torch_module.cuda.mem_get_info()
+    if simulated_vram_mb() is None:
+        return int(free_bytes), int(total_bytes)
+    total_mb, free_mb = apply_vram_simulation(total_bytes / MIB, free_bytes / MIB)
+    return int(free_mb * MIB), int(total_mb * MIB)
+
+
+def allocator_fraction_for_cap(torch_module: Any, cap_mb: float, fraction: float) -> float:
+    """Fraction à passer à `set_per_process_memory_fraction` (relative à la VRAM réelle)."""
+    if simulated_vram_mb() is None:
+        return fraction
+    try:
+        _, real_total = torch_module.cuda.mem_get_info()
+    except Exception:
+        return fraction
+    real_total_mb = real_total / MIB
+    if real_total_mb <= 0:
+        return fraction
+    return max(0.01, min(1.0, float(cap_mb) / real_total_mb))
+
 
 @dataclass(frozen=True)
 class LegacyGTXSpec:
@@ -161,10 +234,16 @@ def resolve_transformer_weight_format(
             if value in ("native", "fp8_storage")
             else "fp8_storage"
         )
-    if profile not in ("6gb", "8gb"):
+    if profile not in SMALL_VRAM_PROFILES:
         return "native"
-    if profile == "8gb" and bnb:
+    if profile == "24gb":
+        return "native"
+    # NF4 et FP8 donnent la même fidélité mesurée (SSIM 0,943 / 0,944 vs BF16) ; le NF4 se
+    # recharge depuis son cache sans repasser par 15 Go de BF16 en RAM.
+    if profile in ("8gb", "12gb", "16gb") and bnb:
         return "nf4"
+    if profile == "16gb":
+        return "fp8_storage"
     if torchao:
         return "int8_wo"
     return "fp8_storage"
@@ -183,9 +262,9 @@ def resolve_small_vram_tuning(
     cfg = settings if isinstance(settings, dict) else {}
     if (
         device != "cuda"
-        or profile not in ("6gb", "8gb")
+        or profile not in SMALL_VRAM_PROFILES
         or float(total_vram_mb or 0.0) <= 0
-        or float(total_vram_mb or 0.0) > 9200.0
+        or float(total_vram_mb or 0.0) > PROFILE_24GB_MAX_MB
         or str(cfg.get("small_vram_optimizations", "auto")).strip().lower() == "off"
     ):
         return None
@@ -205,8 +284,14 @@ def resolve_small_vram_tuning(
     if placement not in ("auto", "stream", "resident"):
         placement = "auto"
     if placement == "auto":
-        placement = "resident" if weight_format == "nf4" and profile == "8gb" else "stream"
-    if placement == "resident" and weight_format != "nf4":
+        placement = (
+            "resident"
+            if (weight_format == "nf4" and profile in ("8gb", "12gb", "16gb"))
+            or profile in ("16gb", "24gb")
+            else "stream"
+        )
+    # Hors 16/24 Go, seul le NF4 (4,2 Go) peut tenir en VRAM avec ses activations.
+    if placement == "resident" and weight_format != "nf4" and profile not in ("16gb", "24gb"):
         placement = "stream"
 
     if legacy_spec is not None:
@@ -215,7 +300,9 @@ def resolve_small_vram_tuning(
         pin_text_encoder = bool(legacy_spec.pin_text_encoder)
     else:
         text_encoder_image_size = 512 if profile == "6gb" else 768
-        qwen_resident_vram_mb = 3000.0 if profile == "6gb" else 5000.0
+        qwen_resident_vram_mb = {
+            "6gb": 3000.0, "8gb": 5000.0, "12gb": 6000.0, "16gb": 8000.0,
+        }.get(profile, 9000.0)
         pin_text_encoder = True
 
     return SmallVRAMTuning(
@@ -331,7 +418,7 @@ def resolve_transformer_placement(
     margin_mb: float = RESIDENT_FRAGMENTATION_MB,
 ) -> str:
     mode = str(requested or "auto").strip().lower()
-    if mode == "stream" or weight_format != "nf4":
+    if mode == "stream" or weight_format not in ("nf4", "fp8_storage", "native"):
         return "stream"
     required = transformer_bytes / MIB + float(activation_mb) + float(margin_mb)
     if mode == "resident" and float(free_vram_mb) >= required:
@@ -388,7 +475,7 @@ def cuda_memory_snapshot(torch_module: Any) -> dict[str, float]:
         return {}
     snapshot: dict[str, float] = {}
     try:
-        free_bytes, total_bytes = torch_module.cuda.mem_get_info()
+        free_bytes, total_bytes = cuda_mem_get_info(torch_module)
         snapshot["total_mb"] = round(total_bytes / MIB, 1)
         snapshot["free_mb"] = round(free_bytes / MIB, 1)
         snapshot["allocated_mb"] = round(torch_module.cuda.memory_allocated(0) / MIB, 1)
@@ -813,6 +900,9 @@ def query_pcie_link() -> dict[str, int] | None:
 
 def resolve_gpu_name(torch_module: Any) -> str:
     if torch_module.cuda.is_available():
+        simulated_name = os.environ.get(SIMULATE_GPU_NAME_ENV, "").strip()
+        if simulated_name:
+            return simulated_name
         try:
             return torch_module.cuda.get_device_name(0)
         except Exception as exc:
@@ -835,6 +925,9 @@ def cuda_arch_info(torch_module: Any) -> dict[str, Any]:
         return info
     try:
         major, minor = torch_module.cuda.get_device_capability(0)
+        simulated_cc = simulated_compute_capability()
+        if simulated_cc is not None:
+            major, minor = simulated_cc
         info["compute_capability"] = f"{major}.{minor}"
         info["blackwell"] = major >= 12
         info["supported"] = major >= 5
@@ -857,7 +950,7 @@ def cuda_arch_info(torch_module: Any) -> dict[str, Any]:
         if hasattr(torch_module.cuda, "is_bf16_supported"):
             info["bf16_supported"] = bool(
                 torch_module.cuda.is_bf16_supported()
-            )
+            ) and (simulated_cc is None or major >= 8)
     except Exception as exc:
         logger.warning("Architecture CUDA indisponible: %s", exc)
     return info
@@ -898,7 +991,7 @@ def query_vram_mb(torch_module: Any, device: str) -> tuple[float, float]:
         return 0.0, 0.0
     try:
         if hasattr(torch_module.cuda, "mem_get_info"):
-            free_bytes, total_bytes = torch_module.cuda.mem_get_info()
+            free_bytes, total_bytes = cuda_mem_get_info(torch_module)
             return (
                 round(total_bytes / (1024 ** 2), 1),
                 round(free_bytes / (1024 ** 2), 1),
@@ -914,11 +1007,20 @@ def query_vram_mb(torch_module: Any, device: str) -> tuple[float, float]:
         return 0.0, 0.0
 
 
+VRAM_PROFILES = ("6gb", "8gb", "12gb", "16gb", "24gb", "high")
+SMALL_VRAM_PROFILES = ("6gb", "8gb", "12gb", "16gb", "24gb")
+PROFILE_12GB_MAX_MB = 12800.0
+# 16 Go : le transformer BF16 (15,1 Go) ne tient pas, le FP8 stockage (7,6 Go) si.
+PROFILE_16GB_MAX_MB = 20500.0
+# 24 Go : le pipeline BF16 complet culmine à ~25 Go ; seul le transformer BF16 reste résident.
+PROFILE_24GB_MAX_MB = 28000.0
+
+
 def resolve_profile(
     settings: dict[str, Any], device: str, total_vram_mb: float
 ) -> str:
     requested = str(settings.get("vram_profile") or "auto").strip().lower()
-    if requested in ("6gb", "8gb", "high"):
+    if requested in VRAM_PROFILES:
         return requested
     if device != "cuda" or total_vram_mb <= 0:
         return "6gb"
@@ -926,6 +1028,12 @@ def resolve_profile(
         return "6gb"
     if total_vram_mb <= 9200:
         return "8gb"
+    if total_vram_mb <= PROFILE_12GB_MAX_MB:
+        return "12gb"
+    if total_vram_mb <= PROFILE_16GB_MAX_MB:
+        return "16gb"
+    if total_vram_mb <= PROFILE_24GB_MAX_MB:
+        return "24gb"
     return "high"
 
 
@@ -952,6 +1060,9 @@ def select_cuda_dtype(torch_module: Any, device: str, profile: str):
         return torch_module.float16
     try:
         major, _ = torch_module.cuda.get_device_capability(0)
+        simulated_cc = simulated_compute_capability()
+        if simulated_cc is not None:
+            major = simulated_cc[0]
         if (
             major >= 8
             and hasattr(torch_module.cuda, "is_bf16_supported")

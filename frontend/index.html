@@ -452,7 +452,10 @@
             <option value="auto">Automatique (détection VRAM)</option>
             <option value="6gb">6 Go VRAM (FP16 + Group Offload 2 blocs + Crop 768px)</option>
             <option value="8gb">8 Go VRAM (FP16 + Group Offload 4 blocs + Crop 768px)</option>
-            <option value="high">12 Go+ VRAM (Group Offload 6 blocs / CUDA direct >=24Go)</option>
+            <option value="12gb">12 Go VRAM (NF4 résident + Crop 1024px)</option>
+            <option value="16gb">16 Go VRAM (NF4 résident + Crop 1024px)</option>
+            <option value="24gb">24 Go VRAM (BF16 résident, text encoder en streaming)</option>
+            <option value="high">32 Go+ VRAM (tout le modèle en VRAM)</option>
           </select>
         </div>
 
@@ -590,7 +593,19 @@
           </div>
           <label class="checkbox-row">
             <input type="checkbox" id="optSmallVramOptimizations" />
-            <span>Optimisations dédiées aux cartes 6/8 Go</span>
+            <span>Optimisations dédiées aux cartes 6 à 24 Go</span>
+          </label>
+          <div class="field-group">
+            <label for="optModelVariant">Variante des poids sur disque</label>
+            <select id="optModelVariant">
+              <option value="official">Officielle BF16 (~25,5 Go)</option>
+              <option value="hybrid_nf4">Hybride NF4 (~13,4 Go, cartes 8/12 Go)</option>
+              <option value="full_nf4">NF4 complète (~7,4 Go, cartes 12 Go)</option>
+            </select>
+          </div>
+          <label class="checkbox-row">
+            <input type="checkbox" id="optNf4Cache" />
+            <span>Cache NF4 local du transformer (chargements plus rapides)</span>
           </label>
           <div class="field-group">
             <label for="optTransformerWeightFormat">Format des poids FIBO</label>
@@ -599,7 +614,7 @@
               <option value="native">FP16 / BF16 natif</option>
               <option value="fp8_storage">FP8 stockage, calcul FP16/BF16</option>
               <option value="int8_wo">INT8 weight-only (TorchAO)</option>
-              <option value="nf4">NF4 4 bits (8 Go, bitsandbytes)</option>
+              <option value="nf4">NF4 4 bits (8/12 Go, bitsandbytes)</option>
             </select>
           </div>
           <div class="field-group">

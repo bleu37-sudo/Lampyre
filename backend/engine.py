@@ -5,6 +5,7 @@ import json
 import inspect
 import logging
 import gc
+import shutil
 import time
 import threading
 from dataclasses import replace
@@ -26,7 +27,7 @@ from backend.config import (
     save_config,
 )
 from backend import (
-    assistant, change_mask, cropping, editing, hardware, offload, tiling,
+    assistant, change_mask, cropping, editing, hardware, model_variants, offload, tiling,
     tiling_edit, tiling_selective, upscaling,
 )
 from backend.low_vram.exceptions import ResolutionPolicyRequiredError
@@ -43,6 +44,8 @@ from backend.low_vram.quantization import (
     build_bnb_quantization_config,
     build_torchao_quantization_config,
     resolve_gpu_quantization_mode,
+    resolve_nf4_compute_dtype,
+    set_bnb_compute_dtype,
 )
 try:
     from diffusers.hooks import apply_group_offloading
@@ -52,6 +55,11 @@ except Exception:
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("LampyreEngine")
 
+# transformers >= 5.27 active par défaut les noyaux du Hub (liger-kernels) ; sans Triton
+# (Windows), tout modèle chargé directement sur CUDA (Molmo2, text encoder NF4) échoue.
+if not hardware.package_available("triton"):
+    os.environ.setdefault("USE_HUB_KERNELS", "NO")
+
 MODEL_ID = "briaai/Fibo-2.0-edit-turbo"
 PIXEL_ALIGNMENT = 16
 MIN_MODEL_SIDE = 512
@@ -59,6 +67,7 @@ HQ_RETRY_STEP = 128
 PROMPT_CONTEXT_MAX_SIDE = 768
 VRAM_6GB_FALLBACK_MB = 4200
 VRAM_8GB_FALLBACK_MB = 5600
+QWEN_RESIDENCY_HEADROOM_MB = 1500.0
 
 EXPECTED_MODEL_INDEX = {
     "_class_name": "BriaFibo2Pipeline",
@@ -71,6 +80,8 @@ EXPECTED_MODEL_INDEX = {
 }
 
 MODELS_DIR = os.path.join(DATA_DIR, "models", "Fibo-2.0-edit-turbo")
+MODELS_ROOT = os.path.dirname(MODELS_DIR)
+MOLMO_OFFLOAD_DIR = os.path.join(DATA_DIR, "offload", "molmo")
 
 def serialized_operation(method):
     @wraps(method)
@@ -83,6 +94,12 @@ def serialized_operation(method):
 
 def has_nvidia_hardware() -> tuple[bool, str]:
     return hardware.has_nvidia_hardware()
+
+
+def transformers_module():
+    import transformers
+
+    return transformers
 
 
 class FiboTurboEngine:
@@ -107,6 +124,9 @@ class FiboTurboEngine:
         self._transformer_pin_mode_applied = "on_the_fly"
         self._transformer_placement_applied = "stream"
         self._gpu_quantization_applied = "none"
+        self._active_model_dir = MODELS_DIR
+        self._model_variant_applied = "official"
+        self._nf4_cache_state = "inactif"
         self._prompt_embeds_cache: OrderedDict[tuple, Any] = OrderedDict()
         self._operation_lock = threading.RLock()
         self.loaded_dtype = None
@@ -223,7 +243,7 @@ class FiboTurboEngine:
         if self.device == "cuda" and torch.cuda.is_available():
             try:
                 if hasattr(torch.cuda, "mem_get_info"):
-                    free_b, total_b = torch.cuda.mem_get_info()
+                    free_b, total_b = hardware.cuda_mem_get_info(torch)
                     total_now = round(total_b / (1024 ** 2), 1)
                     free_now = round(free_b / (1024 ** 2), 1)
                 else:
@@ -286,6 +306,9 @@ class FiboTurboEngine:
 
         return {
             "model_id": MODEL_ID,
+            "model_variant": self._model_variant_applied,
+            "model_dir": self._active_model_dir,
+            "nf4_cache": self._nf4_cache_state,
             "pipeline_class": type(self.pipe).__name__ if self.pipe is not None else "Non chargé",
             "loaded": self.pipe is not None,
             "downloaded": self.is_model_downloaded(),
@@ -622,11 +645,13 @@ class FiboTurboEngine:
             self.low_vram_manager = None
         self._remove_custom_hooks()
         had_resident_model = False
+        molmo_released = False
         if getattr(self, "molmo_model", None) is not None:
             self.molmo_model = None
             self.molmo_processor = None
             self.molmo_model_id = None
             had_resident_model = True
+            molmo_released = True
         self._prompt_embeds_cache.clear()
         self._active_legacy_spec = None
         self._small_vram_tuning = None
@@ -634,6 +659,9 @@ class FiboTurboEngine:
         self._transformer_weight_format_applied = "native"
         self._transformer_pin_mode_applied = "on_the_fly"
         self._transformer_placement_applied = "stream"
+        self._active_model_dir = MODELS_DIR
+        self._model_variant_applied = "official"
+        self._nf4_cache_state = "inactif"
         if self.pipe is not None:
             self.pipe = None
             self.loaded_dtype = None
@@ -643,6 +671,13 @@ class FiboTurboEngine:
             had_resident_model = True
         if had_resident_model:
             self.flush_vram("déchargement modèle")
+        if molmo_released:
+            self._clear_molmo_offload()
+
+    @staticmethod
+    def _clear_molmo_offload() -> None:
+        """Supprime les poids Molmo déportés sur disque (accelerate ne les nettoie jamais)."""
+        shutil.rmtree(MOLMO_OFFLOAD_DIR, ignore_errors=True)
 
     def resolve_token(self, explicit_token: str = "") -> str | None:
         if explicit_token and explicit_token.strip():
@@ -784,7 +819,9 @@ class FiboTurboEngine:
                 max_mb=max_mb,
                 frac_cap=0.94 if legacy_spec is not None else 0.92,
             )
-            torch.cuda.set_per_process_memory_fraction(frac, 0)
+            torch.cuda.set_per_process_memory_fraction(
+                hardware.allocator_fraction_for_cap(torch, cap_mb, frac), 0
+            )
             self._vram_cap_mb = cap_mb
             self._vram_fraction = frac
             if notify:
@@ -871,7 +908,7 @@ class FiboTurboEngine:
                 f"poids={self._transformer_weight_format_applied} | "
                 f"placement={self._transformer_placement_applied} | "
                 f"épinglage={self._transformer_pin_mode_applied} | "
-                f"profil 6/8 Go={'actif' if tuning is not None else 'inactif'}{sr_note}."
+                f"profil petites cartes={'actif' if tuning is not None else 'inactif'}{sr_note}."
             )
             components = self._component_memory_report()
             if components:
@@ -901,7 +938,12 @@ class FiboTurboEngine:
         if new_cap_mb <= self._vram_cap_mb + request_mb * 0.5:
             return False
         try:
-            torch.cuda.set_per_process_memory_fraction(new_cap_mb / total_mb, 0)
+            torch.cuda.set_per_process_memory_fraction(
+                hardware.allocator_fraction_for_cap(
+                    torch, new_cap_mb, new_cap_mb / total_mb
+                ),
+                0,
+            )
         except Exception as set_exc:
             logger.warning("Relèvement du plafond CUDA impossible: %s", set_exc)
             return False
@@ -927,8 +969,9 @@ class FiboTurboEngine:
         if self.device != "cuda" or self._vram_cap_mb is None:
             return configured_mb
         reserved_mb = torch.cuda.memory_reserved(0) / (1024 ** 2)
-        # 700 Mo : tour visuel de Qwen3-VL (~742 Mo) et activations restent à charger.
-        headroom_mb = self._vram_cap_mb - reserved_mb - 700.0
+        # 1500 Mo : tour visuelle de Qwen3-VL (~742 Mo), deux couches préchargées (~2 x 185 Mo)
+        # et activations restent à charger ; 700 Mo provoquaient des OOM mesurés (check_models).
+        headroom_mb = self._vram_cap_mb - reserved_mb - QWEN_RESIDENCY_HEADROOM_MB
         return max(0.0, min(configured_mb, headroom_mb))
 
     def _upcast_vae_for_fp16(self):
@@ -981,6 +1024,115 @@ class FiboTurboEngine:
                 f"(évite la promotion FP32 des activations)."
             )
         return aligned
+
+    def _load_prequantized_components(self, model_dir: str, variant: str, dtype, notify) -> dict:
+        """Charge un par un les composants NF4 sérialisés d'une variante.
+
+        diffusers et transformers préchauffent l'allocateur CUDA avec un bloc proportionnel au
+        modèle ; chargés ensemble dans le pipeline, ces blocs (transformer + text encoder NF4)
+        dépassent 12 Go. Vider le cache entre deux composants supprime ce pic (mesuré).
+        """
+        components: dict = {}
+        transformer_cls = getattr(diffusers, EXPECTED_MODEL_INDEX["transformer"][1])
+        notify(f"[VARIANTE] Chargement du transformer NF4 ({variant})...")
+        components["transformer"] = transformer_cls.from_pretrained(
+            os.path.join(model_dir, "transformer"), torch_dtype=dtype, local_files_only=True
+        )
+        self.flush_vram("après chargement du transformer NF4")
+        if variant == "full_nf4":
+            import transformers
+
+            text_encoder_cls = getattr(transformers, EXPECTED_MODEL_INDEX["text_encoder"][1])
+            notify("[VARIANTE] Chargement du text encoder Qwen3-VL NF4...")
+            components["text_encoder"] = text_encoder_cls.from_pretrained(
+                os.path.join(model_dir, "text_encoder"), dtype=dtype, local_files_only=True
+            )
+            self.flush_vram("après chargement du text encoder NF4")
+        return components
+
+    def _finalize_prequantized_weights(
+        self,
+        *,
+        variant: str,
+        from_cache: bool,
+        cache_dir: str,
+        cache_manifest: dict | None,
+        legacy_spec,
+        dtype,
+        notify,
+    ) -> None:
+        """Aligne le calcul des poids NF4 sérialisés, ou crée le cache NF4 local."""
+        transformer = getattr(self.pipe, "transformer", None)
+        transformer_4bit = bool(getattr(transformer, "is_loaded_in_4bit", False))
+        if variant != "official" or from_cache:
+            self._gpu_quantization_applied = "bnb_nf4" if transformer_4bit else "none"
+            if not transformer_4bit:
+                notify("[FORMAT] Poids NF4 attendus mais transformer chargé non quantifié.")
+                return
+            nf4_dtype = resolve_nf4_compute_dtype(legacy_spec, torch, dtype)
+            changed = set_bnb_compute_dtype(transformer, nf4_dtype)
+            text_encoder = getattr(self.pipe, "text_encoder", None)
+            if bool(getattr(text_encoder, "is_loaded_in_4bit", False)):
+                changed += set_bnb_compute_dtype(text_encoder, dtype)
+            if changed:
+                notify(
+                    f"[FORMAT] {changed} couche(s) NF4 sérialisée(s) alignée(s) sur le calcul "
+                    f"{str(nf4_dtype).replace('torch.', '')}."
+                )
+            return
+        if cache_manifest is None or not transformer_4bit:
+            return
+        try:
+            notify(f"[CACHE NF4] Sauvegarde du transformer NF4 dans {cache_dir} (une seule fois)...")
+            started = time.perf_counter()
+            model_variants.write_nf4_cache(transformer, cache_dir, cache_manifest)
+            self._nf4_cache_state = "créé"
+            notify(f"[CACHE NF4] Cache créé en {time.perf_counter() - started:.1f} s.")
+        except Exception as exc:
+            logger.warning("Sauvegarde du cache NF4 impossible", exc_info=True)
+            self._nf4_cache_state = "échec"
+            notify(f"[CACHE NF4] Sauvegarde impossible ({exc}) ; chargement poursuivi sans cache.")
+
+    def _place_dense_transformer_resident(
+        self, transformer, tuning, settings, profile, legacy_spec, cuda_dev, notify,
+    ) -> bool:
+        """Transformer FP8 stockage (16 Go) ou BF16 (24 Go) entièrement en VRAM si le budget le permet.
+
+        Le budget est la VRAM libre bornée par le plafond de l'allocateur : le pilote peut
+        annoncer plus que ce que `set_per_process_memory_fraction` autorise.
+        """
+        transformer_bytes = sum(
+            int(parameter.numel()) * int(parameter.element_size())
+            for parameter in transformer.parameters()
+        )
+        max_side = tuning.resident_max_side or hardware.resolve_max_edit_side(
+            settings or {}, profile, legacy_spec=legacy_spec
+        )
+        _, free_mb = self._query_vram_mb()
+        if self._vram_cap_mb is not None and torch.cuda.is_available():
+            free_mb = min(
+                free_mb,
+                self._vram_cap_mb - torch.cuda.memory_reserved(0) / (1024 ** 2),
+            )
+        weight_format = self._transformer_weight_format_applied
+        placement = hardware.resolve_transformer_placement(
+            tuning.transformer_placement,
+            weight_format=weight_format,
+            transformer_bytes=transformer_bytes,
+            free_vram_mb=free_mb,
+            activation_mb=hardware.estimate_dit_activation_mb(max_side, max_side),
+        )
+        size_mb = transformer_bytes / (1024 ** 2)
+        if placement != "resident":
+            notify(
+                f"[GPU] Transformer {weight_format} ({size_mb:.0f} Mo) trop volumineux pour "
+                f"rester en VRAM ({free_mb:.0f} Mo disponibles) ; streaming par blocs."
+            )
+            return False
+        transformer.to(cuda_dev)
+        self._transformer_placement_applied = "resident"
+        notify(f"[GPU] Transformer {weight_format} résident en VRAM ({size_mb:.0f} Mo).")
+        return True
 
     def _apply_transformer_weight_format(
         self,
@@ -1213,6 +1365,12 @@ class FiboTurboEngine:
                         blocks_per_group = 0
                     else:
                         self._transformer_placement_applied = "stream"
+                        if tuning is not None and tuning.transformer_placement == "resident":
+                            if self._place_dense_transformer_resident(
+                                transformer, tuning, settings, profile, legacy_spec,
+                                cuda_dev, notify,
+                            ):
+                                blocks_per_group = 0
                     _, ram_available_mb = query_system_ram_mb()
                     pin_budget_bytes = resolve_pinning_budget(
                         ram_available_mb, settings
@@ -1227,7 +1385,10 @@ class FiboTurboEngine:
                         pin_budget_bytes=pin_budget_bytes,
                     )
                     self._transformer_pin_mode_applied = pin_mode
-                    if not transformer_quantized:
+                    if (
+                        not transformer_quantized
+                        and self._transformer_placement_applied != "resident"
+                    ):
                         apply_group_offloading(
                             transformer,
                             onload_device=cuda_dev,
@@ -1331,6 +1492,7 @@ class FiboTurboEngine:
         token: str | None,
         local_only: bool,
         quantization_config=None,
+        components: dict | None = None,
     ):
         kwargs = {
             "local_files_only": local_only,
@@ -1341,6 +1503,8 @@ class FiboTurboEngine:
             kwargs["token"] = token
         if quantization_config is not None:
             kwargs["quantization_config"] = quantization_config
+        if components:
+            kwargs.update(components)
 
         try:
             return pipe_cls.from_pretrained(source_id, **kwargs)
@@ -1361,6 +1525,7 @@ class FiboTurboEngine:
         local_only: bool,
         notify,
         quantization_config=None,
+        components: dict | None = None,
     ):
         pipe_classes = self._resolve_pipeline_classes(source_id)
         last_err = None
@@ -1377,6 +1542,7 @@ class FiboTurboEngine:
                     token,
                     local_only,
                     quantization_config=quantization_config,
+                    components=components,
                 )
             except Exception as exc:
                 last_err = exc
@@ -1427,6 +1593,26 @@ class FiboTurboEngine:
         tuning = self._resolve_small_vram_tuning(
             cfg_settings, profile, total_vram, legacy_spec
         )
+        requested_variant = str(cfg_settings.get("model_variant") or "official")
+        variant, variant_reason = model_variants.resolve_effective_variant(
+            requested_variant,
+            profile=profile,
+            total_vram_mb=total_vram,
+            bnb_available=hardware.package_available("bitsandbytes"),
+            small_vram_active=tuning is not None,
+        )
+        if variant_reason:
+            notify(
+                f"[VARIANTE] {requested_variant} non utilisable ({variant_reason}) ; "
+                f"variante {variant} utilisée."
+            )
+        if variant != "official":
+            # Les poids pré-quantifiés NF4 ne peuvent être ni streamés par blocs ni convertis en FP8.
+            tuning = replace(
+                tuning,
+                transformer_weight_format="nf4",
+                transformer_placement="resident",
+            )
         if tuning is not None and tuning.transformer_weight_format == "nf4":
             default_side = hardware.resolve_max_edit_side(
                 cfg_settings, profile, legacy_spec=legacy_spec
@@ -1445,6 +1631,12 @@ class FiboTurboEngine:
             if resident_side is not None and user_side and resident_side != default_side:
                 resident_side = None
             if resident_side is None:
+                if variant != "official":
+                    notify(
+                        f"[VARIANTE] {variant} : transformer NF4 résident trop volumineux "
+                        f"({free_vram:.0f} Mo libres) ; repli sur la variante officielle."
+                    )
+                    variant = "official"
                 tuning = replace(
                     tuning,
                     transformer_weight_format="fp8_storage",
@@ -1487,6 +1679,8 @@ class FiboTurboEngine:
             legacy_spec.tier if legacy_spec is not None else None,
             tuning.to_dict() if tuning is not None else None,
             gpu_quant_mode,
+            requested_variant,
+            str(cfg_settings.get("transformer_nf4_cache", "auto")),
         )
 
         if self.sr_pipe is not None:
@@ -1518,7 +1712,7 @@ class FiboTurboEngine:
             )
         if tuning is not None:
             notify(
-                f"[OPTIMISATION 6/8 GO] poids={tuning.transformer_weight_format}, "
+                f"[OPTIMISATION PETITES CARTES {profile.upper()}] poids={tuning.transformer_weight_format}, "
                 f"placement={tuning.transformer_placement}, "
                 f"VLM={tuning.text_encoder_image_size}px."
             )
@@ -1529,16 +1723,57 @@ class FiboTurboEngine:
                 f"| BF16 {'compatible' if cuda_arch['bf16_supported'] else 'non compatible'}"
             )
 
-        local_ready = self.is_model_downloaded()
-        if local_ready:
-            notify(f"[CACHE OK] Modèle détecté sur disque ({MODELS_DIR}). Chargement local direct sans téléchargement.")
-        else:
-            self.download_model(hf_token=hf_token, progress_callback=notify)
+        model_dir = MODELS_DIR
+        if variant != "official":
+            model_dir = model_variants.variant_dir(MODELS_ROOT, variant)
+            if model_variants.is_variant_complete(model_dir, variant):
+                notify(f"[CACHE OK] Variante {variant} détectée sur disque ({model_dir}).")
+            else:
+                try:
+                    notify(
+                        f"[VARIANTE] Assemblage de {variant} dans {model_dir} "
+                        "(fichiers officiels locaux réutilisés par lien)..."
+                    )
+                    counts = model_variants.materialize_variant(
+                        variant,
+                        model_dir,
+                        official_dir=MODELS_DIR,
+                        token=self.resolve_token(hf_token),
+                        notify=notify,
+                    )
+                    notify(
+                        f"[VARIANTE] {variant} prête : {counts['lien']} lien(s), "
+                        f"{counts['copie']} copie(s), {counts['téléchargé']} téléchargement(s)."
+                    )
+                except Exception as exc:
+                    logger.warning("Assemblage de la variante %s impossible", variant, exc_info=True)
+                    notify(
+                        f"[VARIANTE] Assemblage de {variant} impossible ({exc}) ; "
+                        "repli sur la variante officielle."
+                    )
+                    variant = "official"
+                    model_dir = MODELS_DIR
+
+        if variant == "official":
             local_ready = self.is_model_downloaded()
+            if local_ready:
+                notify(f"[CACHE OK] Modèle détecté sur disque ({MODELS_DIR}). Chargement local direct sans téléchargement.")
+            else:
+                self.download_model(hf_token=hf_token, progress_callback=notify)
+                local_ready = self.is_model_downloaded()
+        else:
+            local_ready = True
 
         token = self.resolve_token(hf_token)
         quant_config = None
-        if tuning is not None and tuning.transformer_weight_format == "int8_wo":
+        components = None
+        nf4_cache_manifest = None
+        nf4_cache_dir = model_variants.nf4_cache_dir(MODELS_ROOT)
+        self._nf4_cache_state = "inactif"
+        if variant != "official":
+            # Les poids du dossier de la variante portent déjà leur quantization_config.
+            self._gpu_quantization_applied = "bnb_nf4"
+        elif tuning is not None and tuning.transformer_weight_format == "int8_wo":
             quant_config = build_torchao_quantization_config()
             self._gpu_quantization_applied = (
                 "int8_wo" if quant_config is not None else "none"
@@ -1550,10 +1785,45 @@ class FiboTurboEngine:
             self._gpu_quantization_applied = (
                 gpu_quant_mode if quant_config is not None else "none"
             )
+        if (
+            variant == "official"
+            and local_ready
+            and quant_config is not None
+            and gpu_quant_mode == "bnb_nf4"
+            and str(cfg_settings.get("transformer_nf4_cache", "auto")) != "off"
+        ):
+            nf4_cache_manifest = model_variants.nf4_cache_manifest(
+                MODELS_DIR,
+                bitsandbytes_version=model_variants.package_version("bitsandbytes"),
+                diffusers_version=str(getattr(diffusers, "__version__", "inconnue")),
+            )
+            transformer_cls = getattr(diffusers, "BriaFibo2Transformer2DModel", None)
+            if transformer_cls is not None and model_variants.is_nf4_cache_valid(
+                nf4_cache_dir, nf4_cache_manifest
+            ):
+                try:
+                    notify(f"[CACHE NF4] Chargement du transformer NF4 depuis {nf4_cache_dir}...")
+                    components = {
+                        "transformer": transformer_cls.from_pretrained(
+                            nf4_cache_dir, torch_dtype=dtype, local_files_only=True
+                        )
+                    }
+                    quant_config = None
+                    self._nf4_cache_state = "utilisé"
+                    # Libère le bloc de préchauffage de l'allocateur réservé par diffusers.
+                    self.flush_vram("après chargement du cache NF4")
+                except Exception as exc:
+                    logger.warning("Cache NF4 illisible", exc_info=True)
+                    notify(f"[CACHE NF4] Cache illisible ({exc}) ; il sera reconstruit.")
+                    shutil.rmtree(nf4_cache_dir, ignore_errors=True)
+                    components = None
+                    self.flush_vram("cache NF4 illisible")
+        if variant != "official":
+            components = self._load_prequantized_components(model_dir, variant, dtype, notify)
         if quant_config is not None:
             notify(f"[CHARGEMENT] Instanciation du pipeline diffusers ({dtype}, quant={gpu_quant_mode})...")
         else:
-            notify(f"[CHARGEMENT] Instanciation du pipeline diffusers ({dtype})...")
+            notify(f"[CHARGEMENT] Instanciation du pipeline diffusers ({dtype}, variante={variant})...")
 
         manager = None
         if cfg_settings.get("low_vram_enabled"):
@@ -1563,7 +1833,7 @@ class FiboTurboEngine:
                 total_vram_mb=total_vram,
                 free_vram_mb=free_vram,
                 bf16_supported=bool(cuda_arch.get("bf16_supported")),
-                checkpoint_dir=MODELS_DIR,
+                checkpoint_dir=model_dir,
                 offloader=apply_group_offloading,
                 cancel_check=self._check_cancelled,
                 log_callback=notify,
@@ -1572,12 +1842,24 @@ class FiboTurboEngine:
             ).prepare()
 
         self.pipe = self._load_pipeline_with_fallback(
-            source_id=MODELS_DIR if local_ready else MODEL_ID,
+            source_id=model_dir if local_ready else MODEL_ID,
             dtype=dtype,
             token=token,
             local_only=local_ready,
             notify=notify,
             quantization_config=quant_config,
+            components=components,
+        )
+        self._active_model_dir = model_dir
+        self._model_variant_applied = variant
+        self._finalize_prequantized_weights(
+            variant=variant,
+            from_cache=components is not None,
+            cache_dir=nf4_cache_dir,
+            cache_manifest=nf4_cache_manifest,
+            legacy_spec=legacy_spec,
+            dtype=dtype,
+            notify=notify,
         )
         self._active_legacy_spec = legacy_spec
         self._small_vram_tuning = tuning
@@ -1847,6 +2129,8 @@ class FiboTurboEngine:
         has_mask_pixels: bool,
         fallback_to_current: bool,
         auto_mask_selection: bool = False,
+        user_prompt: str | None = None,
+        color_fidelity: bool = True,
     ) -> tuple[Image.Image, list[str], dict]:
         return tiling_selective.run_global_then_hr_edit(
             self,
@@ -1867,6 +2151,8 @@ class FiboTurboEngine:
             has_mask_pixels=has_mask_pixels,
             fallback_to_current=fallback_to_current,
             auto_mask_selection=auto_mask_selection,
+            user_prompt=user_prompt,
+            color_fidelity=color_fidelity,
         )
 
     def _extract_output_image(self, out) -> Image.Image:
@@ -1894,13 +2180,17 @@ class FiboTurboEngine:
         return {"prompt", "image", "num_inference_steps", "guidance_scale", "width", "height", "generator"}
 
     def _get_local_fonts(self) -> list[str]:
-        fonts_dir = os.path.join(MODELS_DIR, "fonts")
         candidates = ("Aileron-Regular.otf", "DejaVuSans.ttf")
-        return [
-            os.path.join(fonts_dir, fname)
-            for fname in candidates
-            if os.path.exists(os.path.join(fonts_dir, fname))
-        ]
+        for base_dir in dict.fromkeys((getattr(self, "_active_model_dir", MODELS_DIR), MODELS_DIR)):
+            fonts_dir = os.path.join(base_dir, "fonts")
+            found = [
+                os.path.join(fonts_dir, fname)
+                for fname in candidates
+                if os.path.exists(os.path.join(fonts_dir, fname))
+            ]
+            if found:
+                return found
+        return []
 
     @staticmethod
     def _prompt_embeds_cache_key(
@@ -1910,8 +2200,11 @@ class FiboTurboEngine:
         height: int,
         reference_count: int,
         text_encoder_image_size: Any = None,
+        mask: Image.Image | None = None,
     ) -> tuple:
         img_hash = hashlib.sha256(input_image.tobytes()).hexdigest()
+        # Qwen3-VL voit la zone masquée : un autre masque donne d'autres embeddings.
+        mask_hash = hashlib.sha256(mask.tobytes()).hexdigest() if mask is not None else None
         return (
             prompt,
             int(width),
@@ -1921,7 +2214,43 @@ class FiboTurboEngine:
             input_image.size,
             input_image.mode,
             img_hash,
+            mask_hash,
         )
+
+    def _text_encoder_images_like_pipeline(self, kwargs: dict, prompt: str):
+        """Copies des images telles que `BriaFibo2Pipeline.__call__` les montre à Qwen3-VL.
+
+        Le pipeline recadre les images, y marque la zone masquée et les ramène à
+        `text_encoder_image_size` avant `encode_prompt` ; encoder l'image brute donnerait
+        d'autres embeddings (sortie différente, mesurée). Renvoie None si ce prétraitement
+        ne peut pas être reproduit à l'identique : le pipeline encode alors lui-même.
+        """
+        pipe = self.pipe
+        preprocess = getattr(getattr(pipe, "image_processor", None), "preprocess", None)
+        images = kwargs.get("image")
+        if not callable(preprocess) or images is None or "width" not in kwargs or "height" not in kwargs:
+            return None
+        parse_prompt = getattr(pipe, "_parse_prompt", None)
+        if callable(parse_prompt):
+            caption, _ = parse_prompt(prompt)
+            entries = caption.get("text_render") if isinstance(caption, dict) else None
+            if any(isinstance(entry, dict) and entry.get("text") for entry in entries or []):
+                # Images de texte rendues par le pipeline : non reproduites ici.
+                return None
+        try:
+            default_area = (int(pipe.default_sample_size) * int(pipe.vae_scale_factor)) ** 2
+            _, text_encoder_images = preprocess(
+                images if isinstance(images, list) else [images],
+                height=int(kwargs["height"]),
+                width=int(kwargs["width"]),
+                mask=kwargs.get("mask"),
+                area=default_area,
+                text_encoder_image_size=pipe.text_encoder_image_size,
+            )
+        except Exception as exc:
+            logger.debug("Prétraitement Qwen3-VL du pipeline non reproductible: %s", exc)
+            return None
+        return text_encoder_images
 
     def _try_apply_cached_prompt_embeds(
         self,
@@ -1954,6 +2283,7 @@ class FiboTurboEngine:
             text_encoder_image_size=getattr(
                 self.pipe, "text_encoder_image_size", None
             ),
+            mask=kwargs.get("mask"),
         )
         cached = self._prompt_embeds_cache.get(cache_key)
         if cached is not None:
@@ -1979,7 +2309,10 @@ class FiboTurboEngine:
             if "prompt" in encode_sig:
                 encode_kwargs["prompt"] = prompt
             if "image" in encode_sig:
-                encode_kwargs["image"] = [input_image] * max(1, int(reference_count))
+                text_encoder_images = self._text_encoder_images_like_pipeline(kwargs, prompt)
+                if text_encoder_images is None:
+                    return
+                encode_kwargs["image"] = text_encoder_images
             if "device" in encode_sig:
                 encode_kwargs["device"] = torch.device(self.device)
             if not encode_kwargs:
@@ -2341,6 +2674,51 @@ class FiboTurboEngine:
         )
         return image, mask, merged_settings, estimate
 
+    def _molmo_max_memory(self, model_id: str | None = None) -> dict | None:
+        """Budget `device_map="auto"` de Molmo borné par le plafond de l'allocateur Lampyre.
+
+        accelerate se base sur la VRAM libre du pilote ; sans borne, il place sur le GPU des
+        couches qui dépassent `set_per_process_memory_fraction` (FIBO NF4 résident) et l'OOM
+        survient au premier forward au lieu d'un déport propre sur CPU. Les modules déportés
+        repassent par le GPU à chaque forward : la plus grosse matrice (embeddings / lm_head)
+        doit donc rester disponible en plus du budget.
+        """
+        if self.device != "cuda" or not torch.cuda.is_available():
+            return None
+        try:
+            free_bytes, _ = hardware.cuda_mem_get_info(torch)
+            budget = float(free_bytes)
+            if self._vram_cap_mb is not None:
+                cap_free = self._vram_cap_mb * (1024 ** 2) - torch.cuda.memory_reserved(0)
+                budget = min(budget, cap_free)
+            budget -= self._molmo_runtime_headroom_bytes(model_id)
+            gpu_budget_mib = int(max(0.0, budget * 0.9) / (1024 ** 2))
+            _, ram_available_mb = query_system_ram_mb()
+            cpu_budget_mib = int(max(4096.0, ram_available_mb * 0.85))
+        except Exception as exc:
+            logger.debug("Budget mémoire Molmo indisponible: %s", exc)
+            return None
+        return {0: f"{gpu_budget_mib}MiB", "cpu": f"{cpu_budget_mib}MiB"}
+
+    @staticmethod
+    def _molmo_runtime_headroom_bytes(model_id: str | None) -> float:
+        """Matrice vocabulaire x dimension en FP32 (pire cas déporté) + 512 Mo d'activations."""
+        activations = 512.0 * (1024 ** 2)
+        if not model_id:
+            return activations + 2.5 * (1024 ** 3)
+        try:
+            from transformers import AutoConfig
+
+            config = AutoConfig.from_pretrained(model_id)
+            text_config = getattr(config, "text_config", config)
+            vocab = int(getattr(text_config, "vocab_size", 0) or 0)
+            hidden = int(getattr(text_config, "hidden_size", 0) or 0)
+            if vocab > 0 and hidden > 0:
+                return activations + float(vocab * hidden * 4)
+        except Exception as exc:
+            logger.debug("Configuration Molmo indisponible: %s", exc)
+        return activations + 2.5 * (1024 ** 3)
+
     def _load_molmo_encoder(self, encoder_choice: str):
         model_id = assistant.model_id(encoder_choice)
         if self.molmo_model is not None and self.molmo_model_id == model_id:
@@ -2353,6 +2731,8 @@ class FiboTurboEngine:
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+        # Fichiers de déport laissés par un modèle précédent ou un arrêt brutal.
+        self._clear_molmo_offload()
 
         try:
             from transformers import AutoModelForImageTextToText, AutoProcessor
@@ -2363,21 +2743,46 @@ class FiboTurboEngine:
             ) from exc
 
         token = self.resolve_token()
+        # transformers >= 5 intègre Molmo2 : le code distant du dépôt (processing_molmo2.py)
+        # n'est plus compatible (« Unexpected keyword argument image_use_col_tokens »).
+        native = hasattr(transformers_module(), "Molmo2ForConditionalGeneration")
+        molmo_dtype = torch.float32
+        if torch.cuda.is_available():
+            # Molmo2-8B déborde en FP16 (logits NaN → « !!!! ») : BF16 dès qu'il est supporté.
+            molmo_dtype = (
+                torch.bfloat16
+                if self._get_cuda_arch_info().get("bf16_supported")
+                else torch.float16
+            )
         kwargs = {
-            "trust_remote_code": True,
+            "trust_remote_code": not native,
             "device_map": "auto",
-            "dtype": torch.float16 if torch.cuda.is_available() else torch.float32,
+            "dtype": molmo_dtype,
         }
+        if native:
+            # Les noyaux du Hub (liger-kernels) exigent Triton, absent sous Windows.
+            kwargs["use_kernels"] = False
+        max_memory = self._molmo_max_memory(model_id)
+        if max_memory is not None:
+            kwargs["max_memory"] = max_memory
+            # Molmo2-8B (~17 Go en FP16) peut dépasser VRAM + RAM libres : accelerate exige
+            # alors un dossier de déport disque au lieu d'échouer.
+            kwargs["offload_folder"] = MOLMO_OFFLOAD_DIR
         if token:
             kwargs["token"] = token
 
-        self.emit_log(f"[AIDE PROMPT] Chargement de {model_id}...")
-        processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=True, token=token)
+        self.emit_log(
+            f"[AIDE PROMPT] Chargement de {model_id} "
+            f"({'implémentation transformers native' if native else 'code distant'})..."
+        )
+        processor = AutoProcessor.from_pretrained(
+            model_id, trust_remote_code=not native, token=token
+        )
         try:
             model = AutoModelForImageTextToText.from_pretrained(model_id, **kwargs)
         except TypeError:
             kwargs.pop("dtype", None)
-            kwargs["torch_dtype"] = torch.float16 if torch.cuda.is_available() else torch.float32
+            kwargs["torch_dtype"] = molmo_dtype
             model = AutoModelForImageTextToText.from_pretrained(model_id, **kwargs)
 
         model.eval()
@@ -2557,7 +2962,11 @@ class FiboTurboEngine:
                 self.emit_log(
                     f"[AIDE PROMPT] {resident_count} couche(s) Qwen3-VL résidentes en VRAM."
                 )
-            out = te(**inputs, use_cache=True)
+            prefill_kwargs = {"use_cache": True}
+            if "logits_to_keep" in te_params:
+                # Seul le dernier token sert : évite des logits (séquence × 152k) en VRAM.
+                prefill_kwargs["logits_to_keep"] = 1
+            out = te(**inputs, **prefill_kwargs)
             past = getattr(out, "past_key_values", None)
             next_tok = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
             for _ in range(max_new_tokens):
@@ -2819,7 +3228,10 @@ class FiboTurboEngine:
                 self.emit_log(
                     f"[AIDE PROMPT] {resident_count} couche(s) Qwen3-VL résidentes en VRAM."
                 )
-            out = te(**inputs, use_cache=True)
+            prefill_kwargs = {"use_cache": True}
+            if "logits_to_keep" in te_params:
+                prefill_kwargs["logits_to_keep"] = 1
+            out = te(**inputs, **prefill_kwargs)
             past = getattr(out, "past_key_values", None)
             next_tok = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
             for _ in range(assistant.bounded_token_count(max_new_tokens)):

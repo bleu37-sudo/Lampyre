@@ -867,7 +867,7 @@ def apply_sr_memory_optimizations(
         manager.attach(pipe).apply_load_strategy()
         return manager, manager.strategy
 
-    if profile == "high" and total_vram >= 23000:
+    if profile in ("high", "24gb") and total_vram >= 23000:
         try:
             notify("[SR GPU HIGH >=24Go] Placement direct sur CUDA...")
             pipe.to("cuda")
