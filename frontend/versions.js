@@ -125,6 +125,9 @@ function getActiveVersion() {
       showToast(`${tr("Version closed:", "Version fermée :")} ${removed.id === "v0" ? tr("Original", "Originale") : removed.label}`);
     }
 
+    // JPEG/WEBP : qualité élevée pour limiter la perte à l'export (le PNG reste sans perte).
+    const EXPORT_LOSSY_QUALITY = 0.97;
+
     function exportDataUrlAsFormat(source, fileStem) {
       const fmt = (document.getElementById("exportFormat").value || "png").toLowerCase();
       const ext = fmt === "jpeg" ? "jpg" : fmt;
@@ -145,20 +148,25 @@ function getActiveVersion() {
         return;
       }
 
-      const img = new Image();
-      img.onload = () => {
-        const c = document.createElement("canvas");
-        c.width = img.width;
-        c.height = img.height;
-        const ctx = c.getContext("2d");
-        if (fmt === "jpeg") {
-          ctx.fillStyle = "#ffffff";
-          ctx.fillRect(0, 0, c.width, c.height);
-        }
-        ctx.drawImage(img, 0, 0);
-        triggerDownload(c.toDataURL(mime, 0.94));
-      };
-      img.src = source;
+      loadImage(source)
+        .then((img) => {
+          const c = document.createElement("canvas");
+          c.width = img.naturalWidth || img.width;
+          c.height = img.naturalHeight || img.height;
+          const ctx = c.getContext("2d");
+          if (fmt === "jpeg") {
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(0, 0, c.width, c.height);
+          }
+          ctx.drawImage(img, 0, 0);
+          return canvasToBlob(c, mime, EXPORT_LOSSY_QUALITY);
+        })
+        .then((blob) => {
+          const url = URL.createObjectURL(blob);
+          triggerDownload(url);
+          setTimeout(() => URL.revokeObjectURL(url), 60000);
+        })
+        .catch((error) => showToast(error.message, "err"));
     }
 
     function downloadVersion(versionId) {

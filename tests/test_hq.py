@@ -646,7 +646,7 @@ class HQEditingTests(unittest.TestCase):
         self.engine._query_vram_mb = lambda: (0.0, 0.0)
         self.engine._get_pipe_call_params = lambda: {"prompt", "image", "mask_image"}
 
-    def test_standard_edit_removes_fibo_color_cast_but_keeps_recolor(self):
+    def test_standard_and_tiled_edits_remove_fibo_color_cast_but_keep_recolor(self):
         rng = np.random.default_rng(21)
         height, width = 600, 800
         y, x = np.indices((height, width))
@@ -667,24 +667,62 @@ class HQEditingTests(unittest.TestCase):
             return Image.fromarray(work.astype(np.uint8))
 
         self.engine._call_pipeline_adaptively = fake_pipeline
-        settings = {"edit_mode": "standard", "auto_unload_idle": False}
-        results = {}
-        for fidelity in (False, True):
-            results[fidelity] = np.asarray(self.engine.edit_image(
-                image=image, mask=mask, prompt="ajoute un carré rouge",
-                settings={**settings, "color_fidelity": fidelity},
-            ), dtype=np.float32)
+        modes = {
+            "standard": {"edit_mode": "standard"},
+            "tiles": {"edit_mode": "tiles", "hq_tile_side": 384, "hq_overlap_px": 64},
+        }
         original = np.asarray(image, dtype=np.float32)
         # Parties du masque que la retouche ne devait pas toucher.
         untouched = np.zeros((height, width), dtype=bool)
         untouched[220:380, 320:480] = True
         untouched[255:345, 355:445] = False
-        drift = {k: float(np.abs(v[untouched] - original[untouched]).mean()) for k, v in results.items()}
-        self.assertGreater(drift[False], 3.0)
-        self.assertLess(drift[True], 1.5)
-        red = results[True][280:320, 380:420].mean(axis=(0, 1))
-        self.assertGreater(red[0], 185)
-        self.assertLess(red[1], 60)
+        for mode, mode_settings in modes.items():
+            with self.subTest(mode=mode):
+                settings = {**mode_settings, "auto_unload_idle": False}
+                results = {}
+                for fidelity in (False, True):
+                    results[fidelity] = np.asarray(self.engine.edit_image(
+                        image=image, mask=mask, prompt="ajoute un carré rouge",
+                        settings={**settings, "color_fidelity": fidelity},
+                    ), dtype=np.float32)
+                drift = {k: float(np.abs(v[untouched] - original[untouched]).mean()) for k, v in results.items()}
+                self.assertGreater(drift[False], 3.0)
+                self.assertLess(drift[True], 1.5)
+                if mode == "standard":
+                    red = results[True][280:320, 380:420].mean(axis=(0, 1))
+                    self.assertGreater(red[0], 185)
+                    self.assertLess(red[1], 60)
+
+    def test_black_fibo_output_is_rejected_instead_of_pasted(self):
+        self.engine.pipe = lambda **kwargs: Image.new("RGB", kwargs["image"].size, 0)
+        self.engine._get_pipe_call_params = lambda: {"prompt", "image"}
+        image = Image.new("RGB", (64, 48), (120, 130, 140))
+        call = dict(
+            prompt="x", mask_l=Image.new("L", image.size, 255), steps=2,
+            guidance_scale=1.0, width=64, height=48, generator=None,
+        )
+        with self.assertRaisesRegex(RuntimeError, "image noire"):
+            self.engine._call_pipeline_adaptively(img_rgb=image, **call)
+        # Une entrée déjà noire peut légitimement rester noire.
+        self.engine._call_pipeline_adaptively(
+            img_rgb=Image.new("RGB", image.size, (5, 5, 5)), **call
+        )
+
+    def test_large_feather_has_no_step_at_interior_crop_border(self):
+        size = 2000
+        full = Image.new("RGB", (size, size), (120, 120, 120))
+        mask = Image.new("L", full.size, 0)
+        mask.paste(255, (800, 800, 1300, 1300))
+        boxes, _ = self.engine._compute_smart_crop_boxes(size, size, mask, True, 64, 96)
+        box = boxes[0]
+        self.assertGreater(box[0], 0)
+        patch = Image.new("RGB", (box[2] - box[0], box[3] - box[1]), (250, 250, 250))
+        out = np.asarray(
+            self.engine._paste_back_seamlessly(full, patch, box, mask.crop(box), 96)
+        ).astype(int)
+        row = out[1050, :800, 0]
+        self.assertLessEqual(int(np.abs(np.diff(row)).max()), 1)
+        self.assertEqual(int(row[box[0]]), 120)
 
     def test_tiled_edit_preserves_output_size_and_pixels_outside_mask(self):
         image = Image.new("RGB", (900, 700), (10, 20, 30))

@@ -5,6 +5,8 @@ from PIL import Image, ImageDraw, ImageFilter
 MASK_GRID_MAX_SIDE = 160
 MIN_CONTEXT_SIDE = 512
 SMART_CROP_AREA_RATIO = 0.55
+OVERLAY_IMAGE_WEIGHT = 0.45
+OVERLAY_HIGHLIGHT_WEIGHT = 0.55
 
 
 def find_mask_component_boxes(
@@ -167,8 +169,9 @@ def build_masked_overlay(
     highlight[..., 1] = 40
     highlight[..., 2] = 40
     blended = image_array.copy()
-    blended[selected] = (
-        0.45 * image_array[selected] + SMART_CROP_AREA_RATIO * highlight[selected]
+    blended[selected] = np.rint(
+        OVERLAY_IMAGE_WEIGHT * image_array[selected]
+        + OVERLAY_HIGHLIGHT_WEIGHT * highlight[selected]
     ).astype(np.uint8)
     output = Image.fromarray(blended, mode="RGB")
     mask_image = Image.fromarray(
@@ -180,6 +183,37 @@ def build_masked_overlay(
             bbox, outline=(255, 60, 60), width=2
         )
     return output
+
+
+def _taper_interior_crop_edges(
+    alpha: np.ndarray,
+    crop_box: tuple[int, int, int, int],
+    image_size: tuple[int, int],
+    ramp_px: int,
+) -> None:
+    """Annule l'alpha en continu sur les bords du crop internes à l'image.
+
+    Le flou gaussien du fondu n'est nul qu'au-delà de ~3σ alors que la marge
+    du crop n'en garantit que 2 : sans rampe, l'alpha résiduel serait coupé
+    net au bord du crop (rectangle visible avec un grand fondu).
+    """
+    x0, y0, x1, y1 = crop_box
+    height, width = alpha.shape
+    image_w, image_h = image_size
+    for axis, length, at_start, at_end in (
+        (1, width, x0 > 0, x1 < image_w),
+        (0, height, y0 > 0, y1 < image_h),
+    ):
+        if not (at_start or at_end):
+            continue
+        ramp = max(1, min(int(ramp_px), length // 4))
+        window = np.ones(length, dtype=np.float32)
+        edge = np.arange(ramp, dtype=np.float32) / float(ramp)
+        if at_start:
+            window[:ramp] = np.minimum(window[:ramp], edge)
+        if at_end:
+            window[-ramp:] = np.minimum(window[-ramp:], edge[::-1])
+        alpha *= window[None, :] if axis == 1 else window[:, None]
 
 
 def paste_back_seamlessly(
@@ -203,7 +237,11 @@ def paste_back_seamlessly(
     alpha = alpha.filter(ImageFilter.MaxFilter(3)).filter(
         ImageFilter.GaussianBlur(radius=max(1, int(feather_px)))
     )
-    alpha_array = np.asarray(alpha, dtype=np.float32)[..., None] / 255.0
+    alpha_array = np.asarray(alpha, dtype=np.float32) / 255.0
+    _taper_interior_crop_edges(
+        alpha_array, crop_box, full_image.size, max(1, int(feather_px))
+    )
+    alpha_array = alpha_array[..., None]
     merged = np.rint(
         np.asarray(patch, dtype=np.float32) * alpha_array
         + np.asarray(base, dtype=np.float32) * (1.0 - alpha_array)

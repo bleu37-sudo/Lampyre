@@ -14,6 +14,24 @@ from backend.low_vram.quantization import resolve_gpu_quantization_mode
 
 
 class SmallVRAMTuningTests(unittest.TestCase):
+    def test_cuda_dtype_follows_bf16_support_not_the_6gb_profile(self):
+        for capability, expected in (((8, 6), torch.bfloat16), ((7, 5), torch.float16)):
+            fake_torch = SimpleNamespace(
+                float32=torch.float32,
+                float16=torch.float16,
+                bfloat16=torch.bfloat16,
+                cuda=SimpleNamespace(
+                    get_device_capability=lambda _index, cc=capability: cc,
+                    is_bf16_supported=lambda cc=capability: cc[0] >= 8,
+                ),
+            )
+            with self.subTest(capability=capability), patch.object(
+                hardware, "simulated_compute_capability", return_value=None
+            ):
+                self.assertIs(
+                    hardware.select_cuda_dtype(fake_torch, "cuda", "6gb"), expected
+                )
+
     def test_config_normalizes_small_vram_settings(self):
         settings = normalize_settings(
             {

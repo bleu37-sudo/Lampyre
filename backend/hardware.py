@@ -1054,10 +1054,12 @@ def resolve_max_edit_side(
 
 
 def select_cuda_dtype(torch_module: Any, device: str, profile: str):
+    """BF16 sur Ampere et plus récent (SM ≥ 8), FP16 avant, quel que soit le
+    profil : FIBO est entraîné en BF16 et le FP16 n'apporte ni VRAM ni vitesse
+    sur ces architectures, seulement un risque de débordement (image noire)."""
+    del profile
     if device != "cuda":
         return torch_module.float32
-    if profile == "6gb":
-        return torch_module.float16
     try:
         major, _ = torch_module.cuda.get_device_capability(0)
         simulated_cc = simulated_compute_capability()

@@ -141,6 +141,7 @@ def tensor_to_pil(tensor: torch.Tensor) -> Image.Image:
         tensor.squeeze(0)
         .mul(255.0)
         .clamp(0.0, 255.0)
+        .round()
         .to(torch.uint8)
         .permute(1, 2, 0)
         .cpu()

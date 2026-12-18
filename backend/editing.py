@@ -18,6 +18,7 @@ from backend.config import DEFAULT_SETTINGS, resolve_edit_mode
 logger = logging.getLogger("LampyreEditing")
 VAE_TILING_THRESHOLD = 512
 MIN_HQ_FALLBACK_SIDE = 512
+OUTPUT_METADATA_KEYS = ("icc_profile", "exif", "dpi")
 
 
 def _with_color_fidelity(prompt: str) -> str:
@@ -37,7 +38,7 @@ def _with_color_fidelity(prompt: str) -> str:
     return f"{text}{separator}{PROMPT_FIDELITY_CLAUSE}"
 
 
-def _match_patch_color(
+def match_patch_color(
     engine,
     source_crop: Image.Image,
     edited_patch: Image.Image,
@@ -80,6 +81,18 @@ def _match_patch_color(
         f"zone non retouchée (correction {stats['strength_delta_e']:.1f} ΔE00)."
     )
     return Image.fromarray(np.rint(np.clip(corrected, 0, 255)).astype(np.uint8), mode="RGB")
+
+
+def _finalize_output(
+    engine, final_img: Image.Image, original_alpha, source: Image.Image
+) -> Image.Image:
+    """Réapplique l'alpha d'origine et les métadonnées (ICC, EXIF, DPI) quel
+    que soit le chemin de rendu (standard, tuiles ou VHR)."""
+    output = engine._restore_alpha(final_img, original_alpha)
+    for key in OUTPUT_METADATA_KEYS:
+        if key in source.info:
+            output.info[key] = source.info[key]
+    return output
 
 
 def build_effective_prompt(
@@ -328,9 +341,7 @@ def edit_image(
         engine.flush_vram("fin inférence VHR")
         if merged_settings.get("auto_unload_idle"):
             engine.unload_model()
-        output = engine._restore_alpha(final_img, original_alpha)
-        output.info = dict(image.info)
-        return output
+        return _finalize_output(engine, final_img, original_alpha, image)
 
     if edit_mode == "tiles":
         live_free_mb = plan["live_free_vram_mb"]
@@ -373,6 +384,7 @@ def edit_image(
                     overlap_px=hq["overlap_px"],
                     has_mask_pixels=has_mask_pixels,
                     feather_px=feather_px,
+                    color_fidelity=color_fidelity,
                 )
                 if final_img.size != (orig_w, orig_h):
                     raise RuntimeError(
@@ -397,7 +409,7 @@ def edit_image(
                 engine.flush_vram("fin inférence HQ")
                 if merged_settings.get("auto_unload_idle"):
                     engine.unload_model()
-                return engine._restore_alpha(final_img, original_alpha)
+                return _finalize_output(engine, final_img, original_alpha, image)
 
             except InterruptedError:
                 engine.last_hq_stats = {
@@ -579,7 +591,7 @@ def edit_image(
             raw_out = raw_out.crop((0, 0, native_w, native_h))
 
         if has_mask_pixels and color_fidelity:
-            raw_out = _match_patch_color(
+            raw_out = match_patch_color(
                 engine, work_img, raw_out, work_mask, region_label
             )
 
@@ -608,4 +620,4 @@ def edit_image(
     engine.flush_vram("fin inférence")
     if merged_settings.get("auto_unload_idle"):
         engine.unload_model()
-    return engine._restore_alpha(final_img, original_alpha)
+    return _finalize_output(engine, final_img, original_alpha, image)

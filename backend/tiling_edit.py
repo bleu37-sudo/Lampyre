@@ -6,6 +6,7 @@ import numpy as np
 import torch
 from PIL import Image
 
+from backend.editing import match_patch_color
 from backend.low_vram.tiling_adapter import apply_vae_tiling, decide_vae_tiling
 
 
@@ -24,6 +25,7 @@ def run_full_resolution_edit(
     overlap_px: int,
     has_mask_pixels: bool,
     feather_px: int,
+    color_fidelity: bool = False,
 ) -> tuple[Image.Image, list[str], dict]:
     del is_cropped
     final_img = full_rgb.copy()
@@ -182,6 +184,14 @@ def run_full_resolution_edit(
                         (gpu_w, gpu_h), Image.Resampling.LANCZOS
                     )
                 completed_patch = raw_out_rgb.crop((0, 0, native_w, native_h))
+                if has_mask_pixels and color_fidelity:
+                    completed_patch = match_patch_color(
+                        engine,
+                        work_img,
+                        completed_patch,
+                        work_mask,
+                        f"Tuile {processed_tiles + 1} @ ({tx0},{ty0})",
+                    )
                 patch_bytes = np.asarray(completed_patch, dtype=np.uint8).tobytes()
                 tile_records.append({
                     "local_box": local_box,
@@ -314,6 +324,15 @@ def run_full_resolution_edit(
     if processed_tiles == 0:
         raise ValueError("Aucune tuile active n'a pu être construite pour cette retouche.")
     engine._check_cancelled()
+    if engine.device == "cuda" and torch.cuda.is_available():
+        # Le pic n'est relevé que toutes les 4 tuiles dans la boucle : sans
+        # cette mesure finale, une retouche de 1 à 3 tuiles n'aurait aucun pic.
+        try:
+            peak_vram_mb = max(
+                peak_vram_mb, torch.cuda.max_memory_allocated() / (1024 ** 2)
+            )
+        except Exception as exc:
+            engine.emit_log(f"[HQ AVERTISSEMENT] Pic VRAM non mesurable : {exc}")
 
     stats = {
         "enabled": True,

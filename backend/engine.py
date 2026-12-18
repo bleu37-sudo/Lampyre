@@ -2102,12 +2102,12 @@ class FiboTurboEngine:
             raise InterruptedError("Rendu annulé par l'utilisateur.")
 
     def run_full_resolution_edit(
-        self, full_rgb: Image.Image, mask_full_l: Image.Image, crop_boxes: list[tuple[int, int, int, int]], is_cropped: bool, prompt: str, steps: int, guidance_scale: float, seed: int | None, reference_count: int, tile_side: int, overlap_px: int, has_mask_pixels: bool, feather_px: int
+        self, full_rgb: Image.Image, mask_full_l: Image.Image, crop_boxes: list[tuple[int, int, int, int]], is_cropped: bool, prompt: str, steps: int, guidance_scale: float, seed: int | None, reference_count: int, tile_side: int, overlap_px: int, has_mask_pixels: bool, feather_px: int, color_fidelity: bool = False
     ) -> tuple[Image.Image, list[str], dict]:
         return tiling_edit.run_full_resolution_edit(
             self, full_rgb, mask_full_l, crop_boxes, is_cropped, prompt, steps,
             guidance_scale, seed, reference_count, tile_side, overlap_px,
-            has_mask_pixels, feather_px,
+            has_mask_pixels, feather_px, color_fidelity=color_fidelity,
         )
 
     def run_global_then_hr_edit(
@@ -2526,7 +2526,26 @@ class FiboTurboEngine:
                 )
             )
 
-        return self._extract_output_image(out)
+        result = self._extract_output_image(out)
+        self._reject_degenerate_output(img_rgb, result)
+        return result
+
+    @staticmethod
+    def _reject_degenerate_output(source: Image.Image, result: Image.Image) -> None:
+        """Refuse une sortie entièrement noire pour une entrée qui ne l'est pas.
+
+        Un débordement FP16 (cartes sans BF16) donne des NaN que le VAE décode
+        en noir : coller ce patch abîmerait la photo sans aucun message.
+        """
+        if result.convert("L").getextrema()[1] > 2:
+            return
+        if source.convert("L").getextrema()[1] <= 16:
+            return
+        raise RuntimeError(
+            "Sortie FIBO invalide (image noire : débordement numérique probable "
+            "en FP16). La photo n'a pas été modifiée ; réessayez avec une autre "
+            "graine ou une taille de retouche plus petite."
+        )
 
     @serialized_operation
     def edit_image(
