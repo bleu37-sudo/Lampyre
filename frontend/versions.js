@@ -69,7 +69,6 @@ function getActiveVersion() {
     }
 
     async function selectVersion(versionId) {
-      if (isProcessing && document.getElementById("vhrMaskChoices").hidden) return;
       const ver = versions.find((v) => v.id === versionId);
       if (!ver) return;
 
@@ -90,8 +89,9 @@ function getActiveVersion() {
         imgCtx.clearRect(0, 0, imgCanvas.width, imgCanvas.height);
         imgCtx.drawImage(img, 0, 0, imgCanvas.width, imgCanvas.height);
         maskCtx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
-        await pushHistory();
+        if (!isProcessing) await pushHistory();
         renderVersionsPanel();
+        redrawTileProgress();
         if (compareActive) refreshCompareSource();
         updateActionButtons();
         showToast(`${tr("Displayed version:", "Version affichée :")} ${ver.id === "v0" ? tr("Original", "Originale") : ver.label}`);

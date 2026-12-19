@@ -11,6 +11,7 @@
     let tileProgressStageLabel = "";
     let tileProgressMode = "";
     let tileProgressGlobalVersionId = "";
+    let tileProgressSourceVersionId = "";
 
     function createTileProgressId() {
       if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") {
@@ -52,6 +53,7 @@
       tileProgressStageLabel = "";
       tileProgressMode = "";
       tileProgressGlobalVersionId = "";
+      tileProgressSourceVersionId = "";
       document.getElementById("vhrMaskChoices").hidden = true;
       document.getElementById("processingOverlay").classList.remove("mask-choice-active");
       if (progressCtx) {
@@ -104,6 +106,10 @@
     }
 
     function redrawTileProgress() {
+      if (tileProgressSourceVersionId && activeVersionId !== tileProgressSourceVersionId) {
+        progressCanvas.classList.remove("active");
+        return;
+      }
       if (
         (!tileProgressTiles.length && !tileProgressStageImage && !tileProgressStageBox)
         || !imgCanvas.width
@@ -317,9 +323,10 @@
       }
     }
 
-    function startTileProgressPolling(progressId) {
+    function startTileProgressPolling(progressId, sourceVersionId = activeVersionId) {
       clearTileProgress();
       tileProgressId = progressId;
+      tileProgressSourceVersionId = sourceVersionId || "";
       tileProgressAfter = 0;
       void pollTileProgress(progressId);
       tileProgressTimer = setInterval(() => {
@@ -649,6 +656,7 @@
       setProcessingState(true, "Estimation de la résolution...");
       let imageBlob;
       let maskBlob;
+      const renderSourceVersionId = activeVersionId;
 
       try {
         [imageBlob, maskBlob] = await Promise.all([
@@ -699,7 +707,7 @@
             progress_id: createTileProgressId(),
           };
 
-          startTileProgressPolling(payload.progress_id);
+          startTileProgressPolling(payload.progress_id, renderSourceVersionId);
           const data = await sendImageApi("/api/edit", imageBlob, maskBlob, payload);
 
           if (data && !(data instanceof Blob) && data.telemetry) renderTelemetry(data.telemetry);

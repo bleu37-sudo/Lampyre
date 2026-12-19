@@ -273,7 +273,10 @@ class FrontendContractTests(unittest.TestCase):
     def test_tiled_progress_is_drawn_on_zoomable_image_canvas(self):
         self.assertIn('id="progressCanvas"', self.html)
         self.assertIn('id="procTileProgress"', self.html)
-        self.assertIn("startTileProgressPolling(payload.progress_id)", self.script)
+        self.assertIn(
+            "startTileProgressPolling(payload.progress_id, renderSourceVersionId)",
+            self.script
+        )
         self.assertIn("data.vhr_global_b64", self.script)
         self.assertIn("vhr_global_size", self.script)
         self.assertIn("history_size", self.script)
@@ -291,6 +294,21 @@ class FrontendContractTests(unittest.TestCase):
         self.assertIn("VHR 1/4", self.script)
         self.assertIn("tileProgressStageImage", self.script)
         self.assertIn("VHR 4/4", self.script)
+
+    def test_versions_can_be_browsed_while_render_tiles_follow_the_source(self):
+        versions_start = self.script.index("async function selectVersion(")
+        versions_end = self.script.index("function deleteVersion(", versions_start)
+        selection_flow = self.script[versions_start:versions_end]
+        self.assertNotIn("if (isProcessing", selection_flow)
+        self.assertIn("if (!isProcessing) await pushHistory();", selection_flow)
+        self.assertIn("redrawTileProgress();", selection_flow)
+
+        progress_start = self.script.index("function redrawTileProgress()")
+        progress_end = self.script.index("async function applyTileProgressEvent(", progress_start)
+        redraw_flow = self.script[progress_start:progress_end]
+        self.assertIn("tileProgressSourceVersionId", redraw_flow)
+        self.assertIn("activeVersionId !== tileProgressSourceVersionId", redraw_flow)
+        self.assertIn('progressCanvas.classList.remove("active")', redraw_flow)
 
     def test_rectangle_mask_selection_tool_is_exposed_and_draws_a_rectangle(self):
         self.assertIn('id="rectangleBtn"', self.html)
