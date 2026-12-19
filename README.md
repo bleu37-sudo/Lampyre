@@ -145,7 +145,9 @@ lissage (« lisse la peau ») désactive la restitution du détail.
 Près de sujets nets, une **passe locale** retouche de
 nouveau la zone sur l'original recadré, à résolution quasi native, et n'est
 conservée que si l'objet retiré ne réapparaît pas ; le bord net des sujets
-voisins non modifiés est préservé. En cas de
+voisins non modifiés est préservé. Une grande zone (chevelure, vêtement) est
+retouchée ainsi en tuiles natives : chaque tuile garde la teinte de la passe
+globale et n'apporte que le détail fin (mèches, tissage), sans raccord. En cas de
 mémoire GPU insuffisante pour toutes les tailles de tuile, le repli conserve la
 passe globale sans relancer la retouche. Le mode est sélectionnable dans **Réglages & VRAM > Mode
 d'édition grande image** ou activable automatiquement au seuil de 16 MP.

@@ -2561,6 +2561,52 @@ class HQEditingTests(unittest.TestCase):
                 passes[0]["status"], "rejected" if reappear else "applied"
             )
 
+    def test_local_pass_tiles_large_sharp_recolor_at_native_resolution(self):
+        from backend.change_mask import gaussian_blur_array
+
+        y, x = np.indices((1400, 2100))
+        checker = ((x // 4) + (y // 4)) % 2
+        base = np.stack((np.where(checker, 190, 120),) * 3, axis=-1).astype(np.uint8)
+        region = (slice(150, 1250), slice(200, 1900))
+        base[region] = np.where(checker[region][..., None], (80, 40, 20), (40, 20, 10))
+        image = Image.fromarray(base, "RGB")
+        calls = []
+
+        def fake_pipeline(**kwargs):
+            calls.append(kwargs)
+            output = np.asarray(kwargs["img_rgb"]).astype(np.int16)
+            brown = output[..., 0] < 100
+            output[brown] += 150
+            return Image.fromarray(output.clip(0, 255).astype(np.uint8), "RGB")
+
+        self.engine._call_pipeline_adaptively = fake_pipeline
+        result = self.engine.edit_image(
+            image=image,
+            mask=Image.new("L", image.size, 0),
+            prompt="make it blond",
+            seed=3,
+            settings={
+                "edit_mode": "global_then_hr_tiles",
+                "hr_global_max_side": 512,
+                "hq_tile_side": 512,
+                "auto_unload_idle": False,
+            },
+        )
+        passes = self.engine.last_hq_stats["change_mask"]["local_passes"]
+        self.assertEqual(passes[0]["status"], "applied")
+        self.assertGreater(passes[0]["applied_tiles"], 1)
+        local_calls = [
+            call for call in calls[1:]
+            if call["prompt"].startswith("make it blond")
+        ]
+        self.assertGreater(len(local_calls), 1)
+        self.assertTrue(all(max(c["width"], c["height"]) <= 512 for c in local_calls))
+        # Le damier de 4 px, perdu par la passe globale (÷4), est restitué.
+        inner = np.asarray(result.convert("RGB"), dtype=np.float32)[400:1000, 500:1600, 0]
+        high = inner - gaussian_blur_array(inner, 3.0)
+        self.assertGreater(float(high.std()), 10.0)
+        self.assertGreater(float(inner.mean()), 160.0)
+
     def test_merge_never_softens_an_already_sharp_tile_input(self):
         # Anneau net (contenu nouveau) dans l'ancre ; la sortie FIBO est plus
         # douce et son détail est plafonné au niveau de la peau voisine.
