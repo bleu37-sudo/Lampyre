@@ -13,6 +13,10 @@
     let mode = "brush";
     let drawing = false;
     let modelReady = false;
+    let modelLoading = true;
+    let modelsRestoring = false;
+    let editQueuedForEngine = false;
+    let editQueuedAt = 0;
     let imageLoaded = false;
     let isProcessing = false;
     let serverProcessing = false;
@@ -158,7 +162,7 @@
         && !expanded
       ) {
         e.preventDefault();
-        if (!isProcessing && modelReady && imageLoaded) runEdit();
+        if (!isProcessing && (modelReady || modelLoading) && imageLoaded) runEdit();
       }
     });
 
@@ -532,6 +536,7 @@
     }
 
     async function pollStatus() {
+      const statusRequestedAt = Date.now();
       try {
         const data = await api("/api/status?t=" + Date.now(), { cache: "no-store" });
         configureSessionFromStatus(data);
@@ -580,16 +585,28 @@
           setProcessingState(false);
         }
 
+        modelsRestoring = Boolean(data.models_restoring);
         if (data.state === "ready") {
           modelReady = true;
+          modelLoading = false;
           const splash = document.getElementById("splashScreen");
           if (splash) {
             splash.classList.remove("compact");
             splash.style.display = "none";
           }
-          if (!isProcessing) updateActionButtons();
+          updateActionButtons();
+          if (!modelsRestoring && !data.processing) {
+            resumeQueuedEditWhenEngineReady(statusRequestedAt);
+          }
         } else if (data.state === "needs_auth") {
           modelReady = false;
+          modelLoading = false;
+          if (editQueuedForEngine) cancelQueuedEdit(
+            tr(
+              "The queued edit was cancelled because authentication is required.",
+              "La retouche en attente a été annulée car une authentification est requise."
+            )
+          );
           const splash = document.getElementById("splashScreen");
           splash.classList.remove("compact");
           splash.style.display = "flex";
@@ -598,6 +615,13 @@
           document.getElementById("authCard").style.display = "block";
         } else if (data.state === "error") {
           modelReady = false;
+          modelLoading = false;
+          if (editQueuedForEngine) cancelQueuedEdit(
+            tr(
+              "The queued edit was cancelled because the engine could not be restored.",
+              "La retouche en attente a été annulée car le moteur n'a pas pu être restauré."
+            )
+          );
           const splash = document.getElementById("splashScreen");
           splash.classList.remove("compact");
           splash.style.display = "flex";
@@ -606,12 +630,14 @@
           document.getElementById("authCard").style.display = "none";
         } else {
           modelReady = false;
+          modelLoading = true;
           const splash = document.getElementById("splashScreen");
           splash.classList.add("compact");
           splash.style.display = "flex";
           document.getElementById("splashSpinner").style.display = "block";
           document.getElementById("splashTitle").textContent = tr("Preparing Lampyre...", "Préparation de Lampyre...");
           document.getElementById("authCard").style.display = "none";
+          if (!isProcessing) updateActionButtons();
         }
       } catch (err) {
         const logBox = document.getElementById("splashLogs");
@@ -659,8 +685,10 @@
     }
 
     function updateActionButtons() {
-      const gpuWorkLocked = isProcessing || updateBlocksGpuWork();
-      document.getElementById("applyBtn").disabled = gpuWorkLocked || !(modelReady && imageLoaded);
+      const gpuWorkLocked = isProcessing || modelsRestoring || updateBlocksGpuWork();
+      document.getElementById("applyBtn").disabled =
+        isProcessing || editQueuedForEngine || updateBlocksGpuWork()
+        || !(imageLoaded && (modelReady || modelLoading));
       updateRenderCountControls();
       document.getElementById("promptHelperBtn").disabled = gpuWorkLocked || !modelReady;
       document.getElementById("clearMaskBtn").disabled = isProcessing || !imageLoaded;

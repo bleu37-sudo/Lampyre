@@ -109,6 +109,28 @@ class FrontendContractTests(unittest.TestCase):
         self.assertNotIn("next safe engine checkpoint", self.script)
         self.assertNotIn("prochain point sûr", self.script)
 
+    def test_apply_queues_while_models_are_restoring(self):
+        self.assertIn("function queueEditUntilEngineAvailable()", self.script)
+        self.assertIn("function resumeQueuedEditWhenEngineReady(", self.script)
+        self.assertIn("editQueuedForEngine = true;", self.script)
+        self.assertIn("if (modelLoading || modelsRestoring) {", self.script)
+        queue_flow = self.script[
+            self.script.index("function queueEditUntilEngineAvailable()"):
+            self.script.index("function resetQueuedEditUi()", self.script.index("function queueEditUntilEngineAvailable()"))
+        ]
+        self.assertNotIn("setProcessingState(true", queue_flow)
+        self.assertIn('!(imageLoaded && (modelReady || modelLoading))', self.script)
+        apply_buttons = self.script[
+            self.script.index("function updateActionButtons()"):
+            self.script.index("document.getElementById(\"fileInput\")", self.script.index("function updateActionButtons()"))
+        ]
+        apply_disable = apply_buttons[
+            apply_buttons.index('document.getElementById("applyBtn").disabled'):
+            apply_buttons.index('updateRenderCountControls()', apply_buttons.index('document.getElementById("applyBtn").disabled'))
+        ]
+        self.assertNotIn("modelsRestoring", apply_disable)
+        self.assertIn("data.models_restoring", self.script)
+
     def test_render_indicator_is_translucent_and_movable(self):
         self.assertIn('id="processingOverlayDragHandle"', self.html)
         self.assertIn("background: rgba(24, 26, 32, 0.74);", self.styles)

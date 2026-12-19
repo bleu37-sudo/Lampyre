@@ -511,14 +511,82 @@
       );
     }
 
+    function queueEditUntilEngineAvailable() {
+      if (editQueuedForEngine) return;
+      editQueuedForEngine = true;
+      editQueuedAt = Date.now();
+      const applyBtn = document.getElementById("applyBtn");
+      applyBtn.textContent = tr("Queued...", "En attente...");
+      const cancelBtn = document.getElementById("cancelHQBtn");
+      cancelBtn.disabled = false;
+      cancelBtn.textContent = tr("Cancel wait", "Annuler l'attente");
+      cancelBtn.style.display = "inline-flex";
+      document.getElementById("processingOverlay").classList.add("active");
+      document.getElementById("procTitle").textContent = tr(
+        "Edit queued while the engine becomes available...",
+        "Retouche mise en attente pendant la mise à disposition du moteur..."
+      );
+      updateActionButtons();
+      showToast(
+        tr(
+          "Edit queued. It will start automatically when the engine is available.",
+          "Retouche mise en attente. Elle démarrera automatiquement dès que le moteur sera disponible."
+        ),
+        "info"
+      );
+    }
+
+    function resetQueuedEditUi() {
+      document.getElementById("applyBtn").textContent = tr("Apply", "Appliquer");
+      const cancelBtn = document.getElementById("cancelHQBtn");
+      cancelBtn.disabled = false;
+      cancelBtn.textContent = language === "en"
+        ? "Request cancellation"
+        : "Demander l'annulation";
+      cancelBtn.style.display = "none";
+      document.getElementById("processingOverlay").classList.remove("active");
+    }
+
+    function cancelQueuedEdit(message = "") {
+      if (!editQueuedForEngine) return;
+      editQueuedForEngine = false;
+      editQueuedAt = 0;
+      resetQueuedEditUi();
+      showToast(
+        message || tr(
+          "The queued edit was cancelled.",
+          "La retouche en attente a été annulée."
+        ),
+        "info"
+      );
+      updateActionButtons();
+    }
+
+    function resumeQueuedEditWhenEngineReady(statusRequestedAt = 0) {
+      if (
+        !editQueuedForEngine ||
+        modelsRestoring ||
+        !modelReady ||
+        statusRequestedAt < editQueuedAt
+      ) return;
+      editQueuedForEngine = false;
+      editQueuedAt = 0;
+      resetQueuedEditUi();
+      runEdit();
+    }
+
     async function runEdit() {
       if (
-        !modelReady ||
+        (!modelReady && !modelLoading) ||
         !imageLoaded ||
         isProcessing ||
         updateBlocksGpuWork() ||
         resolutionCheckPending
       ) return;
+      if (modelLoading || modelsRestoring) {
+        queueEditUntilEngineAvailable();
+        return;
+      }
       resolutionCheckPending = true;
       let promptText = document.getElementById("promptInput").value.trim();
       const s = readSettingsFromForm();
@@ -688,6 +756,9 @@
           } finally {
             URL.revokeObjectURL(resultUrl);
           }
+          if (data && !(data instanceof Blob) && data.models_restoring) {
+            modelsRestoring = true;
+          }
 
           const newId = `v${nextVersionNum}`;
           const newLabel = `Version ${nextVersionNum}`;
@@ -745,10 +816,15 @@
         serverProcessing = false;
         editCancellationRequested = false;
         setProcessingState(false);
+        updateActionButtons();
       }
     }
 
     async function cancelHQEdit() {
+      if (editQueuedForEngine) {
+        cancelQueuedEdit();
+        return;
+      }
       const btn = document.getElementById("cancelHQBtn");
       btn.disabled = true;
       btn.textContent = tr("Cancellation requested...", "Annulation demandée...");
@@ -905,6 +981,9 @@
         await pushHistory();
         renderVersionsPanel();
 
+        if (data && !(data instanceof Blob) && data.models_restoring) {
+          modelsRestoring = true;
+        }
         showToast(
           tr(
             `Image upscaled ×${factor} (${outWidth} × ${outHeight} px).`,

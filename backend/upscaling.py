@@ -947,6 +947,7 @@ def upscale_image(
     scale_factor: int = 2,
     settings: dict[str, Any] | None = None,
     progress_callback=None,
+    defer_model_restore: bool = False,
 ) -> Image.Image:
     t0 = time.perf_counter()
     try:
@@ -1102,7 +1103,7 @@ def upscale_image(
                 f"[SR ERREUR] Échec du déchargement de Kandinsky ImageSR : {exc}"
             )
 
-        if fibo_was_loaded:
+        if fibo_was_loaded and (primary_error is not None or not defer_model_restore):
             try:
                 engine.emit_log(
                     "[SR VRAM] Restauration de FIBO 2.0 après l'agrandissement..."
@@ -1115,7 +1116,11 @@ def upscale_image(
                 cleanup_errors.append(exc)
                 engine.emit_log(f"[SR ERREUR] Échec de la restauration de FIBO 2.0 : {exc}")
 
-        if molmo_was_loaded and molmo_model_id:
+        if (
+            molmo_was_loaded
+            and molmo_model_id
+            and (primary_error is not None or not defer_model_restore)
+        ):
             try:
                 molmo_choice = (
                     "molmo2-8b" if molmo_model_id.endswith("Molmo2-8B") else "molmo2-4b"

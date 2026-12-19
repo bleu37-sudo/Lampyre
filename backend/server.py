@@ -99,6 +99,7 @@ updater = Updater(BUNDLE_DIR)
 status_state = {
     "state": "loading",
     "processing": False,
+    "models_restoring": False,
     "message": "Serveur connecté. Vérification du cache local et de l'authentification...",
     "gpu": engine.gpu_name,
     "cuda_available": engine.device == "cuda",
@@ -1167,10 +1168,14 @@ def _upscale_decoded_image(
         **normalize_settings(cfg.get("settings") or {}),
         **normalize_settings(settings or {}),
     }
+    fibo_was_loaded = engine.pipe is not None
+    molmo_model_id = getattr(engine, "molmo_model_id", None)
+    molmo_was_loaded = getattr(engine, "molmo_model", None) is not None
     output_img = engine.upscale_image(
         image=image,
         scale_factor=scale_factor,
         settings=merged_settings,
+        defer_model_restore=True,
     )
     _set_status(state="ready")
     buffer = io.BytesIO()
@@ -1185,13 +1190,92 @@ def _upscale_decoded_image(
         + base64.b64encode(buffer.getvalue()).decode("utf-8")
     )
     push_log("[API /upscale] Réponse renvoyée au navigateur.")
-    return {
+    response = {
         "result_b64": result_b64,
         "width": output_img.size[0],
         "height": output_img.size[1],
         "scale_factor": int(scale_factor),
         "telemetry": engine.get_vram_and_model_info(settings=merged_settings),
     }
+    restore_fibo = fibo_was_loaded and engine.pipe is None
+    restore_molmo = (
+        molmo_was_loaded
+        and bool(molmo_model_id)
+        and getattr(engine, "molmo_model", None) is None
+    )
+    if restore_fibo or restore_molmo:
+        response["models_restoring"] = True
+        response["_model_restoration"] = {
+            "fibo": restore_fibo,
+            "molmo_model_id": molmo_model_id if restore_molmo else None,
+            "settings": merged_settings,
+        }
+    return response
+
+
+def _restore_models_after_upscale(restoration: dict):
+    try:
+        with _worker_lock:
+            _set_status(
+                models_restoring=True,
+                message="Image agrandie prête ; rechargement des modèles en arrière-plan...",
+            )
+            if restoration.get("fibo"):
+                engine.emit_log(
+                    "[SR VRAM] Restauration de FIBO 2.0 en arrière-plan après l'agrandissement..."
+                )
+                engine.load_model(
+                    settings=restoration["settings"],
+                    progress_callback=_update_status,
+                )
+
+            molmo_model_id = restoration.get("molmo_model_id")
+            if molmo_model_id:
+                molmo_choice = (
+                    "molmo2-8b" if molmo_model_id.endswith("Molmo2-8B") else "molmo2-4b"
+                )
+                engine.emit_log(
+                    f"[SR VRAM] Restauration de {molmo_model_id} en arrière-plan..."
+                )
+                engine._load_molmo_encoder(molmo_choice)
+
+            _set_status(
+                state="ready",
+                models_restoring=False,
+                message=f"Prêt — {engine.gpu_name}",
+            )
+            push_log("[SR VRAM] Modèles restaurés en arrière-plan.")
+    except BaseException as exc:
+        _report_failure("API /upscale RESTAURATION", exc)
+        _set_status(
+            state="error",
+            models_restoring=False,
+            message=f"Erreur de restauration des modèles : {exc}",
+        )
+    finally:
+        _set_status(processing=False, models_restoring=False)
+        _inference_lock.release()
+
+
+def _start_model_restoration(restoration: dict | None) -> bool:
+    if not restoration:
+        return False
+    try:
+        _set_status(
+            models_restoring=True,
+            message="Image agrandie prête ; rechargement des modèles en arrière-plan...",
+        )
+        worker = threading.Thread(
+            target=_restore_models_after_upscale,
+            args=(restoration,),
+            name="lampyre-upscale-restore",
+            daemon=True,
+        )
+        worker.start()
+        return True
+    except Exception:
+        _set_status(models_restoring=False)
+        raise
 
 
 @app.post("/api/upscale")
@@ -1202,10 +1286,15 @@ def upscale_image_endpoint(req: UpscaleRequest):
             detail="Un traitement GPU est déjà en cours. Veuillez patienter.",
         )
     _set_status(processing=True)
+    release_inference_lock = True
     try:
         push_log(f"[API /upscale] Demande d'agrandissement ×{req.scale_factor}...")
         image = _decode_image_data(req.image_b64, "Image")
-        return _upscale_decoded_image(image, req.scale_factor, req.settings)
+        response = _upscale_decoded_image(image, req.scale_factor, req.settings)
+        restoration = response.pop("_model_restoration", None)
+        if _start_model_restoration(restoration):
+            release_inference_lock = False
+        return response
     except HTTPException:
         raise
     except InterruptedError as cancel_exc:
@@ -1220,7 +1309,8 @@ def upscale_image_endpoint(req: UpscaleRequest):
         raise HTTPException(status_code=500, detail=err_text)
     finally:
         _set_status(processing=False)
-        _inference_lock.release()
+        if release_inference_lock:
+            _inference_lock.release()
 
 
 @app.post("/api/upscale-multipart")
@@ -1235,6 +1325,7 @@ async def upscale_image_multipart_endpoint(
             detail="Un traitement GPU est déjà en cours. Veuillez patienter.",
         )
     _set_status(processing=True)
+    release_inference_lock = True
     try:
         decoded_image = await _read_upload(image, "Image")
         try:
@@ -1246,12 +1337,16 @@ async def upscale_image_multipart_endpoint(
             ) from exc
         parsed_settings = _parse_form_json(settings)
         push_log(f"[API /upscale-multipart] Demande d'agrandissement ×{parsed_factor}...")
-        return await run_in_threadpool(
+        response = await run_in_threadpool(
             _upscale_decoded_image,
             decoded_image,
             parsed_factor,
             parsed_settings,
         )
+        restoration = response.pop("_model_restoration", None)
+        if _start_model_restoration(restoration):
+            release_inference_lock = False
+        return response
     except HTTPException:
         raise
     except InterruptedError as cancel_exc:
@@ -1264,7 +1359,8 @@ async def upscale_image_multipart_endpoint(
         raise HTTPException(status_code=500, detail=err_text)
     finally:
         _set_status(processing=False)
-        _inference_lock.release()
+        if release_inference_lock:
+            _inference_lock.release()
 
 
 @app.post("/api/describe-region")

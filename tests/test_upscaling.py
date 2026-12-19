@@ -333,6 +333,45 @@ class UpscalingTests(unittest.TestCase):
         self.assertEqual(calls[2][0], "load-fibo")
         self.assertEqual(calls[2][1]["settings"]["auto_unload_idle"], False)
 
+    def test_upscale_image_can_defer_model_restore_after_success(self):
+        calls = []
+
+        def fake_sr_pipe(rgb_img, upscale_factor, **_kwargs):
+            w, h = rgb_img.size
+            return SimpleNamespace(
+                images=[Image.new("RGB", (w * upscale_factor, h * upscale_factor))]
+            )
+
+        engine = SimpleNamespace(
+            pipe=object(),
+            sr_pipe=fake_sr_pipe,
+            sr_low_vram_manager=None,
+            device="cpu",
+            last_inference_ms=None,
+            last_edit_region=None,
+            last_peak_vram_mb=None,
+            emit_log=MagicMock(),
+            _check_cancelled=MagicMock(),
+            molmo_model=object(),
+            molmo_model_id="allenai/Molmo2-4B",
+            unload_model=lambda: calls.append("unload-fibo"),
+            unload_sr_model=lambda: calls.append("unload-sr"),
+            load_sr_model=MagicMock(),
+            load_model=lambda **_kwargs: calls.append("load-fibo"),
+            _load_molmo_encoder=lambda choice: calls.append(("load-molmo", choice)),
+            flush_vram=MagicMock(),
+        )
+
+        out = upscaling.upscale_image(
+            engine,
+            Image.new("RGB", (12, 10)),
+            scale_factor=2,
+            defer_model_restore=True,
+        )
+
+        self.assertEqual(out.size, (24, 20))
+        self.assertEqual(calls, ["unload-fibo", "unload-sr"])
+
     def test_upscale_restores_fibo_even_when_image_sr_fails(self):
         calls = []
         engine = SimpleNamespace(

@@ -669,6 +669,7 @@ class FiboTurboEngine:
         scale_factor: int = 2,
         settings: dict | None = None,
         progress_callback=None,
+        defer_model_restore: bool = False,
     ) -> Image.Image:
         try:
             return upscaling.upscale_image(
@@ -677,6 +678,7 @@ class FiboTurboEngine:
                 scale_factor=scale_factor,
                 settings=settings,
                 progress_callback=progress_callback,
+                defer_model_restore=defer_model_restore,
             )
         finally:
             self._cancel_event.clear()
