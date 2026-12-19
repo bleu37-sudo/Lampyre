@@ -520,7 +520,7 @@
         resolutionCheckPending
       ) return;
       resolutionCheckPending = true;
-      const promptText = document.getElementById("promptInput").value.trim();
+      let promptText = document.getElementById("promptInput").value.trim();
       const s = readSettingsFromForm();
       const hasMask = maskHasPixels();
 
@@ -540,6 +540,42 @@
       )) {
         resolutionCheckPending = false;
         return;
+      }
+
+      if (promptText && document.getElementById("promptAutoEnhance").checked) {
+        collapsePromptEditor();
+        serverProcessing = true;
+        setProcessingState(
+          true,
+          tr("Automatically enhancing the prompt...", "Amélioration automatique du prompt...")
+        );
+        try {
+          const useImage = Boolean(
+            imageLoaded && document.getElementById("promptUseImageContext").checked
+          );
+          const data = await requestPromptEnhancement(promptText, "detailed", useImage);
+          const enhancedPrompt = String(data.enhanced_prompt || "").trim();
+          if (!enhancedPrompt) {
+            throw new Error(tr(
+              "The prompt enhancement returned an empty result.",
+              "L'amélioration du prompt a renvoyé un résultat vide."
+            ));
+          }
+          promptText = enhancedPrompt;
+          document.getElementById("promptInput").value = enhancedPrompt;
+          updatePromptEditorControls();
+          if (data.telemetry) renderTelemetry(data.telemetry);
+        } catch (enhancementError) {
+          resolutionCheckPending = false;
+          serverProcessing = false;
+          setProcessingState(false);
+          showToast(
+            tr("Prompt enhancement error: ", "Erreur d'amélioration du prompt : ")
+              + enhancementError.message,
+            "err"
+          );
+          return;
+        }
       }
 
       setProcessingState(true, "Estimation de la résolution...");

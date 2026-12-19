@@ -3,8 +3,9 @@ from unittest.mock import patch
 
 import numpy as np
 import torch
-from PIL import Image, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter
 
+from backend import tiling
 from backend.change_mask import (
     ChangeMasks,
     compute_change_mask_proposals,
@@ -101,6 +102,69 @@ class HQGridTests(unittest.TestCase):
             ) >= 200
             for tile in containing
         ))
+
+    def test_wide_focus_box_does_not_add_redundant_centered_tile(self):
+        grid = self.engine.build_full_resolution_tile_grid(
+            (0, 0, 1200, 1600), 896, 96, focus_box=(40, 900, 1140, 1600)
+        )
+        columns = sorted({tile["box"][0] for tile in grid})
+        self.assertEqual(columns, [0, 800])
+
+    def test_focus_box_that_fits_gets_a_single_tile_even_on_an_edge(self):
+        for focus_box in ((500, 400, 900, 800), (1300, 900, 1590, 1190)):
+            grid = self.engine.build_full_resolution_tile_grid(
+                (0, 0, 1600, 1200), 768, 96, focus_box=focus_box
+            )
+            self.assertEqual(len(grid), 1)
+            x0, y0, x1, y1 = grid[0]["box"]
+            self.assertTrue(
+                x0 <= focus_box[0] and y0 <= focus_box[1]
+                and x1 >= focus_box[2] and y1 >= focus_box[3]
+            )
+
+    def test_auto_tile_side_prefers_smaller_tiles_unless_larger_reduce_count(self):
+        def chooser(size, selection_box):
+            selection = Image.new("L", size, 0)
+            ImageDraw.Draw(selection).rectangle(selection_box, fill=255)
+            return tiling.choose_tile_side(
+                tiling.auto_tile_side_candidates(1024),
+                lambda side: tiling.active_tiles(
+                    tiling.build_grid(
+                        (0, 0, *size), side, 96, focus_box=selection.getbbox()
+                    ),
+                    selection,
+                    True,
+                    0.01,
+                ),
+                4,
+            )
+
+        side, evaluations = chooser((1200, 1600), (40, 900, 1140, 1600))
+        self.assertEqual(side, 768)
+        self.assertTrue(all(count == 2 for _, count, _ in evaluations))
+        side, evaluations = chooser((2400, 1600), (300, 300, 2100, 1300))
+        self.assertEqual(side, 1024)
+        self.assertLess(
+            dict((s, n) for s, n, _ in evaluations)[1024],
+            dict((s, n) for s, n, _ in evaluations)[896],
+        )
+
+    def test_resident_transformer_tile_side_follows_real_vram_headroom(self):
+        roomy = self.engine._resolve_hq_settings(
+            {"hq_tile_side": 0},
+            model_max_side=1024,
+            free_vram_mb=7100,
+            resident_headroom_mb=5177,
+        )
+        tight = self.engine._resolve_hq_settings(
+            {"hq_tile_side": 0},
+            model_max_side=1024,
+            free_vram_mb=7100,
+            resident_headroom_mb=2500,
+        )
+        self.assertEqual(roomy["tile_side"], 1024)
+        self.assertEqual(roomy["selection_basis"], "resident-headroom")
+        self.assertEqual(tight["tile_side"], 768)
 
     def test_full_resolution_edit_emits_grid_and_each_completed_tile(self):
         image = Image.new("RGB", (700, 400), (10, 20, 30))
@@ -1441,8 +1505,9 @@ class HQEditingTests(unittest.TestCase):
         stats = self.engine.last_hq_stats
         self.assertEqual(result.size, image.size)
         self.assertEqual(stats["mode"], "global_then_hr_tiles")
-        self.assertGreaterEqual(stats["active_tiles"], 1)
-        self.assertLess(stats["active_tiles"], stats["grid_tiles"])
+        # Zone plus petite qu'une tuile : une seule tuile, centrée dessus.
+        self.assertEqual(stats["active_tiles"], 1)
+        self.assertEqual(stats["grid_tiles"], 1)
         # Zone uniforme : aucune régénération FIBO par tuile, donc aucun
         # fantôme possible ; seule la passe globale appelle le modèle.
         self.assertEqual(stats["generated_tiles"], 0)
@@ -1483,7 +1548,7 @@ class HQEditingTests(unittest.TestCase):
             },
         )
         stats = self.engine.last_hq_stats
-        self.assertEqual(stats["grid_tiles"], 20)
+        self.assertEqual(stats["grid_tiles"], 1)
         self.assertEqual(stats["active_tiles"], 1)
         self.assertEqual(stats["generated_tiles"], 0)
         self.assertEqual(len(calls), 1)
@@ -1704,8 +1769,8 @@ class HQEditingTests(unittest.TestCase):
         )
         edited = original.copy()
         edited_array = np.asarray(edited).copy()
-        edited_array[:, 330:620] = (
-            edited_array[:, 330:620].astype(np.int16) + 45
+        edited_array[:, 100:700] = (
+            edited_array[:, 100:700].astype(np.int16) + 45
         ).astype(np.uint8)
         edited = Image.fromarray(edited_array, mode="RGB")
         masks = compute_change_masks(

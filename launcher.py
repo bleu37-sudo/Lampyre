@@ -120,17 +120,43 @@ import uvicorn
 from backend.server import app, updater
 
 RESTART_EXIT_CODE = 3
+DEFAULT_PORT = 38888
+FALLBACK_PORT_START = 38201
+FALLBACK_PORT_END = 38400
+
+
+def reserve_server_socket() -> tuple[socket.socket, int]:
+    ports = (DEFAULT_PORT, *range(FALLBACK_PORT_START, FALLBACK_PORT_END + 1))
+    for port in ports:
+        server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                server_socket.setsockopt(
+                    socket.SOL_SOCKET,
+                    socket.SO_EXCLUSIVEADDRUSE,
+                    1,
+                )
+            server_socket.bind(("127.0.0.1", port))
+            server_socket.listen()
+            return server_socket, port
+        except OSError:
+            server_socket.close()
+    raise OSError(
+        f"Aucun port disponible : {DEFAULT_PORT} ou "
+        f"{FALLBACK_PORT_START}–{FALLBACK_PORT_END}."
+    )
 
 
 def get_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    server_socket, port = reserve_server_socket()
+    server_socket.close()
+    return port
 
 
-def run_server(port: int):
+def run_server(server_socket: socket.socket):
+    port = server_socket.getsockname()[1]
     config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
-    uvicorn.Server(config).run()
+    uvicorn.Server(config).run(sockets=[server_socket])
 
 
 def wait_for_server(url: str, timeout: float = 45.0) -> bool:
@@ -146,9 +172,17 @@ def wait_for_server(url: str, timeout: float = 45.0) -> bool:
 
 
 if __name__ == "__main__":
-    port = get_free_port()
+    try:
+        server_socket, port = reserve_server_socket()
+    except OSError as exc:
+        print(f"[LAMPYRE] {exc}", flush=True)
+        sys.exit(1)
     url = f"http://127.0.0.1:{port}"
-    server_thread = threading.Thread(target=run_server, args=(port,), daemon=True)
+    server_thread = threading.Thread(
+        target=run_server,
+        args=(server_socket,),
+        daemon=True,
+    )
     server_thread.start()
     if not wait_for_server(url):
         print(

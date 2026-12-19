@@ -182,7 +182,13 @@ Valeurs avancées par défaut :
 - différence : seuil 24, dilatation 16 px (au moins 2,5 px de la passe
   globale), lissage 20 px ;
 - sélection HR : au moins 1 % de couverture par tuile ;
-- tuiles HR : taille automatique selon la VRAM, chevauchement 96 px.
+- tuiles HR : taille automatique, chevauchement 96 px. La VRAM fixe la taille
+  maximale (marge réelle sous le plafond de l'allocateur quand le transformer
+  reste en VRAM, VRAM libre sinon) ; sous ce maximum, Lampyre retient la taille
+  (768 px minimum) qui minimise le coût estimé de la grille réelle, car à
+  nombre de tuiles égal une tuile plus grande est plus lente (en VHR, une tuile
+  floue, traitée sans FIBO, ne compte presque pas). Une zone plus
+  petite qu'une tuile reçoit une seule tuile centrée sur elle.
 
 Les changements qui affectent le placement exigent **Appliquer & recharger le
 modèle**. Les budgets, profils, phases, blocs DiT et décisions mémoire sont
@@ -197,7 +203,7 @@ Lampyre est distribué sous forme d'une archive portable **`lampyre.zip`**. Aucu
 3. Ne lancez pas directement les fichiers depuis l'archive ouverte ou d'un emplacement temporaire.
 4. Dans le dossier extrait, double-cliquez sur **`Lancer_Lampyre.bat`** (ou `lancer_lampyre.bat` selon la casse utilisée).
 5. Conservez la fenêtre ouverte : au premier démarrage, Lampyre vérifie NVIDIA, installe automatiquement l'environnement Python portable, Visual C++ Redistributable et les dépendances CUDA.
-6. Une fois l'application prête, votre navigateur ouvre Lampyre sur une adresse locale `127.0.0.1`.
+6. Une fois l'application prête, votre navigateur ouvre Lampyre sur `127.0.0.1:38888`. Si ce port est occupé, Lampyre choisit automatiquement le premier port libre entre `38201` et `38400`.
 7. Lors du premier chargement du modèle Fibo, connectez-vous à Hugging Face, acceptez les conditions d'accès du modèle `briaai/Fibo-2.0-edit-turbo`, créez ou utilisez un jeton **Read**, puis collez-le dans Lampyre. Le modèle et les poids téléchargés sont conservés dans `data\`.
 
 Une deuxième installation n'est pas nécessaire : les dépendances sont vérifiées et réparées automatiquement lors des lancements suivants.

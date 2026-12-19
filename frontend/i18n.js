@@ -251,6 +251,8 @@
       ["Structurer en JSON", "Structure as JSON"],
       ["Analyser la zone", "Analyze area"],
       ["Contexte image", "Image context"],
+      ["Amélioration automatique", "Automatic enhancement"],
+      ["Améliorer automatiquement le prompt avant chaque retouche", "Automatically enhance the prompt before each edit"],
       ["Formater JSON", "Format JSON"],
       ["0 caractère · 1 ligne", "0 characters · 1 line"],
       ["Réduire la zone de prompt", "Collapse the prompt editor"],

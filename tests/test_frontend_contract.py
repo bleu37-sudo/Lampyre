@@ -175,6 +175,7 @@ class FrontendContractTests(unittest.TestCase):
     def test_prompt_window_has_top_apply_history_and_processing_guard(self):
         self.assertIn('id="promptHeaderApplyBtn"', self.html)
         self.assertIn('id="promptPresetSelect"', self.html)
+        self.assertIn('id="promptAutoEnhance" checked', self.html)
         self.assertIn("headerApplyButton.disabled", self.script)
         expand_start = self.script.index("function expandPromptEditor()")
         expand_end = self.script.index("function collapsePromptEditor()", expand_start)
@@ -189,6 +190,22 @@ class FrontendContractTests(unittest.TestCase):
         active_flow = processing_flow[active_start:]
         self.assertIn("collapsePromptEditor()", active_flow)
         self.assertIn('if (el.id === "collapsePromptBtn") return;', processing_flow)
+
+    def test_prompt_auto_enhancement_defaults_on_and_precedes_edit(self):
+        self.assertIn('id="promptAutoEnhance" checked', self.html)
+        start = self.script.index("async function runEdit()")
+        end = self.script.index("async function cancelHQEdit()", start)
+        edit_flow = self.script[start:end]
+        enhancement = edit_flow.index(
+            'document.getElementById("promptAutoEnhance").checked'
+        )
+        render = edit_flow.index('sendImageApi("/api/edit"', enhancement)
+        self.assertLess(enhancement, render)
+        self.assertIn(
+            'requestPromptEnhancement(promptText, "detailed", useImage)',
+            edit_flow
+        )
+        self.assertIn("document.getElementById(\"promptInput\").value = enhancedPrompt;", edit_flow)
 
     def test_prompt_processing_completion_does_not_refocus_editor(self):
         start = self.script.index("async function runPromptEnhancement(mode)")
@@ -221,6 +238,15 @@ class FrontendContractTests(unittest.TestCase):
         self.assertIn("#maskCanvas.lasso-mode { cursor: crosshair; }", self.styles)
         self.assertIn("contentShell.getBoundingClientRect()", self.script)
         self.assertIn("left: 0;\n      bottom: 14px;", self.styles)
+
+    def test_image_canvas_keeps_a_visible_system_cursor(self):
+        self.assertIsNone(
+            re.search(r"#maskCanvas\s*\{[^}]*cursor:\s*none", self.styles)
+        )
+        self.assertRegex(
+            self.styles,
+            r"#maskCanvas\s*\{[^}]*cursor:\s*crosshair"
+        )
 
     def test_tiled_progress_is_drawn_on_zoomable_image_canvas(self):
         self.assertIn('id="progressCanvas"', self.html)

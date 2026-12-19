@@ -1,4 +1,5 @@
 import os
+import socket
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -26,6 +27,102 @@ class LogRotationTests(unittest.TestCase):
 
 
 class ServerStartupTests(unittest.TestCase):
+    def test_default_port_is_used_when_available(self):
+        port_attempts = []
+
+        class FakeSocket:
+            def __init__(self, *args):
+                pass
+
+            def setsockopt(self, *args):
+                pass
+
+            def bind(self, address):
+                port_attempts.append(address[1])
+
+            def listen(self):
+                pass
+
+            def close(self):
+                pass
+
+        with patch.object(launcher.socket, "socket", return_value=FakeSocket()):
+            reserved_socket, port = launcher.reserve_server_socket()
+
+        self.assertIsInstance(reserved_socket, FakeSocket)
+        self.assertEqual(port, launcher.DEFAULT_PORT)
+        self.assertEqual(port_attempts, [launcher.DEFAULT_PORT])
+
+    def test_fallback_ports_are_checked_in_order(self):
+        port_attempts = []
+
+        class FakeSocket:
+            def __init__(self, *args):
+                pass
+
+            def setsockopt(self, *args):
+                pass
+
+            def bind(self, address):
+                port_attempts.append(address[1])
+                if address[1] in {
+                    launcher.DEFAULT_PORT,
+                    launcher.FALLBACK_PORT_START,
+                }:
+                    raise OSError
+
+            def listen(self):
+                pass
+
+            def close(self):
+                pass
+
+        with patch.object(launcher.socket, "socket", side_effect=FakeSocket):
+            reserved_socket, port = launcher.reserve_server_socket()
+
+        self.assertIsInstance(reserved_socket, FakeSocket)
+        self.assertEqual(port, launcher.FALLBACK_PORT_START + 1)
+        self.assertEqual(
+            port_attempts,
+            [
+                launcher.DEFAULT_PORT,
+                launcher.FALLBACK_PORT_START,
+                launcher.FALLBACK_PORT_START + 1,
+            ],
+        )
+
+    def test_reservation_fails_after_all_ports_are_busy(self):
+        class FakeSocket:
+            def __init__(self, *args):
+                pass
+
+            def setsockopt(self, *args):
+                pass
+
+            def bind(self, address):
+                raise OSError
+
+            def listen(self):
+                pass
+
+            def close(self):
+                pass
+
+        with patch.object(launcher.socket, "socket", side_effect=FakeSocket):
+            with self.assertRaisesRegex(OSError, "Aucun port disponible"):
+                launcher.reserve_server_socket()
+
+    def test_run_server_passes_reserved_socket_to_uvicorn(self):
+        server_socket = unittest.mock.Mock(spec=socket.socket)
+        server_socket.getsockname.return_value = ("127.0.0.1", launcher.DEFAULT_PORT)
+
+        with patch.object(launcher.uvicorn, "Server") as server_class:
+            launcher.run_server(server_socket)
+
+        config = server_class.call_args.args[0]
+        self.assertEqual(config.port, launcher.DEFAULT_PORT)
+        server_class.return_value.run.assert_called_once_with(sockets=[server_socket])
+
     def test_wait_for_server_times_out_when_status_never_responds(self):
         clock = iter((0.0, 0.0, 2.0))
         with patch.object(launcher.time, "time", side_effect=clock):

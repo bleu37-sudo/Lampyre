@@ -380,6 +380,7 @@ class FiboTurboEngine:
         total_vram_mb: float = 0.0,
         direct_cuda: bool = False,
         legacy_spec=None,
+        resident_headroom_mb: float | None = None,
     ) -> dict:
         settings = normalize_settings(settings)
         model_max_side = max(
@@ -402,6 +403,7 @@ class FiboTurboEngine:
                 total_vram_mb=total_vram_mb,
                 direct_cuda=direct_cuda,
                 legacy_spec=legacy_spec,
+                resident_headroom_mb=resident_headroom_mb,
             )
         else:
             tile_side = max(
@@ -423,9 +425,45 @@ class FiboTurboEngine:
             "selection_basis": (
                 "high-vram-direct"
                 if auto and direct_cuda and total_vram_mb >= 23000
+                else "resident-headroom"
+                if auto and resident_headroom_mb is not None and resident_headroom_mb > 0
                 else "free-vram"
             ),
         }
+
+    @staticmethod
+    def _resident_tile_side(headroom_mb: float, model_max_side: int) -> int:
+        """Plus grande tuile dont les activations tiennent dans la marge VRAM réelle.
+
+        Transformer résident : ses poids sont déjà alloués, seule compte la marge
+        entre le plafond de l'allocateur et la mémoire allouée.
+        """
+        side = (int(model_max_side) // PIXEL_ALIGNMENT) * PIXEL_ALIGNMENT
+        while side > MIN_MODEL_SIDE:
+            required = (
+                hardware.estimate_dit_activation_mb(side, side)
+                + hardware.RESIDENT_FRAGMENTATION_MB
+            )
+            if required <= float(headroom_mb):
+                return side
+            side -= HQ_RETRY_STEP
+        return MIN_MODEL_SIDE
+
+    def _resident_tile_headroom_mb(self) -> float | None:
+        """Marge VRAM réelle pour les tuiles quand le transformer reste en VRAM, sinon None."""
+        if (
+            self.device != "cuda"
+            or self._vram_cap_mb is None
+            or self._transformer_placement_applied != "resident"
+            or not torch.cuda.is_available()
+        ):
+            return None
+        try:
+            allocated_mb = torch.cuda.memory_allocated(0) / (1024 ** 2)
+        except Exception as exc:
+            logger.debug("Mémoire CUDA allouée illisible: %s", exc)
+            return None
+        return max(0.0, float(self._vram_cap_mb) - allocated_mb)
 
     @staticmethod
     def _auto_hq_tile_side(
@@ -435,6 +473,7 @@ class FiboTurboEngine:
         total_vram_mb: float = 0.0,
         direct_cuda: bool = False,
         legacy_spec=None,
+        resident_headroom_mb: float | None = None,
     ) -> int:
         model_max_side = max(
             MIN_MODEL_SIDE,
@@ -447,6 +486,10 @@ class FiboTurboEngine:
                 return min(1024, model_max_side)
             if legacy_spec.tier == "gtx_1660" and free_vram_mb >= 4200.0:
                 return min(896, model_max_side)
+        if resident_headroom_mb is not None and resident_headroom_mb > 0:
+            return FiboTurboEngine._resident_tile_side(
+                resident_headroom_mb, model_max_side
+            )
         if free_vram_mb <= 0:
             return min(768, model_max_side)
         thresholds = (
@@ -2131,6 +2174,7 @@ class FiboTurboEngine:
         auto_mask_selection: bool = False,
         user_prompt: str | None = None,
         color_fidelity: bool = True,
+        auto_tile_side: bool = False,
     ) -> tuple[Image.Image, list[str], dict]:
         return tiling_selective.run_global_then_hr_edit(
             self,
@@ -2153,6 +2197,7 @@ class FiboTurboEngine:
             auto_mask_selection=auto_mask_selection,
             user_prompt=user_prompt,
             color_fidelity=color_fidelity,
+            auto_tile_side=auto_tile_side,
         )
 
     def _extract_output_image(self, out) -> Image.Image:

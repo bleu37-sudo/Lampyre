@@ -161,6 +161,7 @@
         unavailable || !imageLoaded;
       document.getElementById("promptUseImageContext").disabled =
         isProcessing || !imageLoaded;
+      document.getElementById("promptAutoEnhance").disabled = isProcessing;
       const applyButton = document.getElementById("applyEnhancedPromptBtn");
       const applyAndRunButton = document.getElementById("applyEnhancedPromptAndRunBtn");
       const headerApplyButton = document.getElementById("promptHeaderApplyBtn");
@@ -169,6 +170,29 @@
         isProcessing || updateBlocksGpuWork() || !enhancedPromptPreview;
       headerApplyButton.disabled = isProcessing || !enhancedPromptPreview;
       inspectPromptJson();
+    }
+
+    async function requestPromptEnhancement(prompt, mode, useImage) {
+      const payload = { prompt, mode, language };
+      if (imageTransport === "multipart") {
+        const form = new FormData();
+        form.append("prompt", prompt);
+        form.append("mode", mode);
+        form.append("language", language);
+        if (useImage) {
+          const crop = buildMaskedCropData(false);
+          form.append("image", dataUrlToBlob(crop.url), "prompt-context.png");
+        }
+        return api("/api/enhance-prompt-multipart", {
+          method: "POST",
+          body: form,
+        });
+      }
+      if (useImage) payload.image_b64 = buildMaskedCropData(false).url;
+      return api("/api/enhance-prompt", {
+        method: "POST",
+        body: payload,
+      });
     }
 
     async function runPromptEnhancement(mode) {
@@ -209,28 +233,7 @@
       enhancedPromptPreview = "";
 
       try {
-        const payload = { prompt, mode, language };
-        let data;
-        if (imageTransport === "multipart") {
-          const form = new FormData();
-          form.append("prompt", prompt);
-          form.append("mode", mode);
-          form.append("language", language);
-          if (useImage) {
-            const crop = buildMaskedCropData(false);
-            form.append("image", dataUrlToBlob(crop.url), "prompt-context.png");
-          }
-          data = await api("/api/enhance-prompt-multipart", {
-            method: "POST",
-            body: form,
-          });
-        } else {
-          if (useImage) payload.image_b64 = buildMaskedCropData(false).url;
-          data = await api("/api/enhance-prompt", {
-            method: "POST",
-            body: payload,
-          });
-        }
+        const data = await requestPromptEnhancement(prompt, mode, useImage);
 
         if (data.telemetry) renderTelemetry(data.telemetry);
         enhancedPromptPreview = String(data.enhanced_prompt || "");

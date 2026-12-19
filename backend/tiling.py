@@ -5,6 +5,16 @@ from PIL import Image
 
 
 PIXEL_ALIGNMENT = 16
+# Coût d'une tuile en « étapes 1024 px » (mesures RTX 3090, FIBO 4 étapes) :
+# 768 px -> 10,0 s, 896 px -> 13,1 s, 1024 px -> 17,1 s. Une étape croît comme
+# (pixels)^1,1 et chaque tuile ajoute ~0,78 étape fixe (Qwen3-VL, VAE, 1re étape).
+TILE_OVERHEAD_STEPS = 0.78
+# Tuile floue : agrandissement + grain, sans FIBO (analyse et fusion CPU seules).
+DETERMINISTIC_TILE_STEPS = 0.15
+STEP_COST_EXPONENT = 1.1
+REFERENCE_TILE_PIXELS = 1024 * 1024
+AUTO_TILE_SIDE_STEP = 128
+AUTO_TILE_MIN_SIDE = 768
 
 
 def tile_axis_spans(
@@ -12,6 +22,7 @@ def tile_axis_spans(
     tile_side: int,
     overlap_px: int,
     focus_center: float | None = None,
+    focus_fits: bool = False,
 ) -> list[tuple[int, int]]:
     length = max(1, int(length))
     tile_side = max(PIXEL_ALIGNMENT, int(tile_side))
@@ -23,6 +34,10 @@ def tile_axis_spans(
         max_start = length - tile_side
         anchor = round(float(focus_center) - tile_side / 2.0)
         anchor = max(0, min(max_start, anchor))
+        if focus_fits:
+            # La tuile centrée contient toute la zone, même calée sur un bord :
+            # ses voisines ne recouvriraient que des pixels déjà traités.
+            return [(anchor, anchor + tile_side)]
         starts = {0, max_start, anchor}
         start = anchor - stride
         while start > 0:
@@ -57,13 +72,17 @@ def build_grid(
     x_focus = y_focus = None
     if focus_box is not None:
         fx0, fy0, fx1, fy1 = focus_box
-        x_focus = ((fx0 + fx1) / 2.0) - x0
-        y_focus = ((fy0 + fy1) / 2.0) - y0
+        # Zone plus large qu'une tuile sur un axe : grille régulière sur cet
+        # axe, une tuile centrée ne pouvant pas la contenir.
+        if fx1 - fx0 <= tile_side:
+            x_focus = ((fx0 + fx1) / 2.0) - x0
+        if fy1 - fy0 <= tile_side:
+            y_focus = ((fy0 + fy1) / 2.0) - y0
     x_spans = tile_axis_spans(
-        x1 - x0, tile_side, overlap_px, focus_center=x_focus
+        x1 - x0, tile_side, overlap_px, focus_center=x_focus, focus_fits=True
     )
     y_spans = tile_axis_spans(
-        y1 - y0, tile_side, overlap_px, focus_center=y_focus
+        y1 - y0, tile_side, overlap_px, focus_center=y_focus, focus_fits=True
     )
     grid = []
     for row, (local_y0, local_y1) in enumerate(y_spans):
@@ -90,6 +109,46 @@ def build_grid(
                 }
             )
     return grid
+
+
+def plan_crop_tiles(
+    mask_full_l: Image.Image,
+    crop_boxes: list[tuple[int, int, int, int]],
+    tile_side: int,
+    overlap_px: int,
+    has_mask_pixels: bool,
+    *,
+    grid_builder=None,
+    active_selector=None,
+) -> list[tuple[tuple[int, int, int, int], list[dict], list[dict]]]:
+    """Grille et tuiles actives de chaque zone, centrées sur la sélection."""
+    grid_builder = grid_builder or build_grid
+    active_selector = active_selector or active_tiles
+    plans = []
+    for crop_box in crop_boxes:
+        x0, y0, _, _ = crop_box
+        mask_bbox = (
+            mask_full_l.crop(crop_box).point(
+                lambda value: 255 if value >= 128 else 0
+            ).getbbox()
+            if has_mask_pixels
+            else None
+        )
+        focus_box = (
+            (
+                x0 + mask_bbox[0],
+                y0 + mask_bbox[1],
+                x0 + mask_bbox[2],
+                y0 + mask_bbox[3],
+            )
+            if mask_bbox is not None
+            else None
+        )
+        grid = grid_builder(crop_box, tile_side, overlap_px, focus_box=focus_box)
+        plans.append(
+            (crop_box, grid, active_selector(grid, mask_full_l, has_mask_pixels))
+        )
+    return plans
 
 
 def active_tiles(
@@ -160,6 +219,67 @@ def gpu_dimensions(
             int(math.ceil(height / float(PIXEL_ALIGNMENT))) * PIXEL_ALIGNMENT,
         ),
     )
+
+
+def estimate_tiles_cost(
+    tiles: list[dict], tile_side: int, steps: int, needs_generation=None
+) -> float:
+    """Coût relatif (en étapes d'une tuile 1024 px) de la génération de ces tuiles.
+
+    `needs_generation(tile)` permet de compter les tuiles traitées sans FIBO
+    à leur coût CPU seulement.
+    """
+    total = 0.0
+    for tile in tiles:
+        if needs_generation is not None and not needs_generation(tile):
+            total += DETERMINISTIC_TILE_STEPS
+            continue
+        x0, y0, x1, y1 = tile["box"]
+        gpu_w, gpu_h = gpu_dimensions(x1 - x0, y1 - y0, tile_side)
+        total += TILE_OVERHEAD_STEPS + max(1, int(steps)) * (
+            (gpu_w * gpu_h) / float(REFERENCE_TILE_PIXELS)
+        ) ** STEP_COST_EXPONENT
+    return total
+
+
+def auto_tile_side_candidates(
+    max_side: int, minimum_side: int = AUTO_TILE_MIN_SIDE
+) -> list[int]:
+    """Tailles essayées par le choix automatique, de la plus grande à la plus petite."""
+    max_side = max(PIXEL_ALIGNMENT, (int(max_side) // PIXEL_ALIGNMENT) * PIXEL_ALIGNMENT)
+    candidates = [max_side]
+    side = max_side - AUTO_TILE_SIDE_STEP
+    while side >= minimum_side:
+        candidates.append(side)
+        side -= AUTO_TILE_SIDE_STEP
+    return candidates
+
+
+def choose_tile_side(
+    candidates: list[int],
+    active_tiles_for_side,
+    steps: int,
+    needs_generation=None,
+) -> tuple[int, list[tuple[int, int, float]]]:
+    """Taille de tuile la moins coûteuse pour la grille réelle de la retouche.
+
+    Une tuile plus grande n'est rentable que si elle réduit le nombre de tuiles :
+    à nombre égal, elle coûte plus cher. À coût égal (±2 %), la plus grande
+    l'emporte pour garder plus de contexte autour de chaque détail.
+    """
+    evaluations = []
+    for side in candidates:
+        tiles = active_tiles_for_side(side)
+        evaluations.append((
+            int(side),
+            len(tiles),
+            estimate_tiles_cost(tiles, side, steps, needs_generation),
+        ))
+    best_cost = min(cost for _, _, cost in evaluations)
+    best_side = max(
+        side for side, _, cost in evaluations if cost <= best_cost * 1.02
+    )
+    return best_side, evaluations
 
 
 def pad_for_gpu(

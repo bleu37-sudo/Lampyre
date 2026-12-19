@@ -25,6 +25,7 @@ from backend.change_mask import (
 )
 from backend.colorimetry import match_global_color
 from backend.cropping import expand_mask_box
+from backend.editing import _cheapest_tile_side
 from backend.low_vram.resolution import aligned_resize_dimensions_by_side
 from backend.low_vram.tiling_adapter import apply_vae_tiling, decide_vae_tiling
 from backend.texture_restore import requests_smoothing, restore_native_texture
@@ -80,6 +81,9 @@ LOCAL_PASS_CHANGE_LEVEL = 40.0
 LOCAL_PASS_MAX_REAPPEAR = 0.35
 LOCAL_PASS_MAX_MEDIAN_GAP = 18.0
 LOCAL_PASS_BLEND_PX = 6
+# Grande zone nette : passe locale en tuiles natives qui se recouvrent.
+LOCAL_TILE_OVERLAP = 128
+LOCAL_TILE_MIN_COVERAGE = 0.01
 # Carte « inchangé » : seuil calibré sur la fidélité de la passe globale hors
 # sélection (p90 de l'écart), plafonné pour qu'un retrait discret ne soit
 # jamais pris pour de l'inchangé (le détail natif ferait réapparaître l'objet).
@@ -753,6 +757,264 @@ def _selection_components(
     return boxes
 
 
+def _local_pass_agreement(
+    source: Image.Image,
+    local: Image.Image,
+    guidance: Image.Image,
+    selected: np.ndarray,
+    sigma: float,
+) -> tuple[float, float]:
+    """(part réapparue, écart médian) de la passe locale face à la décision
+    globale, comparées à l'échelle de la passe globale."""
+    local_low = gaussian_blur_array(np.asarray(local, dtype=np.float32), sigma)
+    guidance_low = gaussian_blur_array(
+        np.asarray(guidance, dtype=np.float32), sigma
+    )
+    source_low = gaussian_blur_array(np.asarray(source, dtype=np.float32), sigma)
+    to_global = np.max(np.abs(local_low - guidance_low), axis=2)[selected]
+    to_source = np.max(np.abs(local_low - source_low), axis=2)[selected]
+    removed = np.max(np.abs(guidance_low - source_low), axis=2)[selected]
+    # Réapparition : là où la décision globale a franchement retiré un
+    # objet, la passe locale est restée proche de l'original (à moins d'un
+    # tiers de l'écart retiré). Un simple décalage de contour ne compte pas.
+    changed = removed > LOCAL_PASS_CHANGE_LEVEL
+    reappeared = (
+        float(np.mean(to_source[changed] < removed[changed] / 3.0))
+        if changed.any()
+        else 0.0
+    )
+    median_gap = float(np.median(to_global)) if to_global.size else 0.0
+    return reappeared, median_gap
+
+
+def _axis_starts(length: int, side: int, overlap: int) -> list[int]:
+    if length <= side:
+        return [0]
+    count = int(np.ceil((length - overlap) / float(side - overlap)))
+    count = max(2, count)
+    step = (length - side) / float(count - 1)
+    return [int(round(index * step)) for index in range(count)]
+
+
+def _edge_ramp(length: int, before: int, after: int) -> np.ndarray:
+    """Poids 0→1 sur le recouvrement avec la tuile voisine (somme = 1)."""
+    ramp = np.ones(length, dtype=np.float32)
+    position = np.arange(length, dtype=np.float32) + 0.5
+    if before > 0:
+        ramp = np.minimum(ramp, position / float(before))
+    if after > 0:
+        ramp = np.minimum(ramp, (length - position) / float(after))
+    return np.clip(ramp, 0.0, 1.0)
+
+
+def _refine_component_in_tiles(
+    engine: Any,
+    *,
+    full_rgb: Image.Image,
+    edited_hr: Image.Image,
+    result: Image.Image,
+    refined: Image.Image,
+    selection: Image.Image,
+    crop_box: tuple[int, int, int, int],
+    component_index: int,
+    prompt: str,
+    steps: int,
+    guidance_scale: float,
+    seed: int | None,
+    scale_factor: float,
+    detail_radius: float,
+    tile_side: int,
+    noise_ratio: float,
+) -> tuple[Image.Image, dict[str, Any]]:
+    """Passe locale d'une grande zone nette, en tuiles à résolution native.
+
+    Chaque tuile applique la consigne sur l'original, comme la passe locale
+    simple, avec la même validation. Seules les fréquences que la passe
+    globale n'a pas pu produire sont reprises : la teinte et les formes
+    restent celles de la décision globale, donc identiques d'une tuile à
+    l'autre, sans raccord.
+    """
+    cx0, cy0, cx1, cy1 = crop_box
+    crop_w, crop_h = cx1 - cx0, cy1 - cy0
+    side = max(256, min(int(tile_side), max(crop_w, crop_h)))
+    overlap = min(LOCAL_TILE_OVERLAP, side // 4)
+    xs = _axis_starts(crop_w, side, overlap)
+    ys = _axis_starts(crop_h, side, overlap)
+    anchor_sigma = max(1.0, float(scale_factor))
+    accumulator = np.zeros((crop_h, crop_w, 3), dtype=np.float32)
+    weights = np.zeros((crop_h, crop_w), dtype=np.float32)
+    tiles: list[dict[str, Any]] = []
+    candidates = []
+    for row, ty in enumerate(ys):
+        for col, tx in enumerate(xs):
+            box = (
+                cx0 + tx,
+                cy0 + ty,
+                cx0 + min(crop_w, tx + side),
+                cy0 + min(crop_h, ty + side),
+            )
+            tile_selection = np.asarray(selection.crop(box), dtype=np.uint8) > 127
+            if float(tile_selection.mean()) < LOCAL_TILE_MIN_COVERAGE:
+                continue
+            analysis = _analyze_tile(
+                full_rgb,
+                selection,
+                box,
+                scale_factor=scale_factor,
+                detail_radius=detail_radius,
+                noise_ratio=noise_ratio,
+            )
+            if analysis.needs_generation:
+                candidates.append((row, col, box, tile_selection))
+    engine.emit_log(
+        f"[VHR LOCAL {component_index + 1}] Zone nette {crop_w}x{crop_h} "
+        f"@ ({cx0},{cy0}) trop grande pour un seul passage : retouche en "
+        f"{len(candidates)} tuile(s) natives {side}px (×1 au lieu de "
+        f"×{scale_factor:.1f})."
+    )
+    for tile_index, (row, col, box, tile_selection) in enumerate(candidates):
+        engine._check_cancelled()
+        tx0, ty0, tx1, ty1 = box
+        tile_w, tile_h = tx1 - tx0, ty1 - ty0
+        work_size = aligned_resize_dimensions_by_side(
+            tile_w, tile_h, max(tile_w, tile_h)
+        )
+        source_tile = full_rgb.crop(box).convert("RGB")
+        guidance_tile = edited_hr.crop(box).convert("RGB")
+        source_work = (
+            source_tile
+            if source_tile.size == work_size
+            else source_tile.resize(work_size, Image.Resampling.LANCZOS)
+        )
+        _configure_vae(engine, *work_size)
+        if hasattr(engine.pipe, "text_encoder_image_size"):
+            resolver = getattr(engine, "_resolve_text_encoder_image_size", None)
+            engine.pipe.text_encoder_image_size = (
+                resolver(max(work_size), upper_bound=768)
+                if callable(resolver)
+                else min(768, max(256, max(work_size)))
+            )
+        generator = None
+        if seed is not None and str(seed).strip() != "":
+            generator = torch.Generator(device="cpu").manual_seed(
+                int(seed) + 1000 + 100 * component_index + tile_index
+            )
+        with _phase(engine, "tile_step"):
+            local_out = engine._call_pipeline_adaptively(
+                prompt=prompt,
+                img_rgb=source_work,
+                mask_l=Image.new("L", work_size, 0),
+                steps=steps,
+                guidance_scale=guidance_scale,
+                width=work_size[0],
+                height=work_size[1],
+                generator=generator,
+                reference_count=1,
+                prompt_context=(
+                    f"VHR passe locale {component_index + 1} tuile "
+                    f"{tile_index + 1}/{len(candidates)}"
+                ),
+            )
+        engine._check_cancelled()
+        local_out = local_out.convert("RGB")
+        if local_out.size != (tile_w, tile_h):
+            local_out = local_out.resize((tile_w, tile_h), Image.Resampling.LANCZOS)
+        local_out, _tone = match_low_frequency_tone(
+            source_tile, local_out, tile_selection
+        )
+        reappeared, median_gap = _local_pass_agreement(
+            source_tile, local_out, guidance_tile, tile_selection, anchor_sigma
+        )
+        tile_record = {
+            "box": list(box),
+            "reappeared_fraction": round(reappeared, 3),
+            "median_gap": round(median_gap, 1),
+        }
+        label = (
+            f"[VHR LOCAL {component_index + 1}.{tile_index + 1}/"
+            f"{len(candidates)}] {tile_w}x{tile_h} @ ({tx0},{ty0})"
+        )
+        if (
+            reappeared > LOCAL_PASS_MAX_REAPPEAR
+            or median_gap > LOCAL_PASS_MAX_MEDIAN_GAP
+        ):
+            tile_record["status"] = "rejected"
+            tiles.append(tile_record)
+            engine.emit_log(
+                f"{label} rejetée (réapparition {reappeared:.0%}, écart "
+                f"médian {median_gap:.0f}) : restauration HR classique."
+            )
+            continue
+        guidance_array = np.asarray(guidance_tile, dtype=np.float32)
+        local_array = np.asarray(local_out, dtype=np.float32)
+        anchored = gaussian_blur_array(guidance_array, anchor_sigma) + (
+            local_array - gaussian_blur_array(local_array, anchor_sigma)
+        )
+        weight = np.outer(
+            _edge_ramp(tile_h, overlap if row > 0 else 0,
+                       overlap if row < len(ys) - 1 else 0),
+            _edge_ramp(tile_w, overlap if col > 0 else 0,
+                       overlap if col < len(xs) - 1 else 0),
+        )
+        ox, oy = tx0 - cx0, ty0 - cy0
+        accumulator[oy:oy + tile_h, ox:ox + tile_w] += anchored * weight[..., None]
+        weights[oy:oy + tile_h, ox:ox + tile_w] += weight
+        tile_record["status"] = "applied"
+        tiles.append(tile_record)
+        engine.emit_log(
+            f"{label} retouchée en natif (écart médian {median_gap:.0f})."
+        )
+        del local_out, local_array, guidance_array, anchored, weight
+    applied = sum(1 for item in tiles if item["status"] == "applied")
+    summary: dict[str, Any] = {
+        "status": "tiled" if applied else "tiled_rejected",
+        "tile_side": side,
+        "tiles": tiles,
+    }
+    if not applied:
+        return result, summary
+    covered = np.clip(weights, 0.0, 1.0)
+    values = edited_hr.crop(crop_box).convert("RGB")
+    values_array = np.asarray(values, dtype=np.float32).copy()
+    valid = weights > 1e-6
+    values_array[valid] = accumulator[valid] / weights[valid, None]
+    local_crop = Image.fromarray(
+        np.rint(np.clip(values_array, 0.0, 255.0)).astype(np.uint8), mode="RGB"
+    )
+    selection_crop = selection.crop(crop_box)
+    blend = np.minimum(
+        np.asarray(
+            selection_crop.filter(
+                ImageFilter.MaxFilter(2 * LOCAL_PASS_BLEND_PX + 1)
+            ).filter(ImageFilter.GaussianBlur(LOCAL_PASS_BLEND_PX)),
+            dtype=np.float32,
+        ),
+        covered * 255.0,
+    )
+    blend_l = Image.fromarray(np.rint(blend).astype(np.uint8), mode="L")
+    if result is edited_hr:
+        result = edited_hr.copy()
+    result.paste(
+        Image.composite(local_crop, result.crop(crop_box), blend_l),
+        crop_box[:2],
+    )
+    refined_value = np.where(
+        np.asarray(selection_crop, dtype=np.uint8) > 127,
+        np.rint(covered * 255.0),
+        0.0,
+    ).astype(np.uint8)
+    refined.paste(
+        Image.fromarray(
+            np.maximum(np.asarray(refined.crop(crop_box)), refined_value),
+            mode="L",
+        ),
+        crop_box[:2],
+    )
+    summary["status"] = "applied"
+    summary["applied_tiles"] = applied
+    return result, summary
+
+
 def _refine_sharp_components(
     engine: Any,
     *,
@@ -811,7 +1073,28 @@ def _refine_sharp_components(
             "local_scale": round(local_scale, 2),
         }
         if scale_factor / local_scale < LOCAL_PASS_MIN_GAIN:
-            record["status"] = "too_large"
+            # Zone trop grande pour un seul passage (chevelure, vêtement,
+            # fond entier) : sans cela elle ne serait qu'agrandie depuis la
+            # passe globale. Elle est retouchée en tuiles natives.
+            result, tiled = _refine_component_in_tiles(
+                engine,
+                full_rgb=full_rgb,
+                edited_hr=edited_hr,
+                result=result,
+                refined=refined,
+                selection=masks.selection,
+                crop_box=crop_box,
+                component_index=component_index,
+                prompt=prompt,
+                steps=steps,
+                guidance_scale=guidance_scale,
+                seed=seed,
+                scale_factor=scale_factor,
+                detail_radius=detail_radius,
+                tile_side=int(work_side),
+                noise_ratio=noise_ratio,
+            )
+            record.update(tiled)
             stats.append(record)
             continue
         work_size = aligned_resize_dimensions_by_side(
@@ -865,29 +1148,13 @@ def _refine_sharp_components(
         selected = np.asarray(selection_work, dtype=np.uint8) > 127
         local_out, _tone = match_low_frequency_tone(source_work, local_out, selected)
         # Concordance avec la décision globale, à l'échelle de la passe globale.
-        agreement_sigma = max(1.0, scale_factor / local_scale)
-        local_low = gaussian_blur_array(
-            np.asarray(local_out, dtype=np.float32), agreement_sigma
+        reappeared, median_gap = _local_pass_agreement(
+            source_work,
+            local_out,
+            guidance_work,
+            selected,
+            max(1.0, scale_factor / local_scale),
         )
-        guidance_low = gaussian_blur_array(
-            np.asarray(guidance_work, dtype=np.float32), agreement_sigma
-        )
-        source_low = gaussian_blur_array(
-            np.asarray(source_work, dtype=np.float32), agreement_sigma
-        )
-        to_global = np.max(np.abs(local_low - guidance_low), axis=2)[selected]
-        to_source = np.max(np.abs(local_low - source_low), axis=2)[selected]
-        removed = np.max(np.abs(guidance_low - source_low), axis=2)[selected]
-        # Réapparition : là où la décision globale a franchement retiré un
-        # objet, la passe locale est restée proche de l'original (à moins d'un
-        # tiers de l'écart retiré). Un simple décalage de contour ne compte pas.
-        changed = removed > LOCAL_PASS_CHANGE_LEVEL
-        reappeared = (
-            float(np.mean(to_source[changed] < removed[changed] / 3.0))
-            if changed.any()
-            else 0.0
-        )
-        median_gap = float(np.median(to_global)) if to_global.size else 0.0
         record["reappeared_fraction"] = round(reappeared, 3)
         record["median_gap"] = round(median_gap, 1)
         if (
@@ -1007,11 +1274,13 @@ def _restore_native_texture(
     scale_factor: float,
     unchanged: Image.Image | None = None,
     borrow_texture: bool = True,
+    refined_mask: Image.Image | None = None,
 ) -> tuple[Image.Image, dict[str, Any]]:
     """Détail natif de la zone retouchée (voir texture_restore).
 
     Étape d'embellissement : une erreur n'annule jamais la retouche, l'image
-    est alors rendue telle quelle (l'annulation reste propagée).
+    est alors rendue telle quelle (l'annulation reste propagée). La zone déjà
+    retouchée en natif par la passe locale garde son propre détail.
     """
     engine._check_cancelled()
     if not borrow_texture:
@@ -1039,6 +1308,8 @@ def _restore_native_texture(
             "retouche conservée sans restitution du détail natif."
         )
         return image, {"applied": False, "error": f"{type(exc).__name__}: {exc}"}
+    if refined_mask is not None and refined_mask.getbbox():
+        restored = Image.composite(image, restored, refined_mask)
     if stats["applied"]:
         applied = stats["regions"]
         blocks = sum(item.get("blocks", 0) for item in applied)
@@ -1082,6 +1353,7 @@ def run_selective_hr_tiles(
     noise_ratio: float | None = None,
     unchanged: Image.Image | None = None,
     borrow_texture: bool = True,
+    analysis_cache: dict | None = None,
 ) -> tuple[Image.Image, list[str], dict[str, Any]]:
     grid, active_tiles = _select_active_tiles(
         engine,
@@ -1100,6 +1372,7 @@ def run_selective_hr_tiles(
             scale_factor,
             unchanged,
             borrow_texture,
+            refined_mask,
         )
         return final, [], {
             "active_tiles": 0,
@@ -1145,7 +1418,8 @@ def run_selective_hr_tiles(
             tx0, ty0, tx1, ty1 = tile["box"]
             native_w, native_h = tx1 - tx0, ty1 - ty0
             work_image = guidance_hr.crop(tile["box"]).convert("RGB")
-            analysis = _analyze_tile(
+            cached = (analysis_cache or {}).get(tuple(tile["box"]))
+            analysis = cached if cached is not None else _analyze_tile(
                 full_rgb,
                 masks.selection,
                 tile["box"],
@@ -1400,7 +1674,8 @@ def run_selective_hr_tiles(
                 del accumulator, denominator
         final = rendered
     final, texture_stats = _restore_native_texture(
-        engine, full_rgb, final, masks, scale_factor, unchanged, borrow_texture
+        engine, full_rgb, final, masks, scale_factor, unchanged, borrow_texture,
+        refined_mask,
     )
     regions = [
         f"Tuiles VHR {tile_side}px @ sélection {tile['box'][0]},{tile['box'][1]}"
@@ -1439,6 +1714,7 @@ def run_global_then_hr_edit(
     auto_mask_selection: bool = False,
     user_prompt: str | None = None,
     color_fidelity: bool = True,
+    auto_tile_side: bool = False,
 ) -> tuple[Image.Image, list[str], dict[str, Any]]:
     # L'intention se lit dans la demande d'origine : une reformulation (JSON
     # anglais) peut contenir « smoothly » sans demander de lissage.
@@ -1731,6 +2007,42 @@ def run_global_then_hr_edit(
         )
     guidance_hr = Image.composite(edited_hr, full_rgb, masks.alpha)
     del edited_hr
+    analysis_cache: dict[tuple[int, int, int, int], TileAnalysis] = {}
+    if auto_tile_side and tile_sides:
+        # Le plafond VRAM n'est qu'un maximum : à nombre de tuiles égal, une
+        # tuile plus petite coûte moins cher, et une tuile floue ne passe pas
+        # par FIBO. L'analyse est mise en cache pour la passe des tuiles.
+        def analyze(tile):
+            box = tuple(tile["box"])
+            if box not in analysis_cache:
+                analysis_cache[box] = _analyze_tile(
+                    full_rgb,
+                    masks.selection,
+                    box,
+                    scale_factor=global_scale_factor,
+                    detail_radius=detail_radius,
+                    noise_ratio=noise_ratio,
+                )
+            return analysis_cache[box].needs_generation
+
+        best_side = _cheapest_tile_side(
+            engine,
+            int(tile_sides[0]),
+            lambda side: _select_active_tiles(
+                engine,
+                full_rgb,
+                side,
+                min(overlap_px, side - 16),
+                masks.selection,
+                tile_min_coverage,
+            )[1],
+            steps,
+            "VHR",
+            needs_generation=analyze,
+        )
+        tile_sides = [best_side] + [
+            side for side in tile_sides if side < best_side
+        ]
     attempts = []
     last_oom = None
     for tile_side in tile_sides:
@@ -1754,6 +2066,7 @@ def run_global_then_hr_edit(
                 noise_ratio=noise_ratio,
                 unchanged=unchanged,
                 borrow_texture=borrow_texture,
+                analysis_cache=analysis_cache,
             )
             engine.emit_tile_progress({
                 "kind": "stage",
@@ -1808,6 +2121,7 @@ def run_global_then_hr_edit(
                 global_scale_factor,
                 unchanged,
                 borrow_texture,
+                refined_mask,
             )
             return fallback, ["Passe globale VHR sans raffinement HR"], {
                 "enabled": True,

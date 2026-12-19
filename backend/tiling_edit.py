@@ -8,6 +8,7 @@ from PIL import Image
 
 from backend.editing import match_patch_color
 from backend.low_vram.tiling_adapter import apply_vae_tiling, decide_vae_tiling
+from backend.tiling import plan_crop_tiles
 
 
 def run_full_resolution_edit(
@@ -34,31 +35,15 @@ def run_full_resolution_edit(
     processed_tiles = 0
     peak_vram_mb = 0.0
     effective_reference_count = max(1, min(4, int(reference_count)))
-    plans = []
-    for crop_box in crop_boxes:
-        x0, y0, x1, y1 = crop_box
-        mask_bbox = (
-            mask_full_l.crop(crop_box).point(
-                lambda value: 255 if value >= 128 else 0
-            ).getbbox()
-            if has_mask_pixels
-            else None
-        )
-        focus_box = (
-            (
-                x0 + mask_bbox[0],
-                y0 + mask_bbox[1],
-                x0 + mask_bbox[2],
-                y0 + mask_bbox[3],
-            )
-            if mask_bbox is not None
-            else None
-        )
-        grid = engine.build_full_resolution_tile_grid(
-            crop_box, tile_side, overlap_px, focus_box=focus_box
-        )
-        active_tiles = engine.get_active_tiles(grid, mask_full_l, has_mask_pixels)
-        plans.append((crop_box, grid, active_tiles))
+    plans = plan_crop_tiles(
+        mask_full_l,
+        crop_boxes,
+        tile_side,
+        overlap_px,
+        has_mask_pixels,
+        grid_builder=engine.build_full_resolution_tile_grid,
+        active_selector=engine.get_active_tiles,
+    )
     total_tiles = sum(len(active_tiles) for _, _, active_tiles in plans)
     engine.emit_tile_progress({
         "kind": "plan",

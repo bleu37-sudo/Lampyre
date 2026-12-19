@@ -14,11 +14,45 @@ from backend.colorimetry import (
 )
 from backend.change_mask import _dilate_binary
 from backend.config import DEFAULT_SETTINGS, resolve_edit_mode
+from backend.tiling import (
+    AUTO_TILE_MIN_SIDE,
+    auto_tile_side_candidates,
+    choose_tile_side,
+    plan_crop_tiles,
+)
 
 logger = logging.getLogger("LampyreEditing")
 VAE_TILING_THRESHOLD = 512
 MIN_HQ_FALLBACK_SIDE = 512
 OUTPUT_METADATA_KEYS = ("icc_profile", "exif", "dpi")
+
+
+def _resident_headroom(engine) -> float | None:
+    probe = getattr(engine, "_resident_tile_headroom_mb", None)
+    return probe() if callable(probe) else None
+
+
+def _cheapest_tile_side(
+    engine, max_side: int, active_tiles_for_side, steps: int, tag: str,
+    needs_generation=None,
+) -> int:
+    """Taille de tuile (≤ plafond VRAM) qui minimise le coût estimé de la grille réelle."""
+    candidates = auto_tile_side_candidates(
+        max_side, min(AUTO_TILE_MIN_SIDE, int(max_side))
+    )
+    if len(candidates) < 2:
+        return int(max_side)
+    side, evaluations = choose_tile_side(
+        candidates, active_tiles_for_side, steps, needs_generation
+    )
+    engine.emit_log(
+        f"[{tag} TAILLE AUTO] {side}px retenu (plafond VRAM {max_side}px) | "
+        + " | ".join(
+            f"{candidate}px: {count} tuile(s), coût {cost:.1f}"
+            for candidate, count, cost in evaluations
+        )
+    )
+    return side
 
 
 def _with_color_fidelity(prompt: str) -> str:
@@ -260,12 +294,15 @@ def edit_image(
             total_vram_mb=plan.get("total_vram_mb", 0.0),
             direct_cuda=engine.offload_mode == "cuda_direct",
             legacy_spec=getattr(engine, "_active_legacy_spec", None),
+            resident_headroom_mb=_resident_headroom(engine),
         )
         requested_tile_side = hq["tile_side"]
         candidate_sides = engine._hq_retry_sides(requested_tile_side)
         engine.emit_log(
             "[VHR DÉMARRAGE] Décision globale basse résolution, "
-            f"puis restauration sélective HR en tuiles {requested_tile_side}px."
+            f"puis restauration sélective HR en tuiles {requested_tile_side}px "
+            f"max ({'auto' if hq['auto'] else 'configurée'}, "
+            f"{hq['selection_basis']})."
         )
         if engine.device == "cuda" and torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
@@ -302,6 +339,7 @@ def edit_image(
                     ),
                     user_prompt=prompt,
                     color_fidelity=color_fidelity,
+                    auto_tile_side=hq["auto"],
                 )
             )
         except InterruptedError:
@@ -352,9 +390,30 @@ def edit_image(
             total_vram_mb=plan.get("total_vram_mb", 0.0),
             direct_cuda=engine.offload_mode == "cuda_direct",
             legacy_spec=getattr(engine, "_active_legacy_spec", None),
+            resident_headroom_mb=_resident_headroom(engine),
         )
         requested_tile_side = hq["tile_side"]
         first_tile_side = requested_tile_side
+        if hq["auto"]:
+            first_tile_side = _cheapest_tile_side(
+                engine,
+                requested_tile_side,
+                lambda side: [
+                    tile
+                    for _, _, active in plan_crop_tiles(
+                        mask_full_l,
+                        crop_boxes,
+                        side,
+                        min(hq["overlap_px"], side - 16),
+                        has_mask_pixels,
+                        grid_builder=engine.build_full_resolution_tile_grid,
+                        active_selector=engine.get_active_tiles,
+                    )
+                    for tile in active
+                ],
+                eff_steps,
+                "HQ",
+            )
         candidate_sides = engine._hq_retry_sides(first_tile_side)
         engine.emit_log(
             "[HQ VRAM] "
@@ -379,7 +438,7 @@ def edit_image(
                     steps=eff_steps,
                     guidance_scale=eff_cfg,
                     seed=eff_seed,
-                    reference_count=1 if candidate_side < requested_tile_side else reference_count,
+                    reference_count=1 if candidate_side < first_tile_side else reference_count,
                     tile_side=candidate_side,
                     overlap_px=hq["overlap_px"],
                     has_mask_pixels=has_mask_pixels,

@@ -295,7 +295,7 @@
       transition: opacity 0.16s ease;
     }
     #progressCanvas.active { opacity: 1; }
-    #maskCanvas { position: absolute; inset: 0; z-index: 4; width: 100%; height: 100%; opacity: 0.65; cursor: none; }
+    #maskCanvas { position: absolute; inset: 0; z-index: 4; width: 100%; height: 100%; opacity: 0.65; cursor: crosshair; }
     #maskCanvas.compare-mode { cursor: default; }
     #maskCanvas.lasso-mode { cursor: crosshair; }
     #maskCanvas.rectangle-mode { cursor: crosshair; }
