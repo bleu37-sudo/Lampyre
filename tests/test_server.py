@@ -425,6 +425,17 @@ class ServerEndpointTests(unittest.TestCase):
         finally:
             server._inference_lock.release()
 
+    def test_init_reload_reuses_compatible_model_instead_of_unloading(self):
+        with (
+            patch.object(server.engine, "is_model_downloaded", return_value=True),
+            patch.object(server.engine, "unload_model") as unload,
+            patch.object(server.engine, "load_model") as load,
+        ):
+            server._run_init_worker(force_reload=True)
+
+        unload.assert_not_called()
+        load.assert_called_once()
+
     def test_update_endpoint_returns_immediately_and_keeps_gpu_lock_in_background(self):
         callbacks = {}
 
@@ -651,44 +662,30 @@ class ServerEndpointTests(unittest.TestCase):
         )
         self.assertEqual(bad_resp.status_code, 400)
 
-    def test_upscale_response_does_not_wait_for_background_model_restore(self):
-        restore_started = threading.Event()
-        allow_restore = threading.Event()
-        restore_finished = threading.Event()
-
+    def test_upscale_response_defers_model_restore_until_needed(self):
         def fake_upscale(**kwargs):
             self.assertTrue(kwargs["defer_model_restore"])
             server.engine.pipe = None
             return Image.new("RGB", (4, 4), (7, 8, 9))
 
-        def slow_restore(**_kwargs):
-            restore_started.set()
-            self.assertTrue(allow_restore.wait(2))
-            server.engine.pipe = object()
-            restore_finished.set()
+        with (
+            patch.object(server.engine, "upscale_image", side_effect=fake_upscale),
+            patch.object(server.engine, "load_model") as load,
+        ):
+            response = self.client.post(
+                "/api/upscale",
+                json={
+                    "image_b64": image_b64((2, 2)),
+                    "scale_factor": 2,
+                    "settings": {},
+                },
+            )
 
-        try:
-            with (
-                patch.object(server.engine, "upscale_image", side_effect=fake_upscale),
-                patch.object(server.engine, "load_model", side_effect=slow_restore),
-            ):
-                response = self.client.post(
-                    "/api/upscale",
-                    json={
-                        "image_b64": image_b64((2, 2)),
-                        "scale_factor": 2,
-                        "settings": {},
-                    },
-                )
-
-            self.assertEqual(response.status_code, 200)
-            self.assertTrue(restore_started.wait(1))
-            self.assertFalse(restore_finished.is_set())
-            self.assertTrue(response.json()["models_restoring"])
-            self.assertTrue(server._status_snapshot()["models_restoring"])
-        finally:
-            allow_restore.set()
-            self.assertTrue(restore_finished.wait(2))
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn("models_restoring", response.json())
+        self.assertFalse(server._status_snapshot()["models_restoring"])
+        self.assertIsNone(server.engine.pipe)
+        load.assert_not_called()
 
 
 if __name__ == "__main__":

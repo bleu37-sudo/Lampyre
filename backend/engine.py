@@ -133,6 +133,8 @@ class FiboTurboEngine:
         self.offload_mode = "none"
         self.last_inference_ms = None
         self.last_phase_timings_ms = None
+        self.last_model_load_ms = None
+        self.last_model_load_phase_timings_ms = None
         self.last_peak_vram_mb = None
         self.last_edit_region = None
         self.last_hq_stats = None
@@ -341,6 +343,8 @@ class FiboTurboEngine:
             "vram_reserved_mb": reserved_mb,
             "last_inference_ms": self.last_inference_ms,
             "last_phase_timings_ms": self.last_phase_timings_ms,
+            "last_model_load_ms": self.last_model_load_ms,
+            "last_model_load_phase_timings_ms": self.last_model_load_phase_timings_ms,
             "last_peak_vram_mb": self.last_peak_vram_mb,
             "last_edit_region": self.last_edit_region,
             "last_hq_stats": self.last_hq_stats,
@@ -1618,6 +1622,10 @@ class FiboTurboEngine:
 
     @serialized_operation
     def load_model(self, hf_token: str = "", progress_callback=None, settings: dict | None = None):
+        load_started_at = time.perf_counter()
+        self.last_model_load_ms = None
+        self.last_model_load_phase_timings_ms = {}
+
         def notify(m):
             self.emit_log(m)
             if progress_callback:
@@ -1737,6 +1745,12 @@ class FiboTurboEngine:
                 self.loaded_dtype == dtype
                 and self._loaded_low_vram_signature == low_vram_signature
             ):
+                elapsed_ms = round((time.perf_counter() - load_started_at) * 1000.0, 1)
+                self.last_model_load_ms = elapsed_ms
+                self.last_model_load_phase_timings_ms = {
+                    "reuse_check_ms": elapsed_ms,
+                    "total_ms": elapsed_ms,
+                }
                 notify("[MOTEUR] Modèle déjà chargé en mémoire avec la précision optimale.")
                 return
             notify(f"[MOTEUR] Rechargement du modèle ({self.loaded_dtype} -> {dtype})...")
@@ -1870,6 +1884,7 @@ class FiboTurboEngine:
         else:
             notify(f"[CHARGEMENT] Instanciation du pipeline diffusers ({dtype}, variante={variant})...")
 
+        prepare_ms = round((time.perf_counter() - load_started_at) * 1000.0, 1)
         manager = None
         if cfg_settings.get("low_vram_enabled"):
             manager = LowVRAMManager(
@@ -1886,6 +1901,7 @@ class FiboTurboEngine:
                 tuning=tuning,
             ).prepare()
 
+        pipeline_started_at = time.perf_counter()
         self.pipe = self._load_pipeline_with_fallback(
             source_id=model_dir if local_ready else MODEL_ID,
             dtype=dtype,
@@ -1895,6 +1911,7 @@ class FiboTurboEngine:
             quantization_config=quant_config,
             components=components,
         )
+        pipeline_ms = round((time.perf_counter() - pipeline_started_at) * 1000.0, 1)
         self._active_model_dir = model_dir
         self._model_variant_applied = variant
         self._finalize_prequantized_weights(
@@ -1929,7 +1946,18 @@ class FiboTurboEngine:
             )
         self._loaded_low_vram_signature = low_vram_signature
         self.flush_vram("après chargement")
-        notify(f"[PRÊT] Moteur FIBO 2.0 Edit Turbo opérationnel (profil {profile.upper()}, {self.loaded_dtype}).")
+        total_ms = round((time.perf_counter() - load_started_at) * 1000.0, 1)
+        self.last_model_load_ms = total_ms
+        self.last_model_load_phase_timings_ms = {
+            "prepare_ms": prepare_ms,
+            "pipeline_ms": pipeline_ms,
+            "post_process_ms": round(total_ms - prepare_ms - pipeline_ms, 1),
+            "total_ms": total_ms,
+        }
+        notify(
+            f"[PRÊT] Moteur FIBO 2.0 Edit Turbo opérationnel en {total_ms / 1000.0:.1f}s "
+            f"(profil {profile.upper()}, {self.loaded_dtype})."
+        )
 
     def _find_mask_component_boxes(
         self, binary_mask_l: Image.Image, orig_w: int, orig_h: int
