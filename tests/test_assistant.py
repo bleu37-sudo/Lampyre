@@ -261,6 +261,51 @@ class PromptAssistantTests(unittest.TestCase):
         self.assertEqual(engine.last_assistant_timings_ms["stop"], "eos")
         self.assertEqual(engine.last_assistant_timings_ms["tokens"], 1)
 
+    def test_qwen_decode_uses_modern_cache_without_legacy_output_access(self):
+        class Tokenizer:
+            eos_token_id = 9
+            unk_token_id = None
+
+            def decode(self, ids, skip_special_tokens=False):
+                return "x" * len(ids)
+
+        class Output:
+            def __init__(self, token):
+                self.logits = torch.zeros(1, 1, 10)
+                self.logits[0, -1, token] = 1.0
+                self.cache = object()
+
+            @property
+            def past_key_values(self):
+                raise AssertionError("deprecated output alias was accessed")
+
+        class TextEncoder:
+            def __init__(self):
+                self.calls = []
+
+            def forward(self, input_ids=None, use_cache=True, cache=None, **_):
+                return None
+
+            def __call__(self, **kwargs):
+                self.calls.append(kwargs)
+                token = 1 if len(self.calls) == 1 else self.eos_token_id
+                return Output(token)
+
+            eos_token_id = 9
+
+        engine = FiboTurboEngine.__new__(FiboTurboEngine)
+        engine.pipe = None
+        engine.emit_log = Mock()
+        engine._qwen_residency_budget_mb = Mock(return_value=0.0)
+        processor = SimpleNamespace(tokenizer=Tokenizer())
+        text_encoder = TextEncoder()
+
+        text = engine._run_qwen_decode(text_encoder, processor, {}, 3)
+
+        self.assertEqual(text, "x")
+        self.assertIn("cache", text_encoder.calls[1])
+        self.assertNotIn("past_key_values", text_encoder.calls[1])
+
     def test_qwen_oom_retries_with_fewer_resident_layers_and_remembers_it(self):
         from contextlib import contextmanager
 

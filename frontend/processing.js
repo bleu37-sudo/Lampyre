@@ -622,6 +622,7 @@
       resolutionCheckPending = true;
       let promptText = document.getElementById("promptInput").value.trim();
       const s = readSettingsFromForm();
+      const autoEnhancePrompt = document.getElementById("promptAutoEnhance").checked;
       const usePaintedMask = maskMode === "manual";
       const hasMask = usePaintedMask && maskHasPixels();
 
@@ -639,7 +640,7 @@
       if (
         promptText
         && promptText !== enhancedPromptInUse
-        && document.getElementById("promptAutoEnhance").checked
+        && autoEnhancePrompt
       ) {
         collapsePromptEditor();
         serverProcessing = true;
@@ -735,7 +736,12 @@
             steps: s.steps,
             seed: renderSeed,
             reference_count: 1,
-            settings: { ...s, seed: renderSeed, mask_mode: maskMode },
+            settings: {
+              ...s,
+              seed: renderSeed,
+              mask_mode: maskMode,
+              prompt_condense: autoEnhancePrompt && s.prompt_condense,
+            },
             resolution_policy: "native",
             progress_id: createTileProgressId(),
           };

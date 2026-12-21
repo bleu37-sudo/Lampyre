@@ -3334,11 +3334,13 @@ class FiboTurboEngine:
             te_params = set(inspect.signature(text_encoder.forward).parameters.keys())
         except Exception as exc:
             logger.debug(
-                "Signature du text encoder indisponible; past_key_values utilisé: %s",
+                "Signature du text encoder indisponible; cache utilisé: %s",
                 exc,
             )
             te_params = set()
-        cache_kw = "cache" if "cache" in te_params else "past_key_values"
+        cache_kw = (
+            "past_key_values" if "past_key_values" in te_params else "cache"
+        )
         stop_ids = self._qwen_stop_token_ids(text_encoder, processor)
         tokenizer = processor.tokenizer
         generated_ids: list[int] = []
@@ -3369,7 +3371,11 @@ class FiboTurboEngine:
                 # Seul le dernier token sert : évite des logits (séquence × 152k) en VRAM.
                 prefill_kwargs["logits_to_keep"] = 1
             out = text_encoder(**inputs, **prefill_kwargs)
-            past = getattr(out, "past_key_values", None)
+            past = (
+                out.cache
+                if hasattr(out, "cache")
+                else getattr(out, "past_key_values", None)
+            )
             next_tok = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
             tok_id = int(next_tok.item())
             prefill_ms = (time.perf_counter() - prefill_started) * 1000.0
@@ -3388,7 +3394,11 @@ class FiboTurboEngine:
                 if past is not None:
                     step_kwargs[cache_kw] = past
                 out = text_encoder(**step_kwargs)
-                past = getattr(out, "past_key_values", None)
+                past = (
+                    out.cache
+                    if hasattr(out, "cache")
+                    else getattr(out, "past_key_values", None)
+                )
                 next_tok = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
                 tok_id = int(next_tok.item())
             decode_ms = (time.perf_counter() - decode_started) * 1000.0

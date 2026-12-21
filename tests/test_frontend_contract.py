@@ -251,7 +251,12 @@ class FrontendContractTests(unittest.TestCase):
         end = self.script.index("async function cancelHQEdit()", start)
         edit_flow = self.script[start:end]
         enhancement = edit_flow.index(
-            'document.getElementById("promptAutoEnhance").checked'
+            'const autoEnhancePrompt = document.getElementById("promptAutoEnhance").checked;'
+        )
+        self.assertIn("&& autoEnhancePrompt", edit_flow)
+        self.assertIn(
+            "prompt_condense: autoEnhancePrompt && s.prompt_condense,",
+            edit_flow,
         )
         render = edit_flow.index('sendImageApi("/api/edit"', enhancement)
         self.assertLess(enhancement, render)

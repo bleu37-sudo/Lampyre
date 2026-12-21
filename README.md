@@ -2,7 +2,7 @@
 
 Lampyre est une application Windows de retouche photo locale par IA. Elle combine une interface web, un backend FastAPI et des modèles locaux pour modifier une zone d'image à partir d'un masque et d'une instruction textuelle.
 
-Version de distribution actuelle : `3.13.5` (voir [`VERSION`](VERSION)).
+Version de distribution actuelle : (voir [`VERSION`](VERSION)).
 
 ## Confidentialité
 
