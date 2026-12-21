@@ -121,11 +121,20 @@ from backend.server import app, updater
 
 RESTART_EXIT_CODE = 3
 DEFAULT_PORT = 38888
+DEFAULT_HOST = "127.0.0.1"
 FALLBACK_PORT_START = 38201
 FALLBACK_PORT_END = 38400
 
 
+def resolve_server_host() -> str:
+    configured_host = os.environ.get("LAMPYRE_HOST", DEFAULT_HOST).strip()
+    if configured_host not in {DEFAULT_HOST, "0.0.0.0"}:
+        raise OSError(f"Adresse LAMPYRE_HOST invalide : {configured_host!r}.")
+    return configured_host
+
+
 def reserve_server_socket() -> tuple[socket.socket, int]:
+    host = resolve_server_host()
     configured_port = os.environ.get("LAMPYRE_PORT", "").strip()
     if configured_port:
         try:
@@ -146,7 +155,7 @@ def reserve_server_socket() -> tuple[socket.socket, int]:
                     socket.SO_EXCLUSIVEADDRUSE,
                     1,
                 )
-            server_socket.bind(("127.0.0.1", port))
+            server_socket.bind((host, port))
             server_socket.listen()
             return server_socket, port
         except OSError:
@@ -166,8 +175,8 @@ def get_free_port() -> int:
 
 
 def run_server(server_socket: socket.socket):
-    port = server_socket.getsockname()[1]
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    host, port = server_socket.getsockname()[:2]
+    config = uvicorn.Config(app, host=host, port=port, log_level="warning")
     uvicorn.Server(config).run(sockets=[server_socket])
 
 
@@ -189,7 +198,7 @@ if __name__ == "__main__":
     except OSError as exc:
         print(f"[LAMPYRE] {exc}", flush=True)
         sys.exit(1)
-    url = f"http://127.0.0.1:{port}"
+    url = f"http://{DEFAULT_HOST}:{port}"
     server_thread = threading.Thread(
         target=run_server,
         args=(server_socket,),

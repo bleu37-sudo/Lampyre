@@ -161,6 +161,8 @@ class FrontendContractTests(unittest.TestCase):
         self.assertIn('id="vramBadge"', self.html)
         self.assertIn('id="computerBadge" hidden', self.html)
         self.assertIn("computerBadge.hidden = !data.web_service;", self.script)
+        self.assertIn('`Serveur : ${data.in_docker ? "(docker)" :', self.script)
+        self.assertNotIn("`PC : ", self.script)
         self.assertIn(".hardware-badge {", self.styles)
 
     def test_update_runs_non_blocking_and_does_not_restart_automatically(self):

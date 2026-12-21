@@ -137,6 +137,36 @@ class ServerStartupTests(unittest.TestCase):
         self.assertEqual(reserved_socket.bound_address, ("127.0.0.1", 40123))
         socket_class.assert_called_once_with(socket.AF_INET, socket.SOCK_STREAM)
 
+    def test_container_host_can_bind_all_interfaces(self):
+        class FakeSocket:
+            def __init__(self, *args):
+                self.bound_address = None
+
+            def setsockopt(self, *args):
+                pass
+
+            def bind(self, address):
+                self.bound_address = address
+
+            def listen(self):
+                pass
+
+            def close(self):
+                pass
+
+        environment = {"LAMPYRE_HOST": "0.0.0.0", "LAMPYRE_PORT": "40123"}
+        with patch.dict(os.environ, environment):
+            with patch.object(launcher.socket, "socket", return_value=FakeSocket()):
+                reserved_socket, port = launcher.reserve_server_socket()
+
+        self.assertEqual(port, 40123)
+        self.assertEqual(reserved_socket.bound_address, ("0.0.0.0", 40123))
+
+    def test_invalid_container_host_is_reported(self):
+        with patch.dict(os.environ, {"LAMPYRE_HOST": "example.com"}):
+            with self.assertRaisesRegex(OSError, "Adresse LAMPYRE_HOST invalide"):
+                launcher.reserve_server_socket()
+
     def test_invalid_configured_port_is_reported(self):
         with patch.dict(os.environ, {"LAMPYRE_PORT": "invalid"}):
             with self.assertRaisesRegex(OSError, "Port LAMPYRE_PORT invalide"):
@@ -255,6 +285,44 @@ class LauncherGpuDetectionTests(unittest.TestCase):
         self.assertIn('call "%SERVICE_APP_DIR%Lancer_Lampyre.bat"', bat_content)
         self.assertIn(r'data\admin_code.txt', bat_content)
         self.assertIn("LAMPYRE_ADMIN_CODE", bat_content)
+
+    def test_docker_launcher_uses_gpu_and_persistent_data(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "Docker.bat"), "r", encoding="utf-8") as stream:
+            bat_content = stream.read()
+        with open(os.path.join(root, "Dockerfile"), "r", encoding="utf-8") as stream:
+            dockerfile_content = stream.read()
+
+        self.assertIn("--gpus all", bat_content)
+        self.assertIn("docker.exe build", bat_content)
+        self.assertIn("--load", bat_content)
+        self.assertIn("--provenance=false", bat_content)
+        self.assertIn("LAMPYRE_DOCKER_FORCE_BUILD", bat_content)
+        self.assertIn("Image existante reutilisee", bat_content)
+        self.assertIn(":container_ready_for_build", bat_content)
+        self.assertIn('docker.exe stop -t 15 "%CONTAINER_NAME%"', bat_content)
+        self.assertIn("call :finish 1", bat_content)
+        self.assertIn("call :finish 0", bat_content)
+        self.assertIn('if /i not "%LAMPYRE_NO_PAUSE%"=="1"', bat_content)
+        self.assertIn('for /l %%R in (1,1,12)', bat_content)
+        self.assertIn('docker.exe image inspect "%IMAGE_NAME%"', bat_content)
+        self.assertNotIn("\ndocker build", bat_content)
+        self.assertIn("--mount \"type=bind,source=%DATA_DIR%,target=/app/data\"", bat_content)
+        self.assertIn("create_docker_credentials.ps1", bat_content)
+        self.assertIn("lampyre.conf", bat_content)
+        self.assertIn('for /f "usebackq delims=" %%U in ("%PUBLIC_URL_FILE%")', bat_content)
+        self.assertNotIn("-p 127.0.0.1:", bat_content)
+        self.assertIn("FIBO local detecte", bat_content)
+        self.assertIn("HF_HUB_OFFLINE=1", bat_content)
+        self.assertIn("--progress=plain", bat_content)
+        self.assertNotIn("docker info >nul 2>&1", bat_content)
+        self.assertIn("LAMPYRE_HOST=0.0.0.0", dockerfile_content)
+        self.assertIn("LAMPYRE_DISABLE_SOURCE_FILTERS=1", dockerfile_content)
+        self.assertIn("LAMPYRE_IN_DOCKER=1", dockerfile_content)
+        self.assertIn('CMD ["python", "/app/docker_entrypoint.py"]', dockerfile_content)
+        self.assertIn("FROM caddy:", dockerfile_content)
+        self.assertIn("FROM cloudflare/cloudflared:", dockerfile_content)
+        self.assertIn('VOLUME ["/app/data"]', dockerfile_content)
 
 
 if __name__ == "__main__":

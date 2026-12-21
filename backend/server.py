@@ -74,6 +74,10 @@ SOURCE_FILTERS_DISABLED = (
     os.environ.get("LAMPYRE_DISABLE_SOURCE_FILTERS", "").strip().lower()
     in {"1", "true", "yes", "on"}
 )
+IN_DOCKER = (
+    os.environ.get("LAMPYRE_IN_DOCKER", "").strip().lower()
+    in {"1", "true", "yes", "on"}
+)
 SESSION_COOKIE = "lampyre_session"
 SESSION_HEADERS = ("x-lampyre-session-token", "x-lampyre-session")
 ASYNC_HEADER = "x-lampyre-async"
@@ -1031,6 +1035,7 @@ def get_status(request: Request):
             "is_admin": session.is_admin,
             "admin_login_available": bool(ADMIN_CODE) and not session.is_admin,
             "web_service": SOURCE_FILTERS_DISABLED,
+            "in_docker": IN_DOCKER,
             "computer_name": socket.gethostname() if SOURCE_FILTERS_DISABLED else None,
             "settings": current_settings,
             "telemetry": telemetry,

@@ -558,7 +558,7 @@
         const computerBadge = document.getElementById("computerBadge");
         computerBadge.hidden = !data.web_service;
         computerBadge.textContent = data.web_service
-          ? `PC : ${data.computer_name || tr("Unknown", "Inconnu")}`
+          ? `Serveur : ${data.in_docker ? "(docker)" : (data.computer_name || tr("Unknown", "Inconnu"))}`
           : "";
         document.getElementById("splashMsg").textContent = translateRuntimeText(data.message);
 

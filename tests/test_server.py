@@ -135,6 +135,7 @@ class ServerEndpointTests(unittest.TestCase):
         self.assertTrue(status.json()["capabilities"]["multipart_images"])
         self.assertTrue(status.json()["capabilities"]["tile_progress"])
         self.assertFalse(status.json()["web_service"])
+        self.assertFalse(status.json()["in_docker"])
         self.assertIsNone(status.json()["computer_name"])
         self.assertIn(
             "global_then_hr_tiles", status.json()["capabilities"]["edit_modes"]
@@ -161,6 +162,13 @@ class ServerEndpointTests(unittest.TestCase):
             service_status = self.client.get("/api/status").json()
         self.assertTrue(service_status["web_service"])
         self.assertTrue(service_status["computer_name"])
+
+        with (
+            patch.object(server, "SOURCE_FILTERS_DISABLED", True),
+            patch.object(server, "IN_DOCKER", True),
+        ):
+            docker_status = self.client.get("/api/status").json()
+        self.assertTrue(docker_status["in_docker"])
 
         with patch.object(
             server.engine,

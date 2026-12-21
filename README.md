@@ -209,6 +209,24 @@ exposés dans le panneau de télémétrie et dans `/api/status`.
 
 Lampyre est distribué sous forme d'une archive portable **`lampyre.zip`**. Aucun Python système n'est nécessaire.
 
+### Lancement avec Docker
+
+Sous Windows avec Docker Desktop, un pilote NVIDIA récent et le backend GPU WSL 2
+activé, double-cliquez sur `Docker.bat`. Le script charge le nom d'utilisateur
+et le mot de passe depuis `Documents\lampyre.conf` (ou les emplacements
+`OneDrive\Documents` et `Mes documents`). Si ce fichier n'existe pas, ils sont
+demandés puis enregistrés dans ce fichier. Il construit ensuite l'image avec le
+moteur PyTorch CUDA adapté à la carte, démarre le conteneur avec `--gpus all`, puis publie Lampyre dans un
+Cloudflare Quick Tunnel protégé par Caddy. Le navigateur ouvre l'URL
+`https://*.trycloudflare.com` affichée à la fin du script.
+
+Le dossier `data\` de l'installation est monté dans le conteneur : les modèles
+téléchargés, la configuration, le jeton Hugging Face et les journaux restent
+donc persistants même après la suppression ou la reconstruction du conteneur.
+Le port backend de Lampyre n'est pas publié sur l'hôte : seul le tunnel Cloudflare
+protégé par l'authentification Caddy est accessible. Les journaux temps réel
+sont disponibles avec `docker.exe logs -f lampyre`.
+
 1. Téléchargez **`lampyre.zip`** depuis la page des Releases GitHub ou depuis le lien de téléchargement officiel du projet.
 2. Extrayez entièrement le contenu de `lampyre.zip` dans un dossier Windows ordinaire, par exemple `C:\Lampyre`.
 3. Ne lancez pas directement les fichiers depuis l'archive ouverte ou d'un emplacement temporaire.

@@ -1,0 +1,15 @@
+.git
+.github
+.pytest_cache
+.ruff_cache
+.vscode
+__pycache__
+*.py[cod]
+*.log
+data
+dist
+docs
+runtime
+test_install
+lampyre.zip
+lampyre.zip.sha256
