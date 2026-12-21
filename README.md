@@ -56,6 +56,23 @@ Une autre personne peut mettre la puissance GPU de son ordinateur à disposition
 - elle vous transmet cette URL et ces identifiants ;
 - vous utilisez Lampyre dans votre navigateur et les traitements sont exécutés par son GPU.
 
+Par exemple, si le PC Gamer de votre petit cousin dispose d'au moins 6 Go de VRAM :
+
+1. il installe Docker Desktop ;
+2. il récupère et décompresse le ZIP de Lampyre ;
+3. il lance `Docker.bat` ;
+4. Lampyre se lance dans un conteneur isolé et temporaire, ce qui limite l'impact
+   sur la configuration de son PC et les traces laissées par l'utilisation ;
+5. cela fournit une URL publique temporaire, protégée par le nom d'utilisateur
+   et le mot de passe que le petit cousin a choisis ;
+6. vous ouvrez cette URL dans votre navigateur et utilisez Lampyre presque comme si
+   l'application était installée sur votre propre ordinateur, mais le traitement est
+   réalisé le sien, en toute discrétion.
+
+Comme dans les autres modes, Lampyre ne sauvegarde pas automatiquement les images
+envoyées ni les résultats. Cliquez sur **Enregistrer** pour conserver chaque image
+souhaitée avant de fermer ou de recharger la page.
+
 Le collaborateur conserve les modèles, la configuration et les journaux techniques dans son dossier `data\`. Les images restent temporaires en mémoire pendant les traitements et ne sont pas enregistrées automatiquement : sauvegardez les résultats que vous souhaitez garder.
 
 Partagez l'URL et les identifiants uniquement avec des personnes autorisées. Pour utiliser cette solution, vous devez faire confiance à la personne qui administre le PC et l'instance Lampyre.
