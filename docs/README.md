@@ -1,10 +1,11 @@
 # Base de connaissances Lampyre
 
-Cette documentation décrit le fonctionnement extrait du code source de Lampyre 3.13.4. La source de vérité pour l'embarqué Windows reste `VERSION`, tandis que `pyproject.toml` porte actuellement `3.1.2`; ce décalage de métadonnées est à corriger séparément.
+Cette documentation décrit le fonctionnement extrait du code source de Lampyre 3.13.5. La source de vérité pour l'embarqué Windows reste `VERSION`, tandis que `pyproject.toml` porte actuellement `3.1.2`; ce décalage de métadonnées est à corriger séparément.
 
 ## Pour commencer
 
 - [Vue d'ensemble des fonctionnalités](fonctionnalites.md)
+- [Collaboration à distance](collaboration.md)
 - [Installation et exploitation](installation-et-exploitation.md)
 - [Docker, Caddy et Cloudflare](docker.md)
 - [Dépannage](depannage.md)

@@ -98,9 +98,12 @@
     .mask-toolbar .tool-group input[type="range"] { width: 92px; }
     .mask-toolbar .tool-group.mask-hue input[type="range"] { width: 72px; }
 
-    .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 1.08rem; }
+    .brand { display: flex; align-items: center; gap: 9px; }
     .brand-link { color: inherit; display: flex; align-items: center; gap: 9px; text-decoration: none; cursor: pointer; }
     .brand-logo { width: 42px; height: 42px; object-fit: contain; flex: 0 0 auto; }
+    .brand-copy { display: flex; flex-direction: column; align-items: flex-start; line-height: 1; }
+    .brand-name { font-weight: 700; font-size: 1.08rem; }
+    .brand-version { margin-top: 3px; color: var(--muted); font-size: 0.62rem; font-weight: 400; }
 
     .telemetry-strip { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .badge {
@@ -1374,7 +1377,7 @@
     }
 
     @media (max-width: 480px) {
-      .brand > .brand-link > span { display: none; }
+      .brand-copy { display: none; }
       .brand-link { gap: 0; }
     }
 

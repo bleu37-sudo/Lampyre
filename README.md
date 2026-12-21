@@ -2,7 +2,16 @@
 
 Lampyre est une application Windows de retouche photo locale par IA. Elle combine une interface web, un backend FastAPI et des modèles locaux pour modifier une zone d'image à partir d'un masque et d'une instruction textuelle.
 
-Version de distribution actuelle : `3.13.4` (voir [`VERSION`](VERSION)).
+Version de distribution actuelle : `3.13.5` (voir [`VERSION`](VERSION)).
+
+## Confidentialité
+
+- **Aucune censure dans la retouche** : Lampyre n'applique pas de filtre éditorial à vos images ou à vos instructions.
+- **Inférence locale** : les modifications sont calculées par les modèles chargés sur votre machine ou dans votre conteneur Docker. Aucun service externe d'IA ne reçoit vos images pour générer le résultat.
+- **Images non stockées par l'application** : en mode local comme dans le mode serveur/Docker, les images restent dans la mémoire du navigateur pendant la session et dans la mémoire du serveur uniquement pendant le traitement. Lampyre ne les enregistre pas automatiquement.
+- **À enregistrer explicitement** : si vous voulez conserver une version, cliquez sur **Enregistrer** ou téléchargez-la. Fermer ou recharger la page peut faire disparaître les images et versions non sauvegardées.
+
+En mode Docker ou tunnelisé, les données circulent entre votre navigateur et votre propre instance Lampyre via le réseau et, dans le parcours fourni, via Caddy/Cloudflare Tunnel. Aucun stockage d'image permanent n'est ajouté par Lampyre, mais utilisez une connexion protégée et un accès restreint.
 
 ## Fonctionnalités
 
@@ -36,6 +45,21 @@ Prérequis :
 
 Les modèles, réglages, versions de configuration et journaux sont conservés dans `data\`. Le runtime portable se trouve dans `runtime\`.
 
+## Collaboration : partager la puissance d'un PC
+
+Une autre personne peut mettre la puissance GPU de son ordinateur à disposition, sans héberger vos images sur un service d'IA externe :
+
+- son PC doit disposer d'une carte NVIDIA avec au moins 6 Go de VRAM ;
+- elle installe Docker Desktop avec le backend WSL 2 ;
+- elle lance `Docker.bat` ;
+- le script fournit une URL publique protégée par un nom d'utilisateur et un mot de passe ;
+- elle vous transmet cette URL et ces identifiants ;
+- vous utilisez Lampyre dans votre navigateur et les traitements sont exécutés par son GPU.
+
+Le collaborateur conserve les modèles, la configuration et les journaux techniques dans son dossier `data\`. Les images restent temporaires en mémoire pendant les traitements et ne sont pas enregistrées automatiquement : sauvegardez les résultats que vous souhaitez garder.
+
+Partagez l'URL et les identifiants uniquement avec des personnes autorisées. Pour utiliser cette solution, vous devez faire confiance à la personne qui administre le PC et l'instance Lampyre.
+
 ## Docker
 
 Avec Docker Desktop, WSL 2 et l'accès GPU NVIDIA :
@@ -43,6 +67,12 @@ Avec Docker Desktop, WSL 2 et l'accès GPU NVIDIA :
 1. lancez `Docker.bat` ;
 2. saisissez les identifiants HTTP Basic lorsque le script les demande ;
 3. ouvrez dans le navigateur l'URL Cloudflare Quick Tunnel affichée.
+
+Le nom d'utilisateur et le mot de passe HTTP Basic sont la **configuration locale** de
+l'accès Docker. `Docker.bat` les conserve dans `Documents\lampyre.conf` (ou dans le
+dossier `Documents` de OneDrive/Windows correspondant). Ce fichier contient le login
+et le mot de passe en clair : gardez-le privé, ne le partagez pas et ne l'ajoutez pas
+au dépôt.
 
 Le script construit l'image, sélectionne CUDA 12.4 ou 12.8 selon le GPU, monte `data\`, protège Lampyre avec Caddy, lance Cloudflare Tunnel et ne publie pas directement le port backend. Voir [la documentation Docker](docs/docker.md).
 

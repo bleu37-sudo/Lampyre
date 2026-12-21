@@ -542,6 +542,10 @@
         configureSessionFromStatus(data);
         applySessionRole(data);
 
+        const appVersion = document.getElementById("appVersion");
+        const version = String(data.app_version || "").trim().replace(/^v/i, "");
+        appVersion.textContent = version ? `v${version}` : "v--";
+
         if (data.update) renderUpdateStatus(data.update);
         if (data.update) openUpdatePopup(data.update);
 

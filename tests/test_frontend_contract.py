@@ -156,6 +156,9 @@ class FrontendContractTests(unittest.TestCase):
         self.assertNotIn('getElementById("modelBadge")', self.script)
 
     def test_hardware_status_is_compact_and_web_service_name_is_conditional(self):
+        self.assertIn('id="appVersion"', self.html)
+        self.assertIn("data.app_version", self.script)
+        self.assertIn('"app_version": updater.current_version()', Path(ROOT / "backend" / "server.py").read_text(encoding="utf-8"))
         self.assertIn('id="hardwareBadge"', self.html)
         self.assertIn('id="gpuBadge"', self.html)
         self.assertIn('id="vramBadge"', self.html)

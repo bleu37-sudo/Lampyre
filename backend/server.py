@@ -1037,6 +1037,7 @@ def get_status(request: Request):
             "web_service": SOURCE_FILTERS_DISABLED,
             "in_docker": IN_DOCKER,
             "computer_name": socket.gethostname() if SOURCE_FILTERS_DISABLED else None,
+            "app_version": updater.current_version(),
             "settings": current_settings,
             "telemetry": telemetry,
             "logs": recent_logs,

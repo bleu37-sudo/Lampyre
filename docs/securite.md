@@ -67,5 +67,9 @@ Le mode Docker place Caddy devant Lampyre avec HTTP Basic. Le fichier de credent
 
 `data\config.json` peut contenir le token HF. Ne le partagez pas et n'ajoutez pas `data\` au contrôle de version. Les modèles téléchargés peuvent contenir plusieurs dizaines de gigaoctets et sont également exclus du dépôt.
 
-Les images de versions et d'historique sont conservées côté navigateur, pas chiffrées par Lampyre ni envoyées à un stockage serveur permanent.
+Lampyre n'applique pas de censure éditoriale aux images ou aux instructions. L'inférence est effectuée par les modèles locaux de l'installation ou du conteneur, sans appel à un service externe d'IA.
+
+Les images de versions et d'historique sont conservées dans la mémoire du navigateur. Pendant un traitement, le serveur les garde également en mémoire temporairement. Lampyre ne les enregistre pas automatiquement sur disque ; l'utilisateur doit télécharger ou enregistrer explicitement les versions à conserver.
+
+En mode Docker ou tunnelisé, les images transitent sur le réseau entre le navigateur, le tunnel et l'instance Lampyre de l'utilisateur. Elles ne sont pas envoyées à un service externe pour être générées, mais l'URL publique doit rester protégée.
 
