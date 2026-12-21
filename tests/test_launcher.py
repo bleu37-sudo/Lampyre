@@ -112,6 +112,60 @@ class ServerStartupTests(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "Aucun port disponible"):
                 launcher.reserve_server_socket()
 
+    def test_configured_port_disables_fallback(self):
+        class FakeSocket:
+            def __init__(self, *args):
+                self.bound_address = None
+
+            def setsockopt(self, *args):
+                pass
+
+            def bind(self, address):
+                self.bound_address = address
+
+            def listen(self):
+                pass
+
+            def close(self):
+                pass
+
+        with patch.dict(os.environ, {"LAMPYRE_PORT": "40123"}):
+            with patch.object(launcher.socket, "socket", return_value=FakeSocket()) as socket_class:
+                reserved_socket, port = launcher.reserve_server_socket()
+
+        self.assertEqual(port, 40123)
+        self.assertEqual(reserved_socket.bound_address, ("127.0.0.1", 40123))
+        socket_class.assert_called_once_with(socket.AF_INET, socket.SOCK_STREAM)
+
+    def test_invalid_configured_port_is_reported(self):
+        with patch.dict(os.environ, {"LAMPYRE_PORT": "invalid"}):
+            with self.assertRaisesRegex(OSError, "Port LAMPYRE_PORT invalide"):
+                launcher.reserve_server_socket()
+
+    def test_unavailable_configured_port_does_not_use_fallback(self):
+        port_attempts = []
+
+        class FakeSocket:
+            def __init__(self, *args):
+                pass
+
+            def setsockopt(self, *args):
+                pass
+
+            def bind(self, address):
+                port_attempts.append(address[1])
+                raise OSError
+
+            def close(self):
+                pass
+
+        with patch.dict(os.environ, {"LAMPYRE_PORT": "40123"}):
+            with patch.object(launcher.socket, "socket", side_effect=FakeSocket):
+                with self.assertRaisesRegex(OSError, "port configuré 40123"):
+                    launcher.reserve_server_socket()
+
+        self.assertEqual(port_attempts, [40123])
+
     def test_run_server_passes_reserved_socket_to_uvicorn(self):
         server_socket = unittest.mock.Mock(spec=socket.socket)
         server_socket.getsockname.return_value = ("127.0.0.1", launcher.DEFAULT_PORT)
@@ -184,6 +238,23 @@ class LauncherGpuDetectionTests(unittest.TestCase):
         self.assertIn('show_step "1/3"', bat_content)
         self.assertIn('show_step "2/3"', bat_content)
         self.assertIn('show_step "3/3"', bat_content)
+
+    def test_cloudflare_service_launcher_configures_tunnel_mode(self):
+        bat_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "Service_web.bat",
+        )
+        with open(bat_path, "r", encoding="utf-8") as stream:
+            bat_content = stream.read()
+
+        self.assertIn('set "LAMPYRE_DISABLE_SOURCE_FILTERS=1"', bat_content)
+        self.assertIn('set "LAMPYRE_NO_BROWSER=1"', bat_content)
+        self.assertIn('set "LAMPYRE_PORT=38888"', bat_content)
+        self.assertIn("Service_web.active.bat", bat_content)
+        self.assertIn('set "LAMPYRE_SERVICE_APP_DIR=%~dp0"', bat_content)
+        self.assertIn('call "%SERVICE_APP_DIR%Lancer_Lampyre.bat"', bat_content)
+        self.assertIn(r'data\admin_code.txt', bat_content)
+        self.assertIn("LAMPYRE_ADMIN_CODE", bat_content)
 
 
 if __name__ == "__main__":

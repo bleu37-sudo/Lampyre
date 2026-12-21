@@ -1,6 +1,7 @@
 import base64
 import io
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -26,6 +27,18 @@ def image_bytes(size=(2, 2), mode="RGB") -> bytes:
     buffer = io.BytesIO()
     Image.new(mode, size, (1, 2, 3)).save(buffer, format="PNG")
     return buffer.getvalue()
+
+
+ASYNC = {"X-Lampyre-Async": "1"}
+
+
+def wait_for_job(client, job_id, timeout=5.0) -> dict:
+    deadline = time.monotonic() + timeout
+    while True:
+        job = client.get(f"/api/jobs/{job_id}").json()
+        if job["status"] not in ("queued", "running") or time.monotonic() > deadline:
+            return job
+        time.sleep(0.02)
 
 
 class AuthErrorTests(unittest.TestCase):
@@ -71,6 +84,9 @@ class ServerEndpointTests(unittest.TestCase):
         )
         response = self.client.get("/api/status")
         self.assertEqual(response.status_code, 200)
+        self.session_id = server.sessions.get(
+            self.client.cookies.get(server.SESSION_COOKIE)
+        ).id
 
     def tearDown(self):
         self.telemetry_patch.stop()
@@ -118,6 +134,8 @@ class ServerEndpointTests(unittest.TestCase):
         status = self.client.get("/api/status")
         self.assertTrue(status.json()["capabilities"]["multipart_images"])
         self.assertTrue(status.json()["capabilities"]["tile_progress"])
+        self.assertFalse(status.json()["web_service"])
+        self.assertIsNone(status.json()["computer_name"])
         self.assertIn(
             "global_then_hr_tiles", status.json()["capabilities"]["edit_modes"]
         )
@@ -138,6 +156,11 @@ class ServerEndpointTests(unittest.TestCase):
         sound = self.client.get("/lampyre_fin_traitement.wav")
         self.assertEqual(sound.status_code, 200)
         self.assertEqual(sound.headers["content-type"], "audio/wav")
+
+        with patch.object(server, "SOURCE_FILTERS_DISABLED", True):
+            service_status = self.client.get("/api/status").json()
+        self.assertTrue(service_status["web_service"])
+        self.assertTrue(service_status["computer_name"])
 
         with patch.object(
             server.engine,
@@ -184,8 +207,7 @@ class ServerEndpointTests(unittest.TestCase):
             )
         self.assertEqual(response.status_code, 500)
         self.assertIn("[OOM]", response.json()["detail"])
-        with server._log_lock:
-            logs = "\n".join(server.log_buffer)
+        logs = "\n".join(server._recent_logs())
         self.assertIn("[API /edit-multipart ERREUR]", logs)
         self.assertIn("[OOM] Diagnostic : Plafond de l'allocateur atteint", logs)
 
@@ -239,9 +261,9 @@ class ServerEndpointTests(unittest.TestCase):
 
     def test_vhr_mask_proposals_are_serialized_and_can_be_approved(self):
         progress_id = "mask-choice"
-        server._begin_tile_progress(progress_id)
-        with server._status_lock:
-            server.status_state["processing"] = True
+        server._begin_tile_progress(progress_id, self.session_id)
+        self.addCleanup(server._end_tile_progress, progress_id)
+        server._progress_states[progress_id].mask_pending = True
         proposal = Image.new("RGB", (20, 10), (244, 63, 94))
         server._publish_tile_progress(progress_id, {
             "kind": "mask_proposals",
@@ -264,12 +286,15 @@ class ServerEndpointTests(unittest.TestCase):
             "proposal_index": 0,
         })
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(server._vhr_mask_selection_state["selected"], 0)
+        self.assertEqual(server._progress_states[progress_id].mask_selected, 0)
 
     def test_vhr_mask_proposals_mark_the_balanced_profile_as_recommended(self):
         events = []
-        server._vhr_mask_selection_state["event"].set()
-        server._vhr_mask_selection_state["selected"] = 1
+        server._begin_tile_progress("reco")
+        self.addCleanup(server._end_tile_progress, "reco")
+        state = server._progress_states["reco"]
+        state.mask_selected = 1
+        state.mask_event.set()
         with patch.object(server, "_publish_tile_progress", lambda _id, event: events.append(event)):
             selected = server._await_vhr_mask_selection("reco", [
                 {"index": 0, "id": "precise"},
@@ -281,7 +306,8 @@ class ServerEndpointTests(unittest.TestCase):
 
     def test_tile_progress_returns_incremental_encoded_patches(self):
         progress_id = "test-progress"
-        server._begin_tile_progress(progress_id)
+        server._begin_tile_progress(progress_id, self.session_id)
+        self.addCleanup(server._end_tile_progress, progress_id)
         server._publish_tile_progress(
             progress_id,
             {
@@ -384,29 +410,60 @@ class ServerEndpointTests(unittest.TestCase):
         )
         self.assertEqual(response.json()["detail"]["resize_proposal"], [1360, 768])
 
-    def test_second_edit_returns_409_while_first_holds_gpu_lock(self):
+    def test_gpu_jobs_from_other_sessions_are_queued_in_order(self):
         started = threading.Event()
         release = threading.Event()
+        order = []
 
-        def slow_edit(**_kwargs):
-            started.set()
-            release.wait(timeout=5)
+        def slow_edit(**kwargs):
+            order.append(kwargs["prompt"])
+            if kwargs["prompt"] == "premier":
+                started.set()
+                release.wait(timeout=5)
             return Image.new("RGB", (2, 2), (4, 5, 6))
+
+        other = TestClient(
+            server.app,
+            base_url="http://127.0.0.1:9876",
+            raise_server_exceptions=False,
+        )
+        self.addCleanup(other.close)
+        other.get("/api/status")
 
         with patch.object(server.engine, "edit_image", side_effect=slow_edit):
             with ThreadPoolExecutor(max_workers=1) as executor:
                 first = executor.submit(
-                    self.client.post, "/api/edit", json=self.edit_payload()
+                    self.client.post,
+                    "/api/edit",
+                    json={**self.edit_payload(), "prompt": "premier"},
                 )
                 self.assertTrue(started.wait(timeout=2))
-                second = self.client.post("/api/edit", json=self.edit_payload())
-                self.assertEqual(second.status_code, 409)
-                description = self.client.post(
+
+                same_session = self.client.post(
                     "/api/describe-region", json=self.describe_payload()
                 )
-                self.assertEqual(description.status_code, 409)
+                self.assertEqual(same_session.status_code, 409)
+
+                queued = other.post(
+                    "/api/edit",
+                    json={**self.edit_payload(), "prompt": "second"},
+                    headers=ASYNC,
+                )
+                self.assertEqual(queued.status_code, 202)
+                self.assertEqual(queued.json()["status"], "queued")
+                self.assertEqual(queued.json()["position"], 1)
+
+                other_status = other.get("/api/status").json()
+                self.assertTrue(other_status["processing"])
+                self.assertTrue(other_status["gpu_busy"])
+
                 release.set()
-                self.assertEqual(first.result(timeout=2).status_code, 200)
+                self.assertEqual(first.result(timeout=5).status_code, 200)
+                job = wait_for_job(other, queued.json()["job_id"])
+
+        self.assertEqual(job["status"], "done")
+        self.assertIn("result_b64", job["result"])
+        self.assertEqual(order, ["premier", "second"])
 
     def test_reload_and_update_are_rejected_during_inference(self):
         acquired = server._inference_lock.acquire(blocking=False)
@@ -490,14 +547,62 @@ class ServerEndpointTests(unittest.TestCase):
             base_url="http://127.0.0.1:9876",
             raise_server_exceptions=False,
         )
+        token = server.sessions.create("test", is_admin=True).token
         try:
             response = header_client.post(
                 "/api/flush-vram",
-                headers={"X-Lampyre-Session-Token": server.SESSION_TOKEN},
+                headers={"X-Lampyre-Session-Token": token},
             )
             self.assertEqual(response.status_code, 200)
         finally:
             header_client.close()
+
+    def test_tunnel_mode_accepts_external_host_and_origin_with_valid_token(self):
+        tunnel_client = TestClient(
+            server.app,
+            base_url="https://lampyre.example.test",
+            raise_server_exceptions=False,
+        )
+        token = server.sessions.create("203.0.113.5").token
+        try:
+            with patch.object(server, "SOURCE_FILTERS_DISABLED", True), patch.object(
+                server.engine,
+                "edit_image",
+                return_value=Image.new("RGB", (2, 2), (4, 5, 6)),
+            ):
+                response = tunnel_client.post(
+                    "/api/edit-multipart",
+                    headers={
+                        "Origin": "https://lampyre.example.test",
+                        "X-Lampyre-Session-Token": token,
+                    },
+                    files={
+                        "image": ("image.png", image_bytes(), "image/png"),
+                        "mask": ("mask.png", image_bytes(), "image/png"),
+                    },
+                    data={"prompt": "modifier", "settings": "{}"},
+                )
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("result_b64", response.json())
+        finally:
+            tunnel_client.close()
+
+    def test_tunnel_mode_still_requires_session_token(self):
+        tunnel_client = TestClient(
+            server.app,
+            base_url="https://lampyre.example.test",
+            raise_server_exceptions=False,
+        )
+        try:
+            with patch.object(server, "SOURCE_FILTERS_DISABLED", True):
+                response = tunnel_client.post(
+                    "/api/flush-vram",
+                    headers={"Origin": "https://lampyre.example.test"},
+                )
+            self.assertEqual(response.status_code, 403)
+            self.assertEqual(response.json()["detail"], "Jeton de session invalide.")
+        finally:
+            tunnel_client.close()
 
     def test_request_body_and_decoded_pixel_limits_are_enforced(self):
         with patch.object(server, "MAX_REQUEST_BYTES", 32):
@@ -572,15 +677,23 @@ class ServerEndpointTests(unittest.TestCase):
         self.assertEqual(multipart.status_code, 200)
         self.assertTrue(multipart.json()["valid_json"])
 
-    def test_prompt_enhancement_returns_409_while_gpu_lock_is_held(self):
+    def test_prompt_enhancement_waits_in_queue_while_gpu_lock_is_held(self):
         acquired = server._inference_lock.acquire(blocking=False)
         self.assertTrue(acquired)
         try:
             response = self.client.post(
                 "/api/enhance-prompt",
                 json={"prompt": "Améliorer la lumière", "mode": "detailed"},
+                headers=ASYNC,
             )
-            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.status_code, 202)
+            self.assertEqual(response.json()["status"], "queued")
+
+            cancelled = self.client.post("/api/edit/cancel")
+            self.assertTrue(cancelled.json()["ok"])
+            job = self.client.get(f"/api/jobs/{response.json()['job_id']}").json()
+            self.assertEqual(job["status"], "cancelled")
+            self.assertEqual(job["error"]["status"], 409)
         finally:
             server._inference_lock.release()
 
@@ -686,6 +799,192 @@ class ServerEndpointTests(unittest.TestCase):
         self.assertFalse(server._status_snapshot()["models_restoring"])
         self.assertIsNone(server.engine.pipe)
         load.assert_not_called()
+
+
+class MultiSessionTests(unittest.TestCase):
+    def setUp(self):
+        self.old_state = server._status_snapshot()
+        self.old_config = server._config_cache
+        self.old_pipe = server.engine.pipe
+        server._config_cache = {
+            "hf_token": "",
+            "settings": dict(server.DEFAULT_SETTINGS),
+        }
+        server.engine.pipe = object()
+        server._set_status(state="ready", processing=False)
+        for patcher in (
+            patch.object(server, "SOURCE_FILTERS_DISABLED", True),
+            patch.object(server.engine, "get_vram_and_model_info", return_value={}),
+            patch.object(server.engine, "flush_vram"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        server.engine.pipe = self.old_pipe
+        server._config_cache = self.old_config
+        with server._status_lock:
+            server.status_state.clear()
+            server.status_state.update(self.old_state)
+
+    def remote_client(self, ip="203.0.113.5"):
+        client = TestClient(
+            server.app,
+            base_url="https://lampyre.example.test",
+            raise_server_exceptions=False,
+            headers={"CF-Connecting-IP": ip},
+        )
+        self.addCleanup(client.close)
+        self.assertEqual(client.get("/api/status").status_code, 200)
+        return client
+
+    def local_client(self):
+        client = TestClient(
+            server.app,
+            base_url="http://127.0.0.1:38888",
+            raise_server_exceptions=False,
+        )
+        self.addCleanup(client.close)
+        self.assertEqual(client.get("/api/status").status_code, 200)
+        return client
+
+    def edit_files(self):
+        return {
+            "image": ("image.png", image_bytes(), "image/png"),
+            "mask": ("mask.png", image_bytes(), "image/png"),
+        }
+
+    def test_each_browser_gets_its_own_session_and_role(self):
+        alice = self.remote_client()
+        bob = self.remote_client("198.51.100.7")
+        local = self.local_client()
+
+        alice_status = alice.get("/api/status").json()
+        bob_status = bob.get("/api/status").json()
+        self.assertNotEqual(alice_status["session_token"], bob_status["session_token"])
+        self.assertFalse(alice_status["is_admin"])
+        self.assertIsNone(alice_status["update"])
+        self.assertEqual(alice_status["logs"], [])
+        self.assertTrue(local.get("/api/status").json()["is_admin"])
+
+    def test_global_actions_are_reserved_to_admin(self):
+        remote = self.remote_client()
+        for path, body in (
+            ("/api/settings", {"settings": {}}),
+            ("/api/flush-vram", None),
+            ("/api/auth", {"hf_token": "hf_x"}),
+            ("/api/update/install", None),
+            ("/api/update/restart", None),
+        ):
+            response = remote.post(path, json=body)
+            self.assertEqual(response.status_code, 403, path)
+        self.assertEqual(self.local_client().post("/api/flush-vram").status_code, 200)
+
+    def test_admin_code_grants_admin_and_locks_after_failures(self):
+        remote = self.remote_client()
+        with patch.object(server, "ADMIN_CODE", "code-secret"):
+            self.assertTrue(remote.get("/api/status").json()["admin_login_available"])
+            for _ in range(5):
+                bad = remote.post("/api/admin/login", json={"code": "faux"})
+                self.assertEqual(bad.status_code, 403)
+            locked = remote.post("/api/admin/login", json={"code": "code-secret"})
+            self.assertEqual(locked.status_code, 429)
+
+            other = self.remote_client("198.51.100.7")
+            granted = other.post("/api/admin/login", json={"code": "code-secret"})
+            self.assertEqual(granted.status_code, 200)
+            self.assertTrue(other.get("/api/status").json()["is_admin"])
+
+    def test_remote_users_cannot_change_memory_placement_per_request(self):
+        remote = self.remote_client()
+        output = Image.new("RGB", (2, 2), (4, 5, 6))
+        with patch.object(server.engine, "edit_image", return_value=output) as edit:
+            response = remote.post(
+                "/api/edit-multipart",
+                files=self.edit_files(),
+                data={
+                    "prompt": "modifier",
+                    "settings": '{"low_vram_enabled": true, "steps": 3}',
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        forwarded = edit.call_args.kwargs["settings"]
+        self.assertEqual(
+            forwarded["low_vram_enabled"],
+            server.DEFAULT_SETTINGS["low_vram_enabled"],
+        )
+
+    def test_jobs_progress_and_cancellation_are_isolated_between_sessions(self):
+        alice = self.remote_client()
+        bob = self.remote_client("198.51.100.7")
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_edit(**_kwargs):
+            started.set()
+            release.wait(timeout=5)
+            return Image.new("RGB", (2, 2), (4, 5, 6))
+
+        with patch.object(server.engine, "edit_image", side_effect=slow_edit):
+            submitted = alice.post(
+                "/api/edit-multipart",
+                files=self.edit_files(),
+                data={"prompt": "a", "progress_id": "alice-render"},
+                headers=ASYNC,
+            )
+            self.assertEqual(submitted.status_code, 202)
+            job_id = submitted.json()["job_id"]
+            self.assertTrue(started.wait(timeout=2))
+
+            self.assertEqual(bob.get(f"/api/jobs/{job_id}").status_code, 404)
+            self.assertEqual(bob.post(f"/api/jobs/{job_id}/cancel").status_code, 404)
+            self.assertFalse(bob.post("/api/edit/cancel").json()["ok"])
+            self.assertFalse(
+                bob.get(
+                    "/api/edit/progress",
+                    params={"progress_id": "alice-render", "after": 0},
+                ).json()["matching"]
+            )
+            hijack = bob.post(
+                "/api/edit-multipart",
+                files=self.edit_files(),
+                data={"prompt": "b", "progress_id": "alice-render"},
+                headers=ASYNC,
+            )
+            self.assertEqual(hijack.status_code, 409)
+            self.assertFalse(bob.get("/api/status").json()["processing"])
+            self.assertTrue(alice.get("/api/status").json()["processing"])
+
+            release.set()
+            job = wait_for_job(alice, job_id)
+        self.assertEqual(job["status"], "done")
+        self.assertIn("result_b64", job["result"])
+
+    def test_vhr_global_image_is_not_returned_to_the_next_user(self):
+        remote = self.remote_client()
+        server.engine.last_vhr_global_image = Image.new("RGB", (2, 2), (9, 9, 9))
+        output = Image.new("RGB", (2, 2), (4, 5, 6))
+        with patch.object(server.engine, "edit_image", return_value=output):
+            first = remote.post("/api/edit-multipart", files=self.edit_files())
+            second = remote.post("/api/edit-multipart", files=self.edit_files())
+        self.assertIn("vhr_global_b64", first.json())
+        self.assertNotIn("vhr_global_b64", second.json())
+
+    def test_progress_of_an_active_job_is_never_evicted(self):
+        with patch.dict(server._progress_states, clear=True), \
+                patch.object(server, "MAX_PROGRESS_STATES", 1):
+            server._begin_tile_progress("actif", "s1")
+            with patch.object(
+                server.job_queue, "active_progress_ids", return_value={"actif"}
+            ):
+                with self.assertRaises(HTTPException) as raised:
+                    server._begin_tile_progress("nouveau", "s2")
+            self.assertEqual(raised.exception.status_code, 503)
+            self.assertIn("actif", server._progress_states)
+
+            with patch.object(server.job_queue, "active_progress_ids", return_value=set()):
+                server._begin_tile_progress("nouveau", "s2")
+            self.assertEqual(list(server._progress_states), ["nouveau"])
 
 
 if __name__ == "__main__":

@@ -142,7 +142,7 @@ class FrontendContractTests(unittest.TestCase):
 
     def test_empty_mask_and_resize_accessibility_contracts(self):
         self.assertIn("maskHasPixels()", self.script)
-        self.assertIn("window.confirm", self.script)
+        self.assertNotIn("window.confirm", self.script)
         self.assertIn("ResizeObserver", self.script)
         self.assertIn(":focus-visible", self.styles)
         self.assertNotIn("compEl.innerHTML", self.script)
@@ -152,6 +152,16 @@ class FrontendContractTests(unittest.TestCase):
         for module in SCRIPT_MODULES:
             self.assertIn(f'src="/{module}"', self.html)
         self.assertLess(len(SCRIPT.read_text(encoding="utf-8")), 70000)
+        self.assertNotIn('id="modelBadge"', self.html)
+        self.assertNotIn('getElementById("modelBadge")', self.script)
+
+    def test_hardware_status_is_compact_and_web_service_name_is_conditional(self):
+        self.assertIn('id="hardwareBadge"', self.html)
+        self.assertIn('id="gpuBadge"', self.html)
+        self.assertIn('id="vramBadge"', self.html)
+        self.assertIn('id="computerBadge" hidden', self.html)
+        self.assertIn("computerBadge.hidden = !data.web_service;", self.script)
+        self.assertIn(".hardware-badge {", self.styles)
 
     def test_update_runs_non_blocking_and_does_not_restart_automatically(self):
         install_start = self.script.index("async function installUpdateFromPopup()")

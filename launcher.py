@@ -126,7 +126,17 @@ FALLBACK_PORT_END = 38400
 
 
 def reserve_server_socket() -> tuple[socket.socket, int]:
-    ports = (DEFAULT_PORT, *range(FALLBACK_PORT_START, FALLBACK_PORT_END + 1))
+    configured_port = os.environ.get("LAMPYRE_PORT", "").strip()
+    if configured_port:
+        try:
+            port = int(configured_port)
+        except ValueError as exc:
+            raise OSError(f"Port LAMPYRE_PORT invalide : {configured_port!r}.") from exc
+        if not 1 <= port <= 65535:
+            raise OSError(f"Port LAMPYRE_PORT hors plage : {port}.")
+        ports = (port,)
+    else:
+        ports = (DEFAULT_PORT, *range(FALLBACK_PORT_START, FALLBACK_PORT_END + 1))
     for port in ports:
         server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
@@ -141,6 +151,8 @@ def reserve_server_socket() -> tuple[socket.socket, int]:
             return server_socket, port
         except OSError:
             server_socket.close()
+    if configured_port:
+        raise OSError(f"Le port configuré {configured_port} n'est pas disponible.")
     raise OSError(
         f"Aucun port disponible : {DEFAULT_PORT} ou "
         f"{FALLBACK_PORT_START}–{FALLBACK_PORT_END}."
@@ -193,7 +205,15 @@ if __name__ == "__main__":
         sys.exit(1)
     print(f"[LAMPYRE] Application disponible sur : {url}", flush=True)
     print("[LAMPYRE] Cette adresse reste accessible si le navigateur ne s'ouvre pas automatiquement.", flush=True)
-    webbrowser.open(url)
+    admin_code_file = os.environ.get("LAMPYRE_ADMIN_CODE_FILE", "")
+    if os.environ.get("LAMPYRE_ADMIN_CODE") and admin_code_file:
+        print(
+            "[LAMPYRE] Mode service web : accès administrateur distant avec le code "
+            f"enregistré dans {admin_code_file} (Réglages & VRAM > Accès administrateur).",
+            flush=True,
+        )
+    if os.environ.get("LAMPYRE_NO_BROWSER") != "1":
+        webbrowser.open(url)
     while server_thread.is_alive():
         if updater.restart_event.wait(timeout=0.25):
             if os.environ.get("LAMPYRE_BATCH_ACTIVE_COPY") == "1":

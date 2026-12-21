@@ -210,6 +210,46 @@ Lampyre est distribué sous forme d'une archive portable **`lampyre.zip`**. Aucu
 
 Une deuxième installation n'est pas nécessaire : les dépendances sont vérifiées et réparées automatiquement lors des lancements suivants.
 
+### Tunnel Cloudflare et utilisation à plusieurs
+
+Pour servir Lampyre via un tunnel Cloudflare, lancez `Service_web.bat` à la
+place du lanceur habituel. Ce mode fixe l'adresse locale sur
+`http://127.0.0.1:38888`, n'ouvre pas le navigateur et accepte les en-têtes
+`Host`/`Origin` envoyés par le tunnel. Configurez le service Cloudflare pour
+joindre cette adresse locale. Les deux lanceurs utilisent le même serveur :
+seule la configuration change.
+
+Plusieurs personnes peuvent utiliser Lampyre en même temps :
+
+- chaque navigateur reçoit sa propre session (progression, choix du masque VHR,
+  annulation et résultats ne sont visibles que par elle) ;
+- les traitements GPU (retouche, agrandissement, analyse et amélioration de
+  prompt) passent dans une **file d'attente** : un seul s'exécute à la fois, les
+  suivants affichent leur position. Chaque session a au plus un traitement en
+  attente ou en cours ;
+- les traitements sont suivis de façon asynchrone, ce qui évite la coupure des
+  requêtes longues par le tunnel ;
+- un traitement en attente dont la page ne répond plus est abandonné.
+
+**Administration.** Les réglages serveur (enregistrement, rechargement du
+modèle, réglages mémoire), la libération de la VRAM, le jeton Hugging Face et
+les mises à jour sont réservés à l'administrateur. Une session ouverte depuis la
+machine elle-même (`127.0.0.1`) est administratrice d'office. À distance, saisissez
+le code de `data\admin_code.txt` (généré au premier lancement de
+`Service_web.bat`, modifiable) dans **Réglages & VRAM > Accès administrateur**.
+Les autres utilisateurs peuvent ajuster les réglages de rendu pour leurs propres
+retouches, sans toucher au placement mémoire.
+
+Les filtres de source étant désactivés dans ce mode, l'URL Cloudflare ne doit
+être partagée qu'avec des personnes autorisées ; protégez-la de préférence avec
+Cloudflare Access. Pour revenir au fonctionnement local, fermez
+`Service_web.bat` puis utilisez `Lancer_Lampyre.bat`.
+
+Variables facultatives : `LAMPYRE_MAX_QUEUE` (taille de la file, 20),
+`LAMPYRE_MAX_SESSIONS` (200), `LAMPYRE_SESSION_IDLE_SECONDS` (expiration des
+sessions inactives, 7200), `LAMPYRE_ABANDONED_JOB_SECONDS` (120),
+`LAMPYRE_ADMIN_CODE` (remplace le fichier de code).
+
 ### Prérequis GPU
 
 Lampyre nécessite une carte NVIDIA compatible avec CUDA. Pour les cartes RTX 50/Blackwell, CUDA 12.8 est sélectionné ; pour les architectures NVIDIA plus anciennes compatibles, CUDA 12.4 est utilisé.
@@ -234,7 +274,8 @@ Lampyre nécessite une carte NVIDIA compatible avec CUDA. Pour les cartes RTX 50
 
 ## Sécurité locale
 - Le serveur écoute uniquement sur `127.0.0.1`.
-- Les requêtes API sont limitées par `Host`, `Origin`, un jeton de session et une taille maximale.
+- En lancement normal, les requêtes API sont limitées par `Host`, `Origin`, un jeton de session et une taille maximale.
+- `Service_web.bat` désactive seulement les contrôles `Host`/`Origin` ; les sessions individuelles, le rôle administrateur, la limite de création de sessions par adresse et les limites de taille restent actifs.
 - Les images sont validées avant décodage complet.
 - `data\config.json` est écrit atomiquement et les logs sont rotatifs.
 - Les images sont transférées en `multipart/form-data` pour éviter l'augmentation de volume du base64.

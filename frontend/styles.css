@@ -115,6 +115,21 @@
     }
     .badge.ok { border-color: rgba(52, 211, 153, 0.4); color: var(--ok); }
     .badge.warn { border-color: rgba(251, 191, 36, 0.4); color: var(--warn); }
+    .hardware-badge {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 1px;
+      padding: 4px 9px;
+      line-height: 1.12;
+      min-width: 0;
+    }
+    .hardware-line {
+      max-width: min(42vw, 360px);
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .hardware-line[hidden] { display: none; }
 
     .header-actions { display: flex; gap: 8px; }
 
@@ -595,6 +610,10 @@
       transition: width 0.25s ease;
     }
     .proc-hint { color: var(--muted); font-size: 0.84rem; margin: 0; }
+    .proc-queue { color: var(--warn); font-size: 0.88rem; font-weight: 600; margin: 0; }
+    .drawer-note { color: var(--muted); font-size: 0.8rem; margin: 6px 0; }
+    body:not(.is-admin) .admin-only,
+    body.is-admin .user-only { display: none !important; }
     .proc-log {
       width: 100%;
       flex: 1 1 96px;
@@ -1250,6 +1269,7 @@
     @media (max-width: 760px) {
       header { height: auto; min-height: 58px; padding: 8px 12px; flex-wrap: wrap; }
       .telemetry-strip { order: 3; width: 100%; }
+      .hardware-line { max-width: calc(100vw - 42px); }
       .header-actions { gap: 5px; flex-wrap: wrap; justify-content: flex-end; }
       .mask-toolbar { left: 0; bottom: 8px; padding: 6px; gap: 5px; }
       .mask-tools-row { flex-wrap: wrap; }

@@ -2,12 +2,12 @@ import io
 import json
 import logging
 import os
+import socket
 import time
 import base64
 import binascii
 import copy
 import re
-import secrets
 import threading
 import webbrowser
 from collections import deque
@@ -28,8 +28,10 @@ from backend.engine import (
     save_config,
 )
 from backend.change_mask import recommended_proposal_index
+from backend.jobs import Job, JobQueue, QueueFullError, SessionBusyError
 from backend.low_vram.exceptions import ResolutionPolicyRequiredError
 from backend.low_vram.resolution import build_resolution_estimate
+from backend.sessions import Session, SessionLimitError, SessionRegistry
 from backend.updater import Updater
 
 BUNDLE_DIR = os.environ.get(
@@ -62,22 +64,48 @@ HF_LOGIN_URL = "https://huggingface.co/login"
 HF_MODEL_URL = f"https://huggingface.co/{MODEL_ID}"
 HF_TOKENS_URL = "https://huggingface.co/settings/tokens"
 
-log_buffer = deque(maxlen=300)
+log_buffer: deque[tuple[int, str]] = deque(maxlen=300)
+_log_sequence = 0
 logger = logging.getLogger("LampyreServer")
 _log_lock = threading.Lock()
 MAX_REQUEST_BYTES = int(os.environ.get("LAMPYRE_MAX_REQUEST_BYTES", 512 * 1024 * 1024))
 MAX_IMAGE_PIXELS = int(os.environ.get("LAMPYRE_MAX_IMAGE_PIXELS", 64_000_000))
-SESSION_TOKEN = secrets.token_urlsafe(32)
+SOURCE_FILTERS_DISABLED = (
+    os.environ.get("LAMPYRE_DISABLE_SOURCE_FILTERS", "").strip().lower()
+    in {"1", "true", "yes", "on"}
+)
 SESSION_COOKIE = "lampyre_session"
+SESSION_HEADERS = ("x-lampyre-session-token", "x-lampyre-session")
+ASYNC_HEADER = "x-lampyre-async"
+ADMIN_CODE = os.environ.get("LAMPYRE_ADMIN_CODE", "").strip()
+ABANDONED_JOB_SECONDS = float(os.environ.get("LAMPYRE_ABANDONED_JOB_SECONDS", 120))
+FORWARDED_HEADERS = ("cf-connecting-ip", "x-forwarded-for", "x-real-ip", "forwarded")
 Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+
+sessions = SessionRegistry(
+    idle_seconds=float(os.environ.get("LAMPYRE_SESSION_IDLE_SECONDS", 2 * 3600)),
+    max_sessions=int(os.environ.get("LAMPYRE_MAX_SESSIONS", 200)),
+)
 
 
 def push_log(msg: str):
+    global _log_sequence
     ts = time.strftime("%H:%M:%S")
     line = f"[{ts}] {msg}"
     with _log_lock:
-        log_buffer.append(line)
+        _log_sequence += 1
+        log_buffer.append((_log_sequence, line))
     print(line, flush=True)
+
+
+def _current_log_sequence() -> int:
+    with _log_lock:
+        return _log_sequence
+
+
+def _recent_logs(after_sequence: int = 0) -> list[str]:
+    with _log_lock:
+        return [line for sequence, line in log_buffer if sequence > after_sequence]
 
 
 def _report_failure(endpoint: str, exc: BaseException) -> str:
@@ -114,16 +142,25 @@ _inference_lock = threading.Lock()
 _config_lock = threading.RLock()
 _config_cache: dict | None = None
 _tile_progress_lock = threading.Lock()
-_tile_progress_state = {
-    "progress_id": "",
-    "sequence": 0,
-    "events": [],
-}
-_vhr_mask_selection_state = {
-    "progress_id": "",
-    "event": threading.Event(),
-    "selected": None,
-}
+
+
+class _ProgressState:
+    """Progression et choix de masque VHR d'un rendu, rattachés à une session."""
+
+    def __init__(self, session_id: str):
+        self.session_id = session_id
+        self.sequence = 0
+        self.events: list[dict] = []
+        self.mask_event = threading.Event()
+        self.mask_selected: int | None = None
+        self.mask_pending = False
+        # Seul un client asynchrone sonde régulièrement : son silence signifie
+        # que la page a été fermée.
+        self.track_owner = True
+
+
+_progress_states: dict[str, _ProgressState] = {}
+MAX_PROGRESS_STATES = 256
 
 
 class EditRequest(BaseModel):
@@ -189,14 +226,33 @@ def _set_status(**values):
         status_state.update(values)
 
 
-def _begin_tile_progress(progress_id: str):
+def _begin_tile_progress(progress_id: str, session_id: str = ""):
+    # Calculé avant de prendre le verrou de progression : la file prend ses
+    # propres verrous puis celui-ci lors des purges.
+    protected = job_queue.active_progress_ids()
     with _tile_progress_lock:
-        _tile_progress_state["progress_id"] = progress_id
-        _tile_progress_state["sequence"] = 0
-        _tile_progress_state["events"] = []
-        _vhr_mask_selection_state["progress_id"] = progress_id
-        _vhr_mask_selection_state["selected"] = None
-        _vhr_mask_selection_state["event"].clear()
+        existing = _progress_states.get(progress_id)
+        if existing is not None and existing.session_id != session_id:
+            raise HTTPException(
+                status_code=409,
+                detail="Identifiant de progression déjà utilisé.",
+            )
+        if existing is None and len(_progress_states) >= MAX_PROGRESS_STATES:
+            evictable = next(
+                (key for key in _progress_states if key not in protected), None
+            )
+            if evictable is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Trop de traitements suivis. Réessayez plus tard.",
+                )
+            _progress_states.pop(evictable)
+        _progress_states[progress_id] = _ProgressState(session_id)
+
+
+def _end_tile_progress(progress_id: str):
+    with _tile_progress_lock:
+        _progress_states.pop(progress_id, None)
 
 
 def _publish_tile_progress(progress_id: str, event: dict):
@@ -255,17 +311,20 @@ def _publish_tile_progress(progress_id: str, event: dict):
                 )
             serialized["proposals"].append(serialized_proposal)
     with _tile_progress_lock:
-        if _tile_progress_state["progress_id"] != progress_id:
+        state = _progress_states.get(progress_id)
+        if state is None:
             return
-        sequence = int(_tile_progress_state["sequence"]) + 1
-        serialized["sequence"] = sequence
-        _tile_progress_state["sequence"] = sequence
-        _tile_progress_state["events"].append(serialized)
+        state.sequence += 1
+        serialized["sequence"] = state.sequence
+        state.events.append(serialized)
 
 
-def _tile_progress_snapshot(progress_id: str, after: int) -> dict:
+def _tile_progress_snapshot(
+    progress_id: str, after: int, session_id: str | None = None
+) -> dict:
     with _tile_progress_lock:
-        if _tile_progress_state["progress_id"] != progress_id:
+        state = _progress_states.get(progress_id)
+        if state is None or (session_id is not None and state.session_id != session_id):
             return {
                 "progress_id": progress_id,
                 "matching": False,
@@ -273,26 +332,32 @@ def _tile_progress_snapshot(progress_id: str, after: int) -> dict:
                 "next_sequence": 0,
                 "events": [],
             }
-        _tile_progress_state["events"] = [
-            event
-            for event in _tile_progress_state["events"]
-            if int(event["sequence"]) > after
+        state.events = [
+            event for event in state.events if int(event["sequence"]) > after
         ]
-        events = [
-            dict(event)
-            for event in _tile_progress_state["events"]
-            if int(event["sequence"]) > after
-        ]
+        events = [dict(event) for event in state.events]
         return {
             "progress_id": progress_id,
             "matching": True,
             "processing": bool(_status_snapshot()["processing"]),
-            "next_sequence": int(_tile_progress_state["sequence"]),
+            "next_sequence": state.sequence,
             "events": events,
         }
 
 
+def _progress_owner_is_gone(state: _ProgressState) -> bool:
+    if not state.session_id or not state.track_owner:
+        return False
+    idle = sessions.seconds_since_seen(state.session_id)
+    return idle is None or idle > ABANDONED_JOB_SECONDS
+
+
 def _await_vhr_mask_selection(progress_id: str, proposals: list[dict]) -> int:
+    with _tile_progress_lock:
+        state = _progress_states.get(progress_id)
+    if state is None:
+        return recommended_proposal_index(proposals)
+    state.mask_pending = True
     _publish_tile_progress(progress_id, {
         "kind": "mask_proposals",
         "mode": "global_then_hr_tiles",
@@ -304,19 +369,80 @@ def _await_vhr_mask_selection(progress_id: str, proposals: list[dict]) -> int:
         "recommended": recommended_proposal_index(proposals),
         "label": "VHR 2/4 — choisissez le masque à utiliser",
     })
-    while True:
-        engine._check_cancelled()
-        if _vhr_mask_selection_state["event"].wait(0.25):
-            selected = _vhr_mask_selection_state["selected"]
-            if isinstance(selected, int) and 0 <= selected < len(proposals):
-                return selected
-            _vhr_mask_selection_state["selected"] = None
-            _vhr_mask_selection_state["event"].clear()
+    try:
+        while True:
+            engine._check_cancelled()
+            if _progress_owner_is_gone(state):
+                raise InterruptedError(
+                    "Choix du masque VHR abandonné : la page ne répond plus."
+                )
+            if state.mask_event.wait(0.25):
+                selected = state.mask_selected
+                if isinstance(selected, int) and 0 <= selected < len(proposals):
+                    return selected
+                state.mask_selected = None
+                state.mask_event.clear()
+    finally:
+        state.mask_pending = False
 
 
 def _status_snapshot() -> dict:
     with _status_lock:
         return dict(status_state)
+
+
+def _job_started(job: Job):
+    # Une annulation arrivée juste après le job précédent ne doit pas viser celui-ci.
+    engine._cancel_event.clear()
+    job.log_start_seq = _current_log_sequence()
+    _set_status(processing=True)
+
+
+def _job_finished(_job: Job):
+    engine.set_tile_progress_callback(None)
+    engine.set_vhr_mask_selection_callback(None)
+    _set_status(processing=False)
+
+
+def _cancel_running_job(job: Job):
+    engine.request_cancel()
+    push_log(f"[{job.label}] Arrêt immédiat du traitement demandé.")
+
+
+def _purge_job(job: Job):
+    if job.progress_id:
+        _end_tile_progress(job.progress_id)
+
+
+def _translate_job_error(job: Job, exc: BaseException) -> tuple[int, object]:
+    if isinstance(exc, HTTPException):
+        return exc.status_code, exc.detail
+    if isinstance(exc, ResolutionPolicyRequiredError):
+        return 422, _resolution_policy_http_error(exc).detail
+    if isinstance(exc, InterruptedError):
+        push_log(f"[{job.label} ANNULATION] {exc}")
+        return 409, str(exc)
+    if isinstance(exc, ValueError):
+        push_log(f"[{job.label} AVERTISSEMENT] {exc}")
+        return 400, str(exc)
+    return 500, _report_failure(job.label, exc)
+
+
+def _job_is_abandoned(job: Job) -> bool:
+    idle = sessions.seconds_since_seen(job.session_id)
+    return idle is None or idle > ABANDONED_JOB_SECONDS
+
+
+job_queue = JobQueue(
+    _inference_lock,
+    max_queue=int(os.environ.get("LAMPYRE_MAX_QUEUE", 20)),
+    on_start=_job_started,
+    on_finish=_job_finished,
+    on_cancel_running=_cancel_running_job,
+    on_purge=_purge_job,
+    error_translator=_translate_job_error,
+    is_abandoned=_job_is_abandoned,
+)
 
 
 def _get_cached_config() -> dict:
@@ -471,25 +597,63 @@ def _is_loopback_host(host: str) -> bool:
     return hostname in {"127.0.0.1", "localhost", "::1"}
 
 
+def _is_forwarded(request: Request) -> bool:
+    return any(request.headers.get(name) for name in FORWARDED_HEADERS)
+
+
+def _is_local_request(request: Request) -> bool:
+    """Requête faite depuis la machine elle-même (pas via le tunnel)."""
+    return _is_loopback_host(request.headers.get("host", "")) and not _is_forwarded(request)
+
+
+def _client_key(request: Request) -> str:
+    forwarded = (
+        request.headers.get("cf-connecting-ip")
+        or (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        or request.headers.get("x-real-ip")
+    )
+    if forwarded:
+        return forwarded
+    return request.client.host if request.client else "inconnu"
+
+
+def _supplied_session_token(request: Request) -> str:
+    for name in SESSION_HEADERS:
+        value = request.headers.get(name)
+        if value:
+            return value
+    return request.cookies.get(SESSION_COOKIE) or ""
+
+
+def _request_is_https(request: Request) -> bool:
+    forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0]
+    return request.url.scheme == "https" or forwarded_proto.strip().lower() == "https"
+
+
+def _may_create_session(request: Request) -> bool:
+    path = request.url.path
+    return request.method in {"GET", "HEAD"} and (
+        not path.startswith("/api/") or path == "/api/status"
+    )
+
+
 @app.middleware("http")
 async def local_security(request: Request, call_next):
     host = request.headers.get("host", "")
-    if not _is_loopback_host(host):
+    if not SOURCE_FILTERS_DISABLED and not _is_loopback_host(host):
         return JSONResponse(status_code=403, content={"detail": "Hôte non autorisé."})
 
-    if request.method not in {"GET", "HEAD", "OPTIONS"} and request.url.path.startswith("/api/"):
+    session = sessions.get(_supplied_session_token(request))
+    is_api = request.url.path.startswith("/api/")
+
+    if request.method not in {"GET", "HEAD", "OPTIONS"} and is_api:
         origin = request.headers.get("origin")
-        if origin:
+        if origin and not SOURCE_FILTERS_DISABLED:
             parsed_origin = urlsplit(origin)
             if parsed_origin.netloc.lower() != host.lower() or parsed_origin.scheme not in {"http", "https"}:
                 return JSONResponse(status_code=403, content={"detail": "Origine non autorisée."})
 
-        supplied_token = (
-            request.headers.get("x-lampyre-session-token")
-            or request.headers.get("x-lampyre-session")
-            or request.cookies.get(SESSION_COOKIE)
-        )
-        if not supplied_token or not secrets.compare_digest(supplied_token, SESSION_TOKEN):
+        if session is None:
             return JSONResponse(status_code=403, content={"detail": "Jeton de session invalide."})
 
         content_length = request.headers.get("content-length")
@@ -524,20 +688,54 @@ async def local_security(request: Request, call_next):
             if len(body) > MAX_REQUEST_BYTES:
                 return JSONResponse(status_code=413, content={"detail": "Corps de requête trop volumineux."})
 
+    created = False
+    if session is None and _may_create_session(request):
+        try:
+            session = sessions.create(
+                _client_key(request),
+                is_admin=_is_local_request(request),
+                busy_session_ids=job_queue.busy_session_ids(),
+            )
+        except SessionLimitError as exc:
+            return JSONResponse(status_code=429, content={"detail": str(exc)})
+        created = True
+    if session is None and is_api:
+        return JSONResponse(status_code=403, content={"detail": "Jeton de session invalide."})
+    request.state.session = session
+
     try:
         response = await call_next(request)
     except HTTPException as exc:
         return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
-    if not request.cookies.get(SESSION_COOKIE):
+    if session is not None and (
+        created or request.cookies.get(SESSION_COOKIE) != session.token
+    ):
         response.set_cookie(
             SESSION_COOKIE,
-            SESSION_TOKEN,
+            session.token,
             httponly=True,
-            samesite="strict",
-            secure=False,
+            samesite="lax",
+            secure=_request_is_https(request),
             path="/",
         )
     return response
+
+
+def _session(request: Request) -> Session:
+    session = getattr(request.state, "session", None)
+    if session is None:
+        raise HTTPException(status_code=403, detail="Jeton de session invalide.")
+    return session
+
+
+def _require_admin(request: Request) -> Session:
+    session = _session(request)
+    if not session.is_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="Action réservée à l'administrateur de Lampyre.",
+        )
+    return session
 
 
 def _decode_image_data(data_url: str, label: str) -> Image.Image:
@@ -608,6 +806,86 @@ def _resolution_policy_http_error(exc: ResolutionPolicyRequiredError) -> HTTPExc
     )
 
 
+def _ensure_model_ready():
+    status = _status_snapshot()
+    if status["state"] != "ready" and engine.pipe is None:
+        raise HTTPException(status_code=503, detail="Le modèle n'est pas encore prêt.")
+
+
+def _request_settings(session: Session, settings: dict | None) -> dict | None:
+    """Les réglages de placement mémoire restent ceux choisis par l'administrateur."""
+    if settings is None or session.is_admin:
+        return settings
+    return {key: value for key, value in settings.items() if key not in PLACEMENT_SETTINGS}
+
+
+def _validate_progress_id(progress_id: str) -> str:
+    progress_id = (progress_id or "").strip()
+    if progress_id and (
+        len(progress_id) > 64 or not re.fullmatch(r"[A-Za-z0-9_.-]+", progress_id)
+    ):
+        raise HTTPException(status_code=400, detail="Identifiant de progression invalide.")
+    return progress_id
+
+
+def _submit_job(
+    request: Request,
+    kind: str,
+    label: str,
+    func,
+    progress_id: str = "",
+) -> Job:
+    session = _session(request)
+    async_mode = request.headers.get(ASYNC_HEADER) == "1"
+    if progress_id:
+        _begin_tile_progress(progress_id, session.id)
+        with _tile_progress_lock:
+            _progress_states[progress_id].track_owner = async_mode
+    try:
+        return job_queue.submit(
+            session.id,
+            kind,
+            label,
+            func,
+            async_mode=async_mode,
+            progress_id=progress_id,
+        )
+    except SessionBusyError as exc:
+        if progress_id:
+            _end_tile_progress(progress_id)
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except QueueFullError as exc:
+        if progress_id:
+            _end_tile_progress(progress_id)
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+def _job_outcome(job: Job):
+    job_queue.mark_delivered(job)
+    if job.status == "done":
+        return job.result
+    raise HTTPException(status_code=job.error_status or 500, detail=job.error_detail)
+
+
+def _accepted(job: Job) -> JSONResponse:
+    return JSONResponse(status_code=202, content=job_queue.public(job))
+
+
+def _respond_with_job(job: Job):
+    """Mode asynchrone : 202 + suivi. Sinon (scripts, tests) : attente du résultat."""
+    if job.async_mode:
+        return _accepted(job)
+    job.done.wait()
+    return _job_outcome(job)
+
+
+async def _respond_with_job_async(job: Job):
+    if job.async_mode:
+        return _accepted(job)
+    await run_in_threadpool(job.done.wait)
+    return _job_outcome(job)
+
+
 @app.get("/")
 def serve_index():
     return FileResponse(
@@ -664,20 +942,35 @@ def serve_script(script_name: str):
 
 
 @app.get("/api/status")
-def get_status():
+def get_status(request: Request):
+    session = _session(request)
     cfg = _get_cached_config()
     current_settings = normalize_settings(cfg.get("settings", dict(DEFAULT_SETTINGS)))
     telemetry = engine.get_vram_and_model_info(settings=current_settings)
-    with _log_lock:
-        recent_logs = list(log_buffer)
+    snapshot = _status_snapshot()
+    own_job = job_queue.active_for_session(session.id)
+    if session.is_admin:
+        recent_logs = _recent_logs()
+    elif own_job is not None and own_job.status == "running":
+        recent_logs = _recent_logs(own_job.log_start_seq)
+    else:
+        recent_logs = []
     return JSONResponse(
         content={
-            **_status_snapshot(),
+            **snapshot,
+            "processing": own_job is not None,
+            "gpu_busy": bool(snapshot["processing"]),
+            "queue": job_queue.summary(),
+            "active_job": job_queue.public(own_job) if own_job is not None else None,
+            "is_admin": session.is_admin,
+            "admin_login_available": bool(ADMIN_CODE) and not session.is_admin,
+            "web_service": SOURCE_FILTERS_DISABLED,
+            "computer_name": socket.gethostname() if SOURCE_FILTERS_DISABLED else None,
             "settings": current_settings,
             "telemetry": telemetry,
             "logs": recent_logs,
-            "update": updater.status(),
-            "session_token": SESSION_TOKEN,
+            "update": updater.status() if session.is_admin else None,
+            "session_token": session.token,
             "capabilities": {
                 "multipart_images": True,
                 "edit_modes": ["standard", "tiles", "global_then_hr_tiles"],
@@ -686,6 +979,7 @@ def get_status():
                 "upscale": True,
                 "upscale_factors": [2, 4],
                 "prompt_enhancement": True,
+                "job_queue": True,
             },
             "image_transport": "multipart",
         },
@@ -697,9 +991,10 @@ def get_status():
 
 
 @app.get("/api/edit/progress")
-def get_edit_progress(progress_id: str, after: int = 0):
+def get_edit_progress(request: Request, progress_id: str, after: int = 0):
+    session = _session(request)
     return JSONResponse(
-        content=_tile_progress_snapshot(progress_id, max(0, after)),
+        content=_tile_progress_snapshot(progress_id, max(0, after), session.id),
         headers={
             "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
             "Pragma": "no-cache",
@@ -708,27 +1003,79 @@ def get_edit_progress(progress_id: str, after: int = 0):
 
 
 @app.post("/api/edit/mask-approval")
-def approve_vhr_mask(req: VhrMaskApprovalRequest):
+def approve_vhr_mask(request: Request, req: VhrMaskApprovalRequest):
+    session = _session(request)
     progress_id = req.progress_id.strip()
-    if (
-        _vhr_mask_selection_state["progress_id"] != progress_id
-        or not _status_snapshot()["processing"]
-    ):
+    with _tile_progress_lock:
+        state = _progress_states.get(progress_id)
+    if state is None or state.session_id != session.id or not state.mask_pending:
         raise HTTPException(status_code=409, detail="Aucun choix de masque VHR en attente.")
     if req.proposal_index < 0:
         raise HTTPException(status_code=400, detail="Indice de proposition invalide.")
-    _vhr_mask_selection_state["selected"] = req.proposal_index
-    _vhr_mask_selection_state["event"].set()
+    state.mask_selected = req.proposal_index
+    state.mask_event.set()
     return {"ok": True, "proposal_index": req.proposal_index}
 
 
+def _owned_job(request: Request, job_id: str) -> Job:
+    session = _session(request)
+    job = job_queue.get(job_id)
+    if job is None or job.session_id != session.id:
+        raise HTTPException(status_code=404, detail="Traitement introuvable ou expiré.")
+    return job
+
+
+@app.get("/api/jobs/{job_id}")
+def get_job(request: Request, job_id: str):
+    job = _owned_job(request, job_id)
+    payload = job_queue.public(job, include_result=True)
+    if not job.active:
+        job_queue.mark_delivered(job)
+    return JSONResponse(
+        content=payload,
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+    )
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+def cancel_job(request: Request, job_id: str):
+    job = _owned_job(request, job_id)
+    return {"ok": job_queue.cancel(job), "status": job.status}
+
+
+class AdminLoginRequest(BaseModel):
+    code: str
+
+
+@app.post("/api/admin/login")
+def admin_login(request: Request, req: AdminLoginRequest):
+    session = _session(request)
+    if session.is_admin:
+        return {"ok": True, "is_admin": True}
+    if not ADMIN_CODE:
+        raise HTTPException(
+            status_code=403,
+            detail="Accès administrateur distant désactivé (aucun code défini).",
+        )
+    try:
+        granted = sessions.try_admin_login(session, req.code.strip(), ADMIN_CODE)
+    except SessionLimitError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    if not granted:
+        raise HTTPException(status_code=403, detail="Code administrateur incorrect.")
+    push_log("[ADMIN] Accès administrateur accordé à une session distante.")
+    return {"ok": True, "is_admin": True}
+
+
 @app.get("/api/update/check")
-def check_for_update():
+def check_for_update(request: Request):
+    _require_admin(request)
     return updater.check()
 
 
 @app.post("/api/update/install")
-def install_update():
+def install_update(request: Request):
+    _require_admin(request)
     if not _inference_lock.acquire(blocking=False):
         raise HTTPException(
             status_code=409,
@@ -756,7 +1103,8 @@ def install_update():
 
 
 @app.post("/api/update/restart")
-def restart_after_update():
+def restart_after_update(request: Request):
+    _require_admin(request)
     if not _inference_lock.acquire(blocking=False):
         raise HTTPException(
             status_code=409,
@@ -769,7 +1117,8 @@ def restart_after_update():
 
 
 @app.post("/api/settings")
-def update_settings(req: SettingsRequest):
+def update_settings(request: Request, req: SettingsRequest):
+    _require_admin(request)
     cfg = _get_cached_config()
     current = {
         **DEFAULT_SETTINGS,
@@ -829,7 +1178,8 @@ def update_settings(req: SettingsRequest):
 
 
 @app.post("/api/flush-vram")
-def flush_vram_endpoint():
+def flush_vram_endpoint(request: Request):
+    _require_admin(request)
     engine.flush_vram("action utilisateur")
     cfg = _get_cached_config()
     return {
@@ -839,7 +1189,10 @@ def flush_vram_endpoint():
 
 
 @app.post("/api/open-hf-browser")
-def open_hf_browser():
+def open_hf_browser(request: Request):
+    _require_admin(request)
+    if not _is_local_request(request):
+        return {"ok": True, "opened_on_server": False}
     push_log(f"[NAVIGATEUR] Ouverture de {HF_LOGIN_URL} et {HF_MODEL_URL}")
     webbrowser.open(HF_LOGIN_URL)
     webbrowser.open(HF_MODEL_URL)
@@ -847,7 +1200,8 @@ def open_hf_browser():
 
 
 @app.post("/api/auth")
-def submit_auth(req: AuthRequest):
+def submit_auth(request: Request, req: AuthRequest):
+    _require_admin(request)
     token = (req.hf_token or "").strip()
     if not token:
         raise HTTPException(status_code=400, detail="Veuillez coller votre jeton Hugging Face.")
@@ -866,73 +1220,47 @@ def submit_auth(req: AuthRequest):
 
 
 @app.post("/api/edit")
-def edit_image_endpoint(req: EditRequest):
+def edit_image_endpoint(request: Request, req: EditRequest):
     status = _status_snapshot()
     if status["state"] != "ready" and engine.pipe is None:
         push_log("[API /edit] Requête rejetée : modèle pas encore prêt.")
         raise HTTPException(status_code=503, detail="Le modèle n'est pas encore prêt.")
 
-    if not _inference_lock.acquire(blocking=False):
-        raise HTTPException(
-            status_code=409,
-            detail="Une retouche est déjà en cours. Veuillez patienter.",
-        )
-    _set_status(processing=True)
+    session = _session(request)
+    push_log("[API /edit] Réception d'une demande de retouche...")
     try:
-        push_log("[API /edit] Réception d'une demande de retouche...")
         image = _decode_image_data(req.image_b64, "Image")
         mask = _decode_image_data(req.mask_b64, "Masque")
-        return _edit_decoded_images(
-            image, mask, req, inference_lock_acquired=True
-        )
-    except HTTPException:
-        raise
-    except ResolutionPolicyRequiredError as resolution_exc:
-        raise _resolution_policy_http_error(resolution_exc) from resolution_exc
-    except InterruptedError as cancel_exc:
-        push_log(f"[API /edit ANNULATION] {cancel_exc}")
-        raise HTTPException(status_code=409, detail=str(cancel_exc))
     except ValueError as val_exc:
-        err_text = str(val_exc)
-        push_log(f"[API /edit AVERTISSEMENT] {err_text}")
-        raise HTTPException(status_code=400, detail=err_text)
-    except Exception as exc:
-        err_text = _report_failure("API /edit", exc)
-        raise HTTPException(status_code=500, detail=err_text)
-    finally:
-        _set_status(processing=False)
-        _inference_lock.release()
+        push_log(f"[API /edit AVERTISSEMENT] {val_exc}")
+        raise HTTPException(status_code=400, detail=str(val_exc)) from val_exc
+    req.settings = _request_settings(session, req.settings)
+    req.progress_id = _validate_progress_id(req.progress_id)
+    job = _submit_job(
+        request,
+        "edit",
+        "API /edit",
+        lambda _job: _edit_decoded_images(image, mask, req),
+        progress_id=req.progress_id,
+    )
+    return _respond_with_job(job)
 
 
 def _edit_decoded_images(
     image: Image.Image,
     mask: Image.Image,
     req: EditRequest,
-    inference_lock_acquired: bool = False,
 ) -> dict:
+    """Exécuté par la file GPU : le verrou d'inférence est déjà détenu."""
     cfg = _get_cached_config()
     merged_settings = {
         **DEFAULT_SETTINGS,
         **normalize_settings(cfg.get("settings") or {}),
         **normalize_settings(req.settings or {}),
     }
-    if not inference_lock_acquired and not _inference_lock.acquire(blocking=False):
-        raise HTTPException(
-            status_code=409,
-            detail="Une retouche est déjà en cours. Veuillez patienter.",
-        )
-    _set_status(processing=True)
     progress_id = (req.progress_id or "").strip()
     try:
         if progress_id:
-            if len(progress_id) > 64 or not re.fullmatch(
-                r"[A-Za-z0-9_.-]+", progress_id
-            ):
-                raise HTTPException(
-                    status_code=400,
-                    detail="Identifiant de progression invalide.",
-                )
-            _begin_tile_progress(progress_id)
             engine.set_tile_progress_callback(
                 lambda event: _publish_tile_progress(progress_id, event)
             )
@@ -953,9 +1281,6 @@ def _edit_decoded_images(
     finally:
         engine.set_tile_progress_callback(None)
         engine.set_vhr_mask_selection_callback(None)
-        _set_status(processing=False)
-        if not inference_lock_acquired:
-            _inference_lock.release()
     buffer = io.BytesIO()
     png_metadata = {
         key: output_img.info[key]
@@ -969,6 +1294,9 @@ def _edit_decoded_images(
     )
     vhr_global_b64 = ""
     vhr_global_image = getattr(engine, "last_vhr_global_image", None)
+    # L'image globale VHR appartient à ce rendu : elle ne doit pas réapparaître
+    # dans la réponse d'un autre utilisateur.
+    engine.last_vhr_global_image = None
     vhr_global_size = None
     if vhr_global_image is not None:
         vhr_global_size = [vhr_global_image.width, vhr_global_image.height]
@@ -999,6 +1327,7 @@ def _edit_decoded_images(
 
 @app.post("/api/edit-multipart")
 async def edit_image_multipart_endpoint(
+    request: Request,
     image: UploadFile = File(...),
     mask: UploadFile = File(...),
     prompt: str = Form(""),
@@ -1009,51 +1338,33 @@ async def edit_image_multipart_endpoint(
     settings: str = Form(""),
     progress_id: str = Form(""),
 ):
-    status = _status_snapshot()
-    if status["state"] != "ready" and engine.pipe is None:
-        raise HTTPException(status_code=503, detail="Le modèle n'est pas encore prêt.")
-    if not _inference_lock.acquire(blocking=False):
-        raise HTTPException(
-            status_code=409,
-            detail="Une retouche est déjà en cours. Veuillez patienter.",
-        )
-    _set_status(processing=True)
+    _ensure_model_ready()
+    session = _session(request)
+    decoded_image = await _read_upload(image, "Image")
+    decoded_mask = await _read_upload(mask, "Masque")
     try:
-        decoded_image = await _read_upload(image, "Image")
-        decoded_mask = await _read_upload(mask, "Masque")
-        request = EditRequest(
+        edit_request = EditRequest(
             image_b64="",
             mask_b64="",
             prompt=prompt,
             steps=int(steps) if steps else None,
             seed=int(seed) if seed else None,
             reference_count=int(reference_count or "1"),
-            settings=_parse_form_json(settings),
+            settings=_request_settings(session, _parse_form_json(settings)),
             resolution_policy=resolution_policy,
-            progress_id=progress_id,
+            progress_id=_validate_progress_id(progress_id),
         )
-        return await run_in_threadpool(
-            _edit_decoded_images,
-            decoded_image,
-            decoded_mask,
-            request,
-            True,
-        )
-    except ResolutionPolicyRequiredError as exc:
-        raise _resolution_policy_http_error(exc) from exc
-    except HTTPException:
-        raise
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except InterruptedError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(
-            status_code=500, detail=_report_failure("API /edit-multipart", exc)
-        ) from exc
-    finally:
-        _set_status(processing=False)
-        _inference_lock.release()
+    # Résolution dynamique : permet aux tests de remplacer _edit_decoded_images.
+    job = _submit_job(
+        request,
+        "edit",
+        "API /edit-multipart",
+        lambda _job: _edit_decoded_images(decoded_image, decoded_mask, edit_request),
+        progress_id=edit_request.progress_id,
+    )
+    return await _respond_with_job_async(job)
 
 
 @app.post("/api/edit/estimate-resolution")
@@ -1146,11 +1457,15 @@ async def estimate_edit_resolution_multipart_endpoint(
 
 
 @app.post("/api/edit/cancel")
-def cancel_edit_endpoint():
-    if not _status_snapshot()["processing"]:
+def cancel_edit_endpoint(request: Request):
+    session = _session(request)
+    job = job_queue.active_for_session(session.id)
+    if job is None:
         return {"ok": False, "message": "Aucune retouche en cours."}
-    engine.request_cancel()
-    push_log("[API /edit] Arrêt immédiat du rendu demandé.")
+    was_running = job.status == "running"
+    job_queue.cancel(job)
+    if not was_running:
+        push_log(f"[{job.label}] Traitement retiré de la file d'attente.")
     return {"ok": True}
 
 
@@ -1200,195 +1515,146 @@ def _upscale_decoded_image(
 
 
 @app.post("/api/upscale")
-def upscale_image_endpoint(req: UpscaleRequest):
-    if not _inference_lock.acquire(blocking=False):
-        raise HTTPException(
-            status_code=409,
-            detail="Un traitement GPU est déjà en cours. Veuillez patienter.",
-        )
-    _set_status(processing=True)
+def upscale_image_endpoint(request: Request, req: UpscaleRequest):
+    session = _session(request)
+    push_log(f"[API /upscale] Demande d'agrandissement ×{req.scale_factor}...")
     try:
-        push_log(f"[API /upscale] Demande d'agrandissement ×{req.scale_factor}...")
         image = _decode_image_data(req.image_b64, "Image")
-        response = _upscale_decoded_image(image, req.scale_factor, req.settings)
-        return response
-    except HTTPException:
-        raise
-    except InterruptedError as cancel_exc:
-        push_log(f"[API /upscale ANNULATION] {cancel_exc}")
-        raise HTTPException(status_code=409, detail=str(cancel_exc))
     except ValueError as val_exc:
-        err_text = str(val_exc)
-        push_log(f"[API /upscale AVERTISSEMENT] {err_text}")
-        raise HTTPException(status_code=400, detail=err_text)
-    except Exception as exc:
-        err_text = _report_failure("API /upscale", exc)
-        raise HTTPException(status_code=500, detail=err_text)
-    finally:
-        _set_status(processing=False)
-        _inference_lock.release()
+        push_log(f"[API /upscale AVERTISSEMENT] {val_exc}")
+        raise HTTPException(status_code=400, detail=str(val_exc)) from val_exc
+    settings = _request_settings(session, req.settings)
+    job = _submit_job(
+        request,
+        "upscale",
+        "API /upscale",
+        lambda _job: _upscale_decoded_image(image, req.scale_factor, settings),
+    )
+    return _respond_with_job(job)
 
 
 @app.post("/api/upscale-multipart")
 async def upscale_image_multipart_endpoint(
+    request: Request,
     image: UploadFile = File(...),
     scale_factor: str = Form("2"),
     settings: str = Form(""),
 ):
-    if not _inference_lock.acquire(blocking=False):
-        raise HTTPException(
-            status_code=409,
-            detail="Un traitement GPU est déjà en cours. Veuillez patienter.",
-        )
-    _set_status(processing=True)
+    session = _session(request)
+    decoded_image = await _read_upload(image, "Image")
     try:
-        decoded_image = await _read_upload(image, "Image")
-        try:
-            parsed_factor = int(scale_factor)
-        except (TypeError, ValueError) as exc:
-            raise HTTPException(
-                status_code=400,
-                detail="Coefficient d'agrandissement invalide (attendu : 2 ou 4).",
-            ) from exc
-        parsed_settings = _parse_form_json(settings)
-        push_log(f"[API /upscale-multipart] Demande d'agrandissement ×{parsed_factor}...")
-        response = await run_in_threadpool(
-            _upscale_decoded_image,
-            decoded_image,
-            parsed_factor,
-            parsed_settings,
-        )
-        return response
-    except HTTPException:
-        raise
-    except InterruptedError as cancel_exc:
-        push_log(f"[API /upscale ANNULATION] {cancel_exc}")
-        raise HTTPException(status_code=409, detail=str(cancel_exc))
+        parsed_factor = int(scale_factor)
     except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        err_text = _report_failure("API /upscale-multipart", exc)
-        raise HTTPException(status_code=500, detail=err_text)
-    finally:
-        _set_status(processing=False)
-        _inference_lock.release()
+        raise HTTPException(
+            status_code=400,
+            detail="Coefficient d'agrandissement invalide (attendu : 2 ou 4).",
+        ) from exc
+    parsed_settings = _request_settings(session, _parse_form_json(settings))
+    push_log(f"[API /upscale-multipart] Demande d'agrandissement ×{parsed_factor}...")
+    job = _submit_job(
+        request,
+        "upscale",
+        "API /upscale-multipart",
+        lambda _job: _upscale_decoded_image(decoded_image, parsed_factor, parsed_settings),
+    )
+    return await _respond_with_job_async(job)
+
+
+def _describe_region_job(image: Image.Image, mask: Image.Image | None, language: str) -> dict:
+    cfg = _get_cached_config()
+    info = engine.describe_masked_region(
+        image=image,
+        mask=mask,
+        language=language,
+        settings=cfg.get("settings"),
+    )
+    _set_status(state="ready")
+    return {
+        **info,
+        "telemetry": engine.get_vram_and_model_info(settings=cfg.get("settings")),
+    }
 
 
 @app.post("/api/describe-region")
-def describe_region_endpoint(req: DescribeRequest):
-    status = _status_snapshot()
-    if status["state"] != "ready" and engine.pipe is None:
-        raise HTTPException(status_code=503, detail="Le modèle n'est pas encore prêt.")
-
+def describe_region_endpoint(request: Request, req: DescribeRequest):
+    _ensure_model_ready()
+    push_log("[API /describe-region] Extraction du prompt de la zone sélectionnée...")
     try:
-        push_log("[API /describe-region] Extraction du prompt de la zone sélectionnée...")
         image = _decode_image_data(req.image_b64, "Image")
-
         mask = None
         if req.mask_b64 and req.mask_b64.strip():
             mask = _decode_image_data(req.mask_b64, "Masque")
-
-        if not _inference_lock.acquire(blocking=False):
-            raise HTTPException(status_code=409, detail="Un traitement GPU est déjà en cours. Veuillez patienter.")
-
-        _set_status(processing=True)
-        try:
-            cfg = _get_cached_config()
-            info = engine.describe_masked_region(
-                image=image,
-                mask=mask,
-                language=req.language,
-                settings=cfg.get("settings"),
-            )
-            _set_status(state="ready")
-        finally:
-            _set_status(processing=False)
-            _inference_lock.release()
-
-        cfg = _get_cached_config()
-        return {
-            **info,
-            "telemetry": engine.get_vram_and_model_info(settings=cfg.get("settings")),
-        }
-    except HTTPException:
-        raise
     except ValueError as val_exc:
-        err_text = str(val_exc)
-        push_log(f"[API /describe-region AVERTISSEMENT] {err_text}")
-        raise HTTPException(status_code=400, detail=err_text)
-    except Exception as exc:
-        err_text = _report_failure("API /describe-region", exc)
-        raise HTTPException(status_code=500, detail=err_text)
+        push_log(f"[API /describe-region AVERTISSEMENT] {val_exc}")
+        raise HTTPException(status_code=400, detail=str(val_exc)) from val_exc
+    job = _submit_job(
+        request,
+        "describe",
+        "API /describe-region",
+        lambda _job: _describe_region_job(image, mask, req.language),
+    )
+    return _respond_with_job(job)
 
 
 @app.post("/api/describe-region-multipart")
 async def describe_region_multipart_endpoint(
+    request: Request,
     image: UploadFile = File(...),
     language: str = Form("fr"),
 ):
+    _ensure_model_ready()
     decoded_image = await _read_upload(image, "Image")
-    request = DescribeRequest(
-        image_b64="",
-        mask_b64="",
-        language=language,
+    job = _submit_job(
+        request,
+        "describe",
+        "API /describe-region-multipart",
+        lambda _job: _describe_region_job(decoded_image, None, language),
     )
-    status = _status_snapshot()
-    if status["state"] != "ready" and engine.pipe is None:
-        raise HTTPException(status_code=503, detail="Le modèle n'est pas encore prêt.")
-    if not _inference_lock.acquire(blocking=False):
-        raise HTTPException(
-            status_code=409,
-            detail="Un traitement GPU est déjà en cours. Veuillez patienter.",
-        )
-    _set_status(processing=True)
-    try:
-        cfg = _get_cached_config()
-        info = await run_in_threadpool(
-            engine.describe_masked_region,
-            decoded_image,
-            None,
-            request.language,
-            48,
-            cfg.get("settings"),
-        )
-        _set_status(state="ready")
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(
-            status_code=500,
-            detail=_report_failure("API /describe-region-multipart", exc),
-        ) from exc
-    finally:
-        _set_status(processing=False)
-        _inference_lock.release()
-    cfg = _get_cached_config()
-    return {
-        **info,
-        "telemetry": engine.get_vram_and_model_info(
-            settings=cfg.get("settings")
-        ),
-    }
+    return await _respond_with_job_async(job)
 
 
-@app.post("/api/enhance-prompt")
-def enhance_prompt_endpoint(req: EnhancePromptRequest):
-    status = _status_snapshot()
-    if status["state"] != "ready" and engine.pipe is None:
-        raise HTTPException(status_code=503, detail="Le modèle n'est pas encore prêt.")
-    if not req.prompt.strip():
+def _validate_enhancement(prompt: str, mode: str, has_image: bool):
+    if not prompt.strip():
         raise HTTPException(status_code=400, detail="Veuillez saisir un prompt à améliorer.")
-    if req.mode.strip().lower() not in ("detailed", "json"):
+    if mode.strip().lower() not in ("detailed", "json"):
         raise HTTPException(
             status_code=400,
             detail="Le mode d'amélioration doit être 'detailed' ou 'json'.",
         )
-    if req.mode.strip().lower() == "json" and not req.image_b64.strip():
+    if mode.strip().lower() == "json" and not has_image:
         raise HTTPException(
             status_code=400,
             detail="Une image est requise pour transformer le prompt en JSON.",
         )
 
+
+def _enhance_prompt_job(
+    prompt: str,
+    mode: str,
+    language: str,
+    image: Image.Image | None,
+    mask: Image.Image | None,
+) -> dict:
+    cfg = _get_cached_config()
+    info = engine.enhance_prompt(
+        prompt=prompt,
+        mode=mode,
+        language=language,
+        image=image,
+        mask=mask,
+        settings=cfg.get("settings"),
+    )
+    _set_status(state="ready")
+    return {
+        **info,
+        "telemetry": engine.get_vram_and_model_info(settings=cfg.get("settings")),
+    }
+
+
+@app.post("/api/enhance-prompt")
+def enhance_prompt_endpoint(request: Request, req: EnhancePromptRequest):
+    _ensure_model_ready()
+    _validate_enhancement(req.prompt, req.mode, bool(req.image_b64.strip()))
     try:
         image = (
             _decode_image_data(req.image_b64, "Image")
@@ -1400,107 +1666,37 @@ def enhance_prompt_endpoint(req: EnhancePromptRequest):
             if req.mask_b64.strip()
             else None
         )
-        if not _inference_lock.acquire(blocking=False):
-            raise HTTPException(
-                status_code=409,
-                detail="Un traitement GPU est déjà en cours. Veuillez patienter.",
-            )
-        _set_status(processing=True)
-        try:
-            cfg = _get_cached_config()
-            info = engine.enhance_prompt(
-                prompt=req.prompt,
-                mode=req.mode,
-                language=req.language,
-                image=image,
-                mask=mask,
-                settings=cfg.get("settings"),
-            )
-            _set_status(state="ready")
-        finally:
-            _set_status(processing=False)
-            _inference_lock.release()
-        cfg = _get_cached_config()
-        return {
-            **info,
-            "telemetry": engine.get_vram_and_model_info(
-                settings=cfg.get("settings")
-            ),
-        }
-    except HTTPException:
-        raise
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        err_text = _report_failure("API /enhance-prompt", exc)
-        raise HTTPException(status_code=500, detail=err_text) from exc
+    job = _submit_job(
+        request,
+        "enhance",
+        "API /enhance-prompt",
+        lambda _job: _enhance_prompt_job(req.prompt, req.mode, req.language, image, mask),
+    )
+    return _respond_with_job(job)
 
 
 @app.post("/api/enhance-prompt-multipart")
 async def enhance_prompt_multipart_endpoint(
+    request: Request,
     prompt: str = Form(...),
     mode: str = Form("detailed"),
     language: str = Form("fr"),
     image: UploadFile | None = File(None),
     mask: UploadFile | None = File(None),
 ):
-    request = EnhancePromptRequest(
-        prompt=prompt,
-        mode=mode,
-        language=language,
-    )
-    status = _status_snapshot()
-    if status["state"] != "ready" and engine.pipe is None:
-        raise HTTPException(status_code=503, detail="Le modèle n'est pas encore prêt.")
-    if not request.prompt.strip():
-        raise HTTPException(status_code=400, detail="Veuillez saisir un prompt à améliorer.")
-    if request.mode.strip().lower() not in ("detailed", "json"):
-        raise HTTPException(
-            status_code=400,
-            detail="Le mode d'amélioration doit être 'detailed' ou 'json'.",
-        )
-    if request.mode.strip().lower() == "json" and image is None:
-        raise HTTPException(
-            status_code=400,
-            detail="Une image est requise pour transformer le prompt en JSON.",
-        )
-
+    _ensure_model_ready()
+    _validate_enhancement(prompt, mode, image is not None)
     decoded_image = await _read_upload(image, "Image") if image is not None else None
     decoded_mask = await _read_upload(mask, "Masque") if mask is not None else None
-    if not _inference_lock.acquire(blocking=False):
-        raise HTTPException(
-            status_code=409,
-            detail="Un traitement GPU est déjà en cours. Veuillez patienter.",
-        )
-    _set_status(processing=True)
-    try:
-        cfg = _get_cached_config()
-        info = await run_in_threadpool(
-            engine.enhance_prompt,
-            request.prompt,
-            request.mode,
-            request.language,
-            decoded_image,
-            decoded_mask,
-            None,
-            cfg.get("settings"),
-        )
-        _set_status(state="ready")
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except HTTPException:
-        raise
-    except Exception as exc:
-        err_text = _report_failure("API /enhance-prompt-multipart", exc)
-        raise HTTPException(status_code=500, detail=err_text) from exc
-    finally:
-        _set_status(processing=False)
-        _inference_lock.release()
-    cfg = _get_cached_config()
-    return {
-        **info,
-        "telemetry": engine.get_vram_and_model_info(
-            settings=cfg.get("settings")
+    job = _submit_job(
+        request,
+        "enhance",
+        "API /enhance-prompt-multipart",
+        lambda _job: _enhance_prompt_job(
+            prompt, mode, language, decoded_image, decoded_mask
         ),
-    }
+    )
+    return await _respond_with_job_async(job)
 

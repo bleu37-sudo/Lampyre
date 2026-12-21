@@ -334,6 +334,26 @@
       }, 350);
     }
 
+    function handleJobQueueUpdate(job) {
+      const element = document.getElementById("procQueue");
+      if (job && job.status === "queued" && Number(job.position) > 0) {
+        const position = Number(job.position);
+        element.textContent = position === 1
+          ? tr(
+            "Waiting: you are next in the GPU queue.",
+            "En attente : vous êtes le prochain dans la file GPU."
+          )
+          : tr(
+            `Waiting: position ${position} in the GPU queue.`,
+            `En attente : position ${position} dans la file GPU.`
+          );
+        element.hidden = false;
+        return;
+      }
+      element.hidden = true;
+      element.textContent = "";
+    }
+
     function setProcessingState(active, titleText = "Retouche IA en cours...") {
       const nextActive = Boolean(active);
       const overlay = document.getElementById("processingOverlay");
@@ -364,6 +384,7 @@
         clearInterval(procTimerInterval);
         procTimerInterval = null;
         clearTileProgress();
+        handleJobQueueUpdate(null);
       }
       requestAnimationFrame(keepProcessingOverlayInViewport);
 
@@ -607,16 +628,6 @@
         ), "err");
         return;
       }
-      if (!hasMask && !window.confirm(
-        tr(
-          "No mask is drawn. With this prompt, Lampyre will process the whole image. Continue?",
-          "Aucun masque n'est dessiné. Avec ce prompt, Lampyre traitera l'image entière. Continuer ?"
-        )
-      )) {
-        resolutionCheckPending = false;
-        return;
-      }
-
       if (promptText && document.getElementById("promptAutoEnhance").checked) {
         collapsePromptEditor();
         serverProcessing = true;

@@ -540,12 +540,26 @@
       try {
         const data = await api("/api/status?t=" + Date.now(), { cache: "no-store" });
         configureSessionFromStatus(data);
+        applySessionRole(data);
 
         if (data.update) renderUpdateStatus(data.update);
         if (data.update) openUpdatePopup(data.update);
 
+        const queue = data.queue || {};
+        const othersWaiting = Number(queue.queued) || 0;
+        const gpuBusyText = data.gpu_busy && !data.processing
+          ? tr(
+            ` · busy (${othersWaiting} waiting)`,
+            ` · occupé (${othersWaiting} en attente)`
+          )
+          : "";
         document.getElementById("gpuBadge").textContent =
-          data.cuda_available ? `GPU : ${data.gpu}` : `Mode : ${data.gpu}`;
+          (data.cuda_available ? `GPU : ${data.gpu}` : `Mode : ${data.gpu}`) + gpuBusyText;
+        const computerBadge = document.getElementById("computerBadge");
+        computerBadge.hidden = !data.web_service;
+        computerBadge.textContent = data.web_service
+          ? `PC : ${data.computer_name || tr("Unknown", "Inconnu")}`
+          : "";
         document.getElementById("splashMsg").textContent = translateRuntimeText(data.message);
 
         try {
@@ -576,14 +590,18 @@
           }
         }
 
-        // Synchronise le verrouillage si le serveur exécute déjà un traitement
+        // Synchronise le verrouillage si cette session a déjà un traitement
+        // (par exemple après un rechargement de la page).
         if (data.processing && !isProcessing) {
           serverProcessing = true;
           setProcessingState(true, tr("GPU processing in progress...", "Traitement GPU en cours..."));
+          document.getElementById("cancelHQBtn").style.display = "inline-flex";
         } else if (!data.processing && serverProcessing && isProcessing) {
           serverProcessing = false;
           setProcessingState(false);
+          document.getElementById("cancelHQBtn").style.display = "none";
         }
+        if (serverProcessing) handleJobQueueUpdate(data.active_job);
 
         modelsRestoring = Boolean(data.models_restoring);
         if (data.state === "ready") {
@@ -611,8 +629,16 @@
           splash.classList.remove("compact");
           splash.style.display = "flex";
           document.getElementById("splashSpinner").style.display = "none";
-          document.getElementById("splashTitle").textContent = tr("Hugging Face browser sign-in required", "Connexion navigateur Hugging Face requise");
-          document.getElementById("authCard").style.display = "block";
+          if (data.is_admin) {
+            document.getElementById("splashTitle").textContent = tr("Hugging Face browser sign-in required", "Connexion navigateur Hugging Face requise");
+            document.getElementById("authCard").style.display = "block";
+          } else {
+            document.getElementById("splashTitle").textContent = tr(
+              "The model is not available yet. The administrator must finish the Hugging Face setup.",
+              "Le modèle n'est pas encore disponible. L'administrateur doit terminer la configuration Hugging Face."
+            );
+            document.getElementById("authCard").style.display = "none";
+          }
         } else if (data.state === "error") {
           modelReady = false;
           modelLoading = false;
@@ -645,6 +671,34 @@
       }
 
       setTimeout(pollStatus, 1000);
+    }
+
+    function applySessionRole(data) {
+      document.body.classList.toggle("is-admin", Boolean(data.is_admin));
+      document.getElementById("adminLoginBox").hidden = !data.admin_login_available;
+    }
+
+    async function submitAdminCode() {
+      const input = document.getElementById("adminCodeInput");
+      const errEl = document.getElementById("adminLoginErr");
+      const btn = document.getElementById("adminLoginBtn");
+      const code = input.value.trim();
+      errEl.textContent = "";
+      if (!code) {
+        errEl.textContent = tr("Enter the administrator code.", "Saisissez le code administrateur.");
+        return;
+      }
+      btn.disabled = true;
+      try {
+        await api("/api/admin/login", { method: "POST", body: { code } });
+        input.value = "";
+        settingsSyncedOnce = false;
+        showToast(tr("Administrator access granted.", "Accès administrateur accordé."), "ok");
+      } catch (error) {
+        errEl.textContent = tr("Error: ", "Erreur : ") + error.message;
+      } finally {
+        btn.disabled = false;
+      }
     }
 
     async function openHfInBrowser() {

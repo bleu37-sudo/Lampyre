@@ -110,28 +110,26 @@ function applySettingsToForm(s) {
 
     function renderTelemetry(t) {
       if (!t) return;
+      const hardwareBadge = document.getElementById("hardwareBadge");
       const vramBadge = document.getElementById("vramBadge");
-      const modelBadge = document.getElementById("modelBadge");
 
       if (t.vram_total_mb > 0) {
         const usedApprox = Math.max(0, t.vram_total_mb - t.vram_free_mb);
         const pct = Math.min(100, Math.round((usedApprox / t.vram_total_mb) * 100));
         const memoryUnit = tr("GB", "Go");
         vramBadge.textContent = `VRAM: ${(t.vram_free_mb / 1024).toFixed(1)} / ${(t.vram_total_mb / 1024).toFixed(1)} ${memoryUnit} ${tr("free", "libres")}`;
-        vramBadge.className = t.vram_free_mb < 1200 ? "badge warn" : "badge ok";
+        hardwareBadge.className = t.vram_free_mb < 1200
+          ? "hardware-badge badge warn"
+          : "hardware-badge badge ok";
         document.getElementById("vramBarFill").style.width = `${pct}%`;
         document.getElementById("telVramDetail").textContent =
           `${tr("Allocated", "Alloc.")} ${t.vram_allocated_mb} ${tr("MB", "Mo")} | ${tr("Free", "Libre")} ${t.vram_free_mb} ${tr("MB", "Mo")}`;
       } else {
         vramBadge.textContent = "VRAM : CPU / N/A";
-        vramBadge.className = "badge";
+        hardwareBadge.className = "hardware-badge badge";
         document.getElementById("vramBarFill").style.width = "0%";
         document.getElementById("telVramDetail").textContent = tr("CPU mode", "Mode CPU");
       }
-
-      modelBadge.textContent = t.loaded
-        ? `${tr("Model:", "Modèle :")} ${t.model_id || "FIBO 2.0 Edit Turbo"}`
-        : tr("Model: Waiting", "Modèle : En attente");
 
       document.getElementById("telPipeline").textContent = t.pipeline_class || "--";
       document.getElementById("telDtype").textContent = t.dtype || "--";

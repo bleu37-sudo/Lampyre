@@ -43,9 +43,11 @@
     </div>
 
     <div class="telemetry-strip">
-      <div class="badge" id="gpuBadge">GPU : Détection...</div>
-      <div class="badge ok" id="vramBadge">VRAM : --</div>
-      <div class="badge" id="modelBadge">Modèle : --</div>
+      <div class="hardware-badge badge ok" id="hardwareBadge" aria-label="État du matériel">
+        <div class="hardware-line" id="gpuBadge">GPU : Détection...</div>
+        <div class="hardware-line" id="vramBadge">VRAM : --</div>
+        <div class="hardware-line" id="computerBadge" hidden>PC : --</div>
+      </div>
     </div>
 
     <div class="header-actions">
@@ -91,6 +93,7 @@
           </svg>
         </button>
       </div>
+      <p class="proc-queue" id="procQueue" aria-live="polite" hidden></p>
       <div class="proc-tile-progress" id="procTileProgress" hidden>
         <div class="proc-tile-progress-label" id="procTileProgressLabel">Grille des tuiles en préparation...</div>
         <div class="proc-tile-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="procTileProgressTrack">
@@ -364,6 +367,16 @@
         <button class="secondary" style="padding:4px 9px; font-size:0.78rem;" data-action="toggleSettingsDrawer">✕</button>
       </div>
 
+      <div class="panel-box" id="adminLoginBox" hidden>
+        <h4>Accès administrateur</h4>
+        <p class="drawer-note">Les réglages serveur, la VRAM, le jeton Hugging Face et les mises à jour sont réservés à l'administrateur.</p>
+        <div class="token-row">
+          <input type="password" id="adminCodeInput" placeholder="Code administrateur" autocomplete="off" />
+          <button id="adminLoginBtn" data-action="submitAdminCode">Valider</button>
+        </div>
+        <div class="auth-err" id="adminLoginErr"></div>
+      </div>
+
       <div class="panel-box">
         <h4>État Modèle &amp; VRAM</h4>
         <div class="kv-row"><span class="kv-label">Pipeline</span><span class="kv-val" id="telPipeline">--</span></div>
@@ -394,7 +407,7 @@
         <div class="comp-list" id="telComponents">Aucun composant chargé.</div>
       </div>
 
-      <div class="panel-box">
+      <div class="panel-box admin-only">
         <h4>Mise à jour Lampyre</h4>
         <div class="kv-row"><span class="kv-label">Version installée</span><span class="kv-val" id="updateCurrentVersion">--</span></div>
         <div class="kv-row"><span class="kv-label">Dernière version</span><span class="kv-val" id="updateLatestVersion">--</span></div>
@@ -691,7 +704,8 @@
           <span>Jouer un bip lorsque le rendu est terminé</span>
         </label>
 
-        <div class="drawer-actions">
+        <p class="drawer-note user-only">Ces réglages s'appliquent uniquement à vos rendus. Les réglages mémoire et modèle restent ceux de l'administrateur.</p>
+        <div class="drawer-actions admin-only">
           <button data-action="saveSettings" data-args="[false]">Enregistrer les réglages</button>
           <button class="secondary" data-action="saveSettings" data-args="[true]">Appliquer &amp; recharger le modèle</button>
           <button class="secondary" data-action="flushVramNow">Libérer la VRAM maintenant</button>
@@ -714,13 +728,13 @@
           <button class="secondary" id="enhanceDetailedBtn" data-action="runPromptEnhancement" data-args='["detailed"]' disabled>Améliorer en détail</button>
           <button class="secondary" id="enhanceJsonBtn" data-action="runPromptEnhancement" data-args='["json"]' disabled>Structurer en JSON</button>
           <button class="secondary" id="extractPromptBtn" data-action="openPromptHelper" disabled>Analyser la zone</button>
+          <label class="prompt-context-option" for="promptAutoEnhance" title="Améliorer automatiquement le prompt avant chaque retouche">
+            <input type="checkbox" id="promptAutoEnhance" checked />
+            Amélioration du prompt
+          </label>
           <label class="prompt-context-option" for="promptUseImageContext">
             <input type="checkbox" id="promptUseImageContext" checked />
             Contexte image
-          </label>
-          <label class="prompt-context-option" for="promptAutoEnhance" title="Améliorer automatiquement le prompt avant chaque retouche">
-            <input type="checkbox" id="promptAutoEnhance" checked />
-            Amélioration automatique
           </label>
           <button class="secondary" id="formatJsonBtn" data-action="formatPromptJson" disabled>Formater JSON</button>
           <span class="prompt-json-status" id="promptJsonStatus" aria-live="polite"></span>

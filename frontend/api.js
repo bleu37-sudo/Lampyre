@@ -26,11 +26,48 @@ class ApiError extends Error {
       return text;
     }
 
+    const JOB_POLL_INTERVAL_MS = 700;
+    const JOB_POLL_MAX_FAILURES = 8;
+
+    function notifyJobUpdate(job) {
+      if (typeof handleJobQueueUpdate === "function") handleJobQueueUpdate(job);
+    }
+
+    // Les traitements GPU sont mis en file côté serveur : la requête renvoie 202
+    // avec un identifiant, suivi ici jusqu'au résultat (évite aussi la coupure
+    // des requêtes longues par un tunnel).
+    async function waitForJob(job) {
+      let current = job;
+      let failures = 0;
+      notifyJobUpdate(current);
+      while (current.status === "queued" || current.status === "running") {
+        await new Promise((resolve) => setTimeout(resolve, JOB_POLL_INTERVAL_MS));
+        try {
+          current = await api(`/api/jobs/${encodeURIComponent(job.job_id)}`, { cache: "no-store" });
+          failures = 0;
+        } catch (error) {
+          failures += 1;
+          if (error.status === 404 || failures >= JOB_POLL_MAX_FAILURES) throw error;
+          continue;
+        }
+        notifyJobUpdate(current);
+      }
+      if (current.status === "done") return current.result;
+      const error = current.error || {};
+      const payload = { detail: error.detail };
+      throw new ApiError(
+        extractApiError(payload, { status: error.status || 500 }),
+        error.status || 500,
+        payload
+      );
+    }
+
     async function api(path, options = {}) {
       const headers = new Headers(options.headers || {});
       if (sessionToken) {
         headers.set(sessionTokenHeader, sessionToken);
       }
+      headers.set("X-Lampyre-Async", "1");
       let body = options.body;
       if (body && typeof body === "object" && !(body instanceof FormData) && !(body instanceof Blob)) {
         headers.set("Content-Type", "application/json");
@@ -45,6 +82,9 @@ class ApiError extends Error {
       }
       if (!response.ok || (payload && typeof payload === "object" && payload.ok === false)) {
         throw new ApiError(extractApiError(payload, response), response.status, payload);
+      }
+      if (response.status === 202 && payload && payload.job_id) {
+        return waitForJob(payload);
       }
       return payload;
     }

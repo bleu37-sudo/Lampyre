@@ -46,7 +46,6 @@
       ["[Initialisation des journaux...]", "[Initializing logs...]"],
       ["Ouvrir Lampyre sur GitHub", "Open Lampyre on GitHub"],
       ["GPU : Détection...", "GPU: Detecting..."],
-      ["Modèle : --", "Model: --"],
       ["Langue de l'interface", "Interface language"],
       ["Réglages & VRAM", "Settings & VRAM"],
       ["Ouvrir une photo", "Open photo"],
@@ -250,8 +249,8 @@
       ["Améliorer en détail", "Improve in detail"],
       ["Structurer en JSON", "Structure as JSON"],
       ["Analyser la zone", "Analyze area"],
+      ["Amélioration du prompt", "Prompt enhancement"],
       ["Contexte image", "Image context"],
-      ["Amélioration automatique", "Automatic enhancement"],
       ["Améliorer automatiquement le prompt avant chaque retouche", "Automatically enhance the prompt before each edit"],
       ["Formater JSON", "Format JSON"],
       ["0 caractère · 1 ligne", "0 characters · 1 line"],
@@ -273,6 +272,11 @@
       ["Réduire le nombre de rendus", "Decrease render count"],
       ["Augmenter le nombre de rendus", "Increase render count"],
       ["Nombre de rendus à générer avec des graines différentes", "Number of renders to generate with different seeds"],
+      ["Accès administrateur", "Administrator access"],
+      ["Les réglages serveur, la VRAM, le jeton Hugging Face et les mises à jour sont réservés à l'administrateur.", "Server settings, VRAM, the Hugging Face token and updates are reserved to the administrator."],
+      ["Code administrateur", "Administrator code"],
+      ["Valider", "Submit"],
+      ["Ces réglages s'appliquent uniquement à vos rendus. Les réglages mémoire et modèle restent ceux de l'administrateur.", "These settings only apply to your renders. Memory and model settings remain the administrator's."],
     ]);
     const localizedStaticNodes = [];
     const localizedStaticAttributes = [];
