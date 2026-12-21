@@ -26,9 +26,13 @@ Le script Windows :
 7. réutilise ou construit `lampyre:local` ;
 8. lance le conteneur avec `--gpus all` et redémarrage automatique ;
 9. attend l'écriture de `data\public-url.txt` ;
-10. ouvre le Quick Tunnel dans le navigateur.
+10. ouvre le Quick Tunnel dans le navigateur ;
+11. garde une fenêtre DOS de supervision ouverte.
 
 Le conteneur est nommé `lampyre` et `data\` est monté sur `/app/data`.
+
+Fermer cette fenêtre ou appuyer sur `Ctrl+C` arrête puis supprime le conteneur.
+La suppression ne touche pas à `data\`, où restent les modèles et les réglages.
 
 ## Protection HTTP
 
@@ -73,7 +77,7 @@ Cela accélère et verrouille le démarrage autour des poids locaux.
 | `LAMPYRE_DOCKER_PORT` | Valeur conservée par le script, mais le parcours standard publie l'accès via Caddy/Tunnel plutôt que par un port hôte |
 | `LAMPYRE_DOCKER_FORCE_BUILD=1` | Reconstruit même si l'image existe |
 | `LAMPYRE_CONFIG_FILE` | Chemin explicite de `lampyre.conf` |
-| `LAMPYRE_NO_PAUSE=1` | Ne met pas le `.bat` en pause |
+| `LAMPYRE_NO_PAUSE=1` | Lance le conteneur en mode détaché sans supervision, puis ferme le lanceur sans attendre |
 
 Les variables suivantes sont injectées dans l'image : `LAMPYRE_HOST=0.0.0.0`, `LAMPYRE_PORT=38888`, `LAMPYRE_NO_BROWSER=1`, `LAMPYRE_DISABLE_SOURCE_FILTERS=1`, `LAMPYRE_IN_DOCKER=1`.
 
@@ -92,7 +96,7 @@ set LAMPYRE_DOCKER_FORCE_BUILD=1
 Docker.bat
 ```
 
-Le healthcheck interroge `/api/status`. La politique `unless-stopped` redémarre le conteneur après un échec ou un redémarrage de Docker.
+Le healthcheck interroge `/api/status`. La politique `unless-stopped` redémarre le conteneur après un échec ou un redémarrage de Docker tant que la fenêtre de supervision reste ouverte. Un arrêt volontaire depuis cette fenêtre supprime le conteneur.
 
 ## Prérequis
 

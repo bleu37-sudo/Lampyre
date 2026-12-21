@@ -160,6 +160,18 @@ echo %PUBLIC_URL%
 echo Les modeles, la configuration et les journaux restent dans "%DATA_DIR%".
 echo Pour consulter les logs : docker.exe logs -f %CONTAINER_NAME%
 start "" "%PUBLIC_URL%"
+if /i "%LAMPYRE_NO_PAUSE%"=="1" (
+    echo [DETACHE] Le conteneur restera actif apres la fermeture de cette fenetre.
+    call :finish 0
+    exit /b 0
+)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\watch_docker_container.ps1" -ContainerName "%CONTAINER_NAME%"
+if errorlevel 1 (
+    echo [ERREUR] La surveillance du conteneur Docker a echoue.
+    echo Le conteneur est peut-etre encore actif : docker.exe ps -a
+    call :finish 1
+    exit /b 1
+)
 call :finish 0
 exit /b 0
 

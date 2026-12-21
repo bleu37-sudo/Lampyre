@@ -68,6 +68,7 @@ Par exemple, si le PC Gamer de votre petit cousin dispose d'au moins 6 Go de VRA
 6. vous ouvrez cette URL dans votre navigateur et utilisez Lampyre presque comme si
    l'application était installée sur votre propre ordinateur, mais le traitement est
    réalisé le sien, en toute discrétion.
+7. Quand il ferme la fenêtre ou arrête son PC, alors tout disparaît (sauf les fichiers lours téléchargés)
 
 Comme dans les autres modes, Lampyre ne sauvegarde pas automatiquement les images
 envoyées ni les résultats. Cliquez sur **Enregistrer** pour conserver chaque image
@@ -83,7 +84,13 @@ Avec Docker Desktop, WSL 2 et l'accès GPU NVIDIA :
 
 1. lancez `Docker.bat` ;
 2. saisissez les identifiants HTTP Basic lorsque le script les demande ;
-3. ouvrez dans le navigateur l'URL Cloudflare Quick Tunnel affichée.
+3. ouvrez dans le navigateur l'URL Cloudflare Quick Tunnel affichée ;
+4. gardez la fenêtre DOS ouverte pendant l'utilisation.
+
+Fermer cette fenêtre ou appuyer sur `Ctrl+C` arrête et supprime le conteneur. Le
+dossier `data\`, qui conserve les modèles, la configuration et les journaux, n'est
+pas supprimé. Pour lancer le conteneur en arrière-plan sans supervision, définissez
+préalablement `LAMPYRE_NO_PAUSE=1`.
 
 Le nom d'utilisateur et le mot de passe HTTP Basic sont la **configuration locale** de
 l'accès Docker. `Docker.bat` les conserve dans `Documents\lampyre.conf` (ou dans le

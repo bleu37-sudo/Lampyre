@@ -311,6 +311,7 @@ class LauncherGpuDetectionTests(unittest.TestCase):
         self.assertIn("create_docker_credentials.ps1", bat_content)
         self.assertIn("lampyre.conf", bat_content)
         self.assertIn('for /f "usebackq delims=" %%U in ("%PUBLIC_URL_FILE%")', bat_content)
+        self.assertIn("watch_docker_container.ps1", bat_content)
         self.assertNotIn("-p 127.0.0.1:", bat_content)
         self.assertIn("FIBO local detecte", bat_content)
         self.assertIn("HF_HUB_OFFLINE=1", bat_content)
@@ -323,6 +324,13 @@ class LauncherGpuDetectionTests(unittest.TestCase):
         self.assertIn("FROM caddy:", dockerfile_content)
         self.assertIn("FROM cloudflare/cloudflared:", dockerfile_content)
         self.assertIn('VOLUME ["/app/data"]', dockerfile_content)
+
+        watcher_path = os.path.join(root, "scripts", "watch_docker_container.ps1")
+        with open(watcher_path, "r", encoding="utf-8") as stream:
+            watcher_content = stream.read()
+        self.assertIn("SetConsoleCtrlHandler", watcher_content)
+        self.assertIn('RunDocker("stop -t 1', watcher_content)
+        self.assertIn('RunDocker("rm -f', watcher_content)
 
 
 if __name__ == "__main__":
