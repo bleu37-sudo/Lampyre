@@ -1,6 +1,18 @@
     let enhancedPromptPreview = "";
     let promptInputSplitHeight = null;
     let promptResizeState = null;
+    // Qwen3-VL est chargé avant FIBO : l'assistant est utilisable pendant le chargement.
+    let promptReady = false;
+    // Prompt déjà amélioré : la retouche ne relance pas une seconde amélioration.
+    let enhancedPromptInUse = "";
+
+    function assistantReady() {
+      return modelReady || promptReady;
+    }
+
+    function syncPromptReady(data) {
+      promptReady = Boolean(data.prompt_ready);
+    }
 
     function promptInputMinimumHeight(input) {
       const styles = getComputedStyle(input);
@@ -152,7 +164,7 @@
         `${count} character${count === 1 ? "" : "s"} · ${lineCount} line${lineCount === 1 ? "" : "s"}`,
         `${count} caractère${count === 1 ? "" : "s"} · ${lineCount} ligne${lineCount === 1 ? "" : "s"}`
       );
-      const unavailable = isProcessing || updateBlocksGpuWork() || !modelReady;
+      const unavailable = isProcessing || updateBlocksGpuWork() || !assistantReady();
       document.getElementById("promptHelperBtn").disabled = unavailable;
       document.getElementById("enhanceDetailedBtn").disabled = unavailable || !text.trim();
       document.getElementById("enhanceJsonBtn").disabled =
@@ -196,7 +208,7 @@
     }
 
     async function runPromptEnhancement(mode) {
-      if (isProcessing || updateBlocksGpuWork() || !modelReady) return;
+      if (isProcessing || updateBlocksGpuWork() || !assistantReady()) return;
       if (mode === "json" && !imageLoaded) {
         showToast(
           tr(
@@ -268,6 +280,7 @@
       if (isProcessing || updateBlocksGpuWork() || !enhancedPromptPreview) return;
       const input = document.getElementById("promptInput");
       input.value = enhancedPromptPreview;
+      enhancedPromptInUse = enhancedPromptPreview.trim();
       cancelPromptEnhancement();
       if (runAfter) {
         collapsePromptEditor();

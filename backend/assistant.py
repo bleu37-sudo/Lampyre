@@ -108,6 +108,17 @@ def parse_condensed_prompt(text: str) -> str | None:
     return cleaned
 
 
+def instruction_cache_key(prompt: str) -> str:
+    return " ".join((prompt or "").split())
+
+
+def enhance_stop_marker(mode: str) -> str | None:
+    """La réponse détaillée se termine par cette balise : inutile de décoder au-delà."""
+    if (mode or "").strip().lower() == "detailed":
+        return "</enhanced_prompt>"
+    return None
+
+
 def enhance_instruction(
     current_prompt: str,
     mode: str = "detailed",

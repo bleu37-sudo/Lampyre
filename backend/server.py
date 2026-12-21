@@ -519,13 +519,72 @@ def _init_worker(
 ):
     if not inference_lock_acquired:
         _inference_lock.acquire()
+    lock_held = True
     try:
-        _run_init_worker(explicit_token, force_reload)
+        if _run_init_worker(explicit_token, force_reload):
+            # Qwen3-VL est prêt : les demandes d'aide au prompt passent avant FIBO.
+            _inference_lock.release()
+            lock_held = False
+            _wait_for_idle_gpu_queue()
+            _inference_lock.acquire()
+            lock_held = True
+            _run_fibo_stage(explicit_token)
     finally:
-        _inference_lock.release()
+        if lock_held:
+            _inference_lock.release()
 
 
-def _run_init_worker(explicit_token: str = "", force_reload: bool = False):
+def _wait_for_idle_gpu_queue(poll_s: float = 0.25):
+    # Laisse un job déjà en attente prendre le verrou GPU avant de vérifier la file.
+    time.sleep(poll_s)
+    while True:
+        summary = job_queue.summary()
+        if not summary["queued"] and not summary["running"]:
+            return
+        time.sleep(poll_s)
+
+
+def _report_init_failure(exc: Exception):
+    err_text = _report_failure("INIT", exc)
+    if _is_auth_error(exc):
+        _set_status(
+            state="needs_auth",
+            message=(
+                f"Accès refusé ou authentification incomplète ({err_text}). "
+                "Vérifiez votre connexion navigateur à Hugging Face, l'acceptation des conditions du modèle et votre jeton."
+            ),
+        )
+    else:
+        _set_status(state="error", message=f"Erreur : {err_text}")
+
+
+def _load_fibo_and_mark_ready(explicit_token: str, settings: dict):
+    engine.load_model(
+        hf_token=explicit_token,
+        progress_callback=_update_status,
+        settings=settings,
+    )
+    _set_status(
+        state="ready",
+        gpu=engine.gpu_name,
+        cuda_available=engine.device == "cuda",
+        message=f"Prêt — {engine.gpu_name}",
+    )
+    push_log(f"[INIT OK] Application prête sur {engine.gpu_name}.")
+
+
+def _run_fibo_stage(explicit_token: str = ""):
+    with _worker_lock:
+        cfg = _get_cached_config()
+        current_settings = normalize_settings(cfg.get("settings", dict(DEFAULT_SETTINGS)))
+        try:
+            _load_fibo_and_mark_ready(explicit_token, current_settings)
+        except Exception as exc:
+            _report_init_failure(exc)
+
+
+def _run_init_worker(explicit_token: str = "", force_reload: bool = False) -> bool:
+    """Prépare le moteur ; True si seul Qwen3-VL est chargé et que FIBO reste à charger."""
     with _worker_lock:
         cfg = _get_cached_config()
         current_settings = normalize_settings(cfg.get("settings", dict(DEFAULT_SETTINGS)))
@@ -544,39 +603,31 @@ def _run_init_worker(explicit_token: str = "", force_reload: bool = False):
                 )
                 _set_status(state="needs_auth", message=msg)
                 push_log(f"[AUTH REQUISE] {msg}")
-                return
+                return False
 
             ok, auth_msg = engine.verify_token(resolved)
             push_log(f"[AUTH] {auth_msg}")
             if not ok:
                 _set_status(state="needs_auth", message=auth_msg)
-                return
+                return False
 
         try:
-            engine.load_model(
-                hf_token=explicit_token,
+            if engine.pipe is None and engine.load_prompt_encoder(
                 progress_callback=_update_status,
                 settings=current_settings,
-            )
-            _set_status(
-                state="ready",
-                gpu=engine.gpu_name,
-                cuda_available=engine.device == "cuda",
-                message=f"Prêt — {engine.gpu_name}",
-            )
-            push_log(f"[INIT OK] Application prête sur {engine.gpu_name}.")
-        except Exception as exc:
-            err_text = _report_failure("INIT", exc)
-            if _is_auth_error(exc):
+            ):
                 _set_status(
-                    state="needs_auth",
-                    message=(
-                        f"Accès refusé ou authentification incomplète ({err_text}). "
-                        "Vérifiez votre connexion navigateur à Hugging Face, l'acceptation des conditions du modèle et votre jeton."
-                    ),
+                    message="Assistant prompt prêt (Qwen3-VL) — chargement de FIBO 2.0..."
                 )
-            else:
-                _set_status(state="error", message=f"Erreur : {err_text}")
+                push_log(
+                    "[INIT] Qwen3-VL prêt : l'assistant prompt est utilisable, "
+                    "FIBO 2.0 se charge ensuite."
+                )
+                return True
+            _load_fibo_and_mark_ready(explicit_token, current_settings)
+        except Exception as exc:
+            _report_init_failure(exc)
+        return False
 
 
 @asynccontextmanager
@@ -812,6 +863,20 @@ def _ensure_model_ready():
         raise HTTPException(status_code=503, detail="Le modèle n'est pas encore prêt.")
 
 
+def _prompt_assistant_ready(status: dict) -> bool:
+    return (
+        status["state"] == "ready"
+        or engine.pipe is not None
+        or engine.is_prompt_encoder_ready()
+    )
+
+
+def _ensure_prompt_assistant_ready():
+    # Qwen3-VL est chargé avant FIBO : l'assistant n'attend pas la fin du chargement.
+    if not _prompt_assistant_ready(_status_snapshot()):
+        raise HTTPException(status_code=503, detail="Le modèle n'est pas encore prêt.")
+
+
 def _request_settings(session: Session, settings: dict | None) -> dict | None:
     """Les réglages de placement mémoire restent ceux choisis par l'administrateur."""
     if settings is None or session.is_admin:
@@ -958,6 +1023,7 @@ def get_status(request: Request):
     return JSONResponse(
         content={
             **snapshot,
+            "prompt_ready": _prompt_assistant_ready(snapshot),
             "processing": own_job is not None,
             "gpu_busy": bool(snapshot["processing"]),
             "queue": job_queue.summary(),
@@ -1568,7 +1634,9 @@ def _describe_region_job(image: Image.Image, mask: Image.Image | None, language:
         language=language,
         settings=cfg.get("settings"),
     )
-    _set_status(state="ready")
+    # FIBO peut encore se charger : seul Qwen3-VL a servi.
+    if engine.pipe is not None:
+        _set_status(state="ready")
     return {
         **info,
         "telemetry": engine.get_vram_and_model_info(settings=cfg.get("settings")),
@@ -1577,7 +1645,7 @@ def _describe_region_job(image: Image.Image, mask: Image.Image | None, language:
 
 @app.post("/api/describe-region")
 def describe_region_endpoint(request: Request, req: DescribeRequest):
-    _ensure_model_ready()
+    _ensure_prompt_assistant_ready()
     push_log("[API /describe-region] Extraction du prompt de la zone sélectionnée...")
     try:
         image = _decode_image_data(req.image_b64, "Image")
@@ -1602,7 +1670,7 @@ async def describe_region_multipart_endpoint(
     image: UploadFile = File(...),
     language: str = Form("fr"),
 ):
-    _ensure_model_ready()
+    _ensure_prompt_assistant_ready()
     decoded_image = await _read_upload(image, "Image")
     job = _submit_job(
         request,
@@ -1644,7 +1712,9 @@ def _enhance_prompt_job(
         mask=mask,
         settings=cfg.get("settings"),
     )
-    _set_status(state="ready")
+    # FIBO peut encore se charger : seul Qwen3-VL a servi.
+    if engine.pipe is not None:
+        _set_status(state="ready")
     return {
         **info,
         "telemetry": engine.get_vram_and_model_info(settings=cfg.get("settings")),
@@ -1653,7 +1723,7 @@ def _enhance_prompt_job(
 
 @app.post("/api/enhance-prompt")
 def enhance_prompt_endpoint(request: Request, req: EnhancePromptRequest):
-    _ensure_model_ready()
+    _ensure_prompt_assistant_ready()
     _validate_enhancement(req.prompt, req.mode, bool(req.image_b64.strip()))
     try:
         image = (
@@ -1686,7 +1756,7 @@ async def enhance_prompt_multipart_endpoint(
     image: UploadFile | None = File(None),
     mask: UploadFile | None = File(None),
 ):
-    _ensure_model_ready()
+    _ensure_prompt_assistant_ready()
     _validate_enhancement(prompt, mode, image is not None)
     decoded_image = await _read_upload(image, "Image") if image is not None else None
     decoded_mask = await _read_upload(mask, "Masque") if mask is not None else None

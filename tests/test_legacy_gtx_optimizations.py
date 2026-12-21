@@ -289,6 +289,26 @@ class LegacyGTXMathAndOffloadTests(unittest.TestCase):
             handle.remove()
         self.assertIsNone(getattr(te, "_lampyre_qwen_streamer", None))
 
+    def test_full_vram_residency_restores_hooked_host_tensors(self):
+        te = _FakeQwenTextEncoder(num_layers=3)
+        cpu = torch.device("cpu")
+        handles = offload.attach_qwen_layer_offload(te, cpu, cpu, enable_async_prefetch=True)
+        registry = te._lampyre_offload_registry
+        self.assertEqual(len(registry), 4)  # visual, embed_tokens, norm, lm_head
+        before = [list(group) for groups in registry for group in groups]
+
+        with offload.full_vram_residency(te, cpu):
+            self.assertEqual(tuple(te.lm_head(torch.randn(1, 4)).shape), (1, 4))
+
+        after = [list(group) for groups in registry for group in groups]
+        self.assertEqual(
+            [[id(t) for _, t in group] for group in after],
+            [[id(t) for _, t in group] for group in before],
+        )
+        for handle in handles:
+            handle.remove()
+        self.assertIsNone(getattr(te, "_lampyre_offload_registry", None))
+
 
 class LegacyGTXQuantizationAndEngineTests(unittest.TestCase):
     def test_quantization_resolution_rejects_int8_on_pascal_1070_ti(self):

@@ -48,6 +48,7 @@ def attach_layer_offload(
     cuda_device: torch.device,
     cpu_device: torch.device,
     pin_budget: PinBudget | None = None,
+    registry: list | None = None,
 ) -> list[OffloadHandle]:
     module.to(cpu_device)
     parameters = []
@@ -68,6 +69,8 @@ def attach_layer_offload(
         )
         buffer.data = host_tensor
         buffers.append((buffer, host_tensor))
+    if registry is not None:
+        registry.append((parameters, buffers))
     original_forward = module.forward
 
     def restore() -> None:
@@ -359,10 +362,12 @@ def attach_qwen_layer_offload(
     ):
         return None
     handles: list[OffloadHandle] = []
+    registry: list = []
     text_encoder.to(cpu_device)
     if hasattr(text_encoder.model, "visual"):
         handles += attach_layer_offload(
-            text_encoder.model.visual, cuda_device, cpu_device, pin_budget=pin_budget
+            text_encoder.model.visual, cuda_device, cpu_device,
+            pin_budget=pin_budget, registry=registry,
         )
     if hasattr(text_encoder.model.language_model, "embed_tokens"):
         handles += attach_layer_offload(
@@ -370,6 +375,7 @@ def attach_qwen_layer_offload(
             cuda_device,
             cpu_device,
             pin_budget=pin_budget,
+            registry=registry,
         )
     if hasattr(text_encoder.model.language_model, "norm"):
         handles += attach_layer_offload(
@@ -377,10 +383,12 @@ def attach_qwen_layer_offload(
             cuda_device,
             cpu_device,
             pin_budget=pin_budget,
+            registry=registry,
         )
     if hasattr(text_encoder, "lm_head"):
         handles += attach_layer_offload(
-            text_encoder.lm_head, cuda_device, cpu_device, pin_budget=pin_budget
+            text_encoder.lm_head, cuda_device, cpu_device,
+            pin_budget=pin_budget, registry=registry,
         )
     if hasattr(text_encoder.model.language_model, "rotary_emb"):
         text_encoder.model.language_model.rotary_emb.to(cuda_device)
@@ -404,6 +412,49 @@ def attach_qwen_layer_offload(
     else:
         for layer in layers:
             handles += attach_layer_offload(
-                layer, cuda_device, cpu_device, pin_budget=pin_budget
+                layer, cuda_device, cpu_device,
+                pin_budget=pin_budget, registry=registry,
             )
+    text_encoder._lampyre_offload_registry = registry
+
+    def _clear_registry():
+        if getattr(text_encoder, "_lampyre_offload_registry", None) is registry:
+            text_encoder._lampyre_offload_registry = None
+
+    handles.append(OffloadHandle(_clear_registry))
     return handles
+
+
+@contextmanager
+def full_vram_residency(text_encoder: torch.nn.Module, cuda_device: torch.device):
+    """Garde tout Qwen3-VL offloadé en VRAM le temps d'une session d'assistant.
+
+    Les hooks restent installés : leurs tenseurs « hôte » pointent temporairement vers
+    des copies CUDA, si bien que chaque forward ne transfère plus rien par le PCIe.
+    """
+    registry = getattr(text_encoder, "_lampyre_offload_registry", None) or []
+    streamer = getattr(text_encoder, "_lampyre_qwen_streamer", None)
+    swapped: list[tuple[list, int, torch.Tensor, torch.Tensor]] = []
+    try:
+        for groups in registry:
+            for group in groups:
+                for index, (owner, host_tensor) in enumerate(group):
+                    device_tensor = host_tensor.to(cuda_device, non_blocking=False)
+                    group[index] = (owner, device_tensor)
+                    owner.data = device_tensor
+                    swapped.append((group, index, owner, host_tensor))
+        if streamer is not None:
+            layers_mb = sum(streamer._layer_sizes.values()) / (1024 ** 2) + 1.0
+            with streamer.temporary_vram_residency(layers_mb) as resident_count:
+                yield resident_count
+        else:
+            yield len(registry)
+    finally:
+        for group, index, owner, host_tensor in reversed(swapped):
+            group[index] = (owner, host_tensor)
+            owner.data = host_tensor
+        if torch.cuda.is_available():
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass

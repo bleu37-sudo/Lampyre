@@ -611,9 +611,13 @@
         updateBlocksGpuWork() ||
         resolutionCheckPending
       ) return;
+      const enhanceWhileLoading = modelLoading && !modelsRestoring && assistantReady();
       if (modelLoading || modelsRestoring) {
-        queueEditUntilEngineAvailable();
-        return;
+        // Pendant le chargement de FIBO, Qwen3-VL déjà prêt améliore le prompt avant la mise en attente.
+        if (!enhanceWhileLoading) {
+          queueEditUntilEngineAvailable();
+          return;
+        }
       }
       resolutionCheckPending = true;
       let promptText = document.getElementById("promptInput").value.trim();
@@ -632,7 +636,11 @@
         ), "err");
         return;
       }
-      if (promptText && document.getElementById("promptAutoEnhance").checked) {
+      if (
+        promptText
+        && promptText !== enhancedPromptInUse
+        && document.getElementById("promptAutoEnhance").checked
+      ) {
         collapsePromptEditor();
         serverProcessing = true;
         setProcessingState(
@@ -652,6 +660,7 @@
             ));
           }
           promptText = enhancedPrompt;
+          enhancedPromptInUse = enhancedPrompt;
           document.getElementById("promptInput").value = enhancedPrompt;
           updatePromptEditorControls();
           if (data.telemetry) renderTelemetry(data.telemetry);
@@ -666,6 +675,15 @@
           );
           return;
         }
+      }
+      if (enhanceWhileLoading) {
+        resolutionCheckPending = false;
+        serverProcessing = false;
+        setProcessingState(false);
+        // FIBO a pu finir de se charger pendant l'amélioration : relance directe le cas échéant.
+        if (modelLoading || modelsRestoring) queueEditUntilEngineAvailable();
+        else runEdit();
+        return;
       }
 
       setProcessingState(true, "Estimation de la résolution...");

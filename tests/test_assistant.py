@@ -1,8 +1,10 @@
 import json
 import threading
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock
 
+import torch
 from PIL import Image
 
 from backend import assistant
@@ -77,7 +79,7 @@ class PromptAssistantTests(unittest.TestCase):
         engine.flush_vram = Mock()
         captured = {}
 
-        def generate(instruction, vis_img, max_new_tokens):
+        def generate(instruction, vis_img, max_new_tokens, stop_text=None):
             captured["instruction"] = instruction
             captured["image"] = vis_img
             captured["max_new_tokens"] = max_new_tokens
@@ -154,6 +156,196 @@ class PromptAssistantTests(unittest.TestCase):
             assistant.parse_condensed_prompt("Instruction: Remove the cyclist."),
             "Remove the cyclist.",
         )
+
+    def test_edit_reuses_instruction_prepared_while_qwen_was_loaded(self):
+        engine = FiboTurboEngine.__new__(FiboTurboEngine)
+        engine._operation_lock = threading.RLock()
+        engine.pipe = object()
+        engine.device = "cpu"
+        engine.emit_log = Mock()
+        engine.flush_vram = Mock()
+        enhanced = (
+            "Supprimer le cycliste flou en arrière-plan et toutes les personnes assises, "
+            "en préservant la continuité naturelle du décor, la lumière douce du soir "
+            "et la texture du pavé."
+        )
+        engine._generate_assistant_text_with_qwen = Mock(side_effect=[
+            f"<analysis>Ok.</analysis><enhanced_prompt>{enhanced}</enhanced_prompt>",
+            "Remove the blurry cyclist and all seated people.",
+        ])
+
+        result = engine.enhance_prompt(
+            prompt="enlève le cycliste", image=Image.new("RGB", (64, 64))
+        )
+        enhance_call, condense_call = engine._generate_assistant_text_with_qwen.call_args_list
+        self.assertEqual(enhance_call.kwargs["stop_text"], "</enhanced_prompt>")
+        self.assertEqual(
+            condense_call.kwargs["instruction"], assistant.condense_instruction(enhanced)
+        )
+        engine._generate_assistant_text_with_qwen.reset_mock()
+
+        condensed = engine.condense_edit_prompt(
+            "  " + result["enhanced_prompt"].replace(" ", "  "),
+            Image.new("RGB", (64, 64)),
+        )
+
+        self.assertEqual(condensed, "Remove the blurry cyclist and all seated people.")
+        engine._generate_assistant_text_with_qwen.assert_not_called()
+
+    def test_assistant_loads_only_qwen_when_fibo_is_not_loaded(self):
+        engine = FiboTurboEngine.__new__(FiboTurboEngine)
+        engine._operation_lock = threading.RLock()
+        engine.pipe = None
+        engine.device = "cpu"
+        engine.emit_log = Mock()
+        engine.flush_vram = Mock()
+        engine.load_model = Mock()
+        engine.load_prompt_encoder = Mock(return_value=True)
+        engine.is_prompt_encoder_ready = Mock(return_value=False)
+        engine._generate_assistant_text_with_qwen = Mock(
+            return_value="<enhanced_prompt>Lumière plus douce.</enhanced_prompt>"
+        )
+
+        engine.enhance_prompt(prompt="lumière plus douce")
+
+        engine.load_prompt_encoder.assert_called_once()
+        engine.load_model.assert_not_called()
+
+        engine.load_prompt_encoder.return_value = False
+        engine.enhance_prompt(prompt="lumière plus douce")
+        engine.load_model.assert_called_once()
+
+    def test_qwen_decode_stops_on_marker_and_on_both_end_of_turn_tokens(self):
+        vocabulary = {1: "<edit_instruction>", 2: "Remove", 3: "</edit_instruction>", 4: "tail",
+                      151643: "<|endoftext|>", 151645: "<|im_end|>"}
+
+        class Tokenizer:
+            eos_token_id = 151645
+            unk_token_id = None
+
+            def convert_tokens_to_ids(self, token):
+                return {"<|im_end|>": 151645, "<|endoftext|>": 151643}[token]
+
+            def decode(self, ids, skip_special_tokens=False):
+                return "".join(vocabulary[i] for i in ids)
+
+        class TextEncoder:
+            def __init__(self, script):
+                self.script = list(script)
+                self.calls = 0
+
+            def forward(self, input_ids=None, use_cache=True, past_key_values=None, **_):
+                return None
+
+            def __call__(self, **kwargs):
+                logits = torch.zeros(1, 1, 151646)
+                logits[0, -1, self.script[self.calls]] = 1.0
+                self.calls += 1
+                return SimpleNamespace(logits=logits, past_key_values=None)
+
+        engine = FiboTurboEngine.__new__(FiboTurboEngine)
+        engine.pipe = None
+        engine.emit_log = Mock()
+        engine._qwen_residency_budget_mb = Mock(return_value=0.0)
+        processor = SimpleNamespace(tokenizer=Tokenizer())
+
+        marker_encoder = TextEncoder([1, 2, 3, 4, 4])
+        text = engine._run_qwen_decode(
+            marker_encoder, processor, {}, 50, stop_text="</edit_instruction>"
+        )
+        self.assertEqual(text, "<edit_instruction>Remove</edit_instruction>")
+        self.assertEqual(marker_encoder.calls, 3)
+        self.assertEqual(engine.last_assistant_timings_ms["stop"], "marker")
+
+        engine._run_qwen_decode(TextEncoder([2, 151643, 4]), processor, {}, 50)
+        self.assertEqual(engine.last_assistant_timings_ms["stop"], "eos")
+        self.assertEqual(engine.last_assistant_timings_ms["tokens"], 1)
+
+    def test_qwen_oom_retries_with_fewer_resident_layers_and_remembers_it(self):
+        from contextlib import contextmanager
+
+        budgets = []
+
+        class Streamer:
+            layers = [object()] * 36
+
+            @contextmanager
+            def temporary_vram_residency(self, budget_mb):
+                budgets.append(budget_mb)
+                yield int(budget_mb // 185)
+
+        class Tokenizer:
+            eos_token_id = 7
+            unk_token_id = None
+
+            def decode(self, ids, skip_special_tokens=False):
+                return "ok" * len(ids)
+
+        class TextEncoder:
+            _lampyre_qwen_streamer = Streamer()
+
+            def forward(self, input_ids=None, use_cache=True, past_key_values=None, **_):
+                return None
+
+            def __call__(self, **kwargs):
+                if len(budgets) == 1:
+                    raise RuntimeError("CUDA out of memory. Tried to allocate 742.00 MiB")
+                logits = torch.zeros(1, 1, 8)
+                logits[0, -1, 7] = 1.0
+                return SimpleNamespace(logits=logits, past_key_values=None)
+
+        engine = FiboTurboEngine.__new__(FiboTurboEngine)
+        engine.pipe = None
+        engine.emit_log = Mock()
+        engine.flush_vram = Mock()
+        engine._qwen_residency_budget_mb = Mock(return_value=3000.0)
+        processor = SimpleNamespace(tokenizer=Tokenizer())
+
+        engine._run_qwen_decode(TextEncoder(), processor, {}, 10)
+
+        self.assertEqual(budgets[0], 3000.0)
+        self.assertLess(budgets[1], budgets[0])
+        engine.flush_vram.assert_called_once()
+        engine._run_qwen_decode(TextEncoder(), processor, {}, 10)
+        self.assertEqual(budgets[2], budgets[1])
+
+    def test_fibo_yields_only_needed_blocks_when_ram_and_vram_allow_it(self):
+        from unittest.mock import patch
+
+        transformer = torch.nn.Module()
+        transformer.layers = torch.nn.ModuleList(
+            [torch.nn.Linear(512, 512) for _ in range(4)]  # 1 Mo par bloc
+        )
+        text_encoder = torch.nn.Linear(1024, 1024)  # 4 Mo
+        text_encoder._lampyre_offload_registry = []
+        engine = FiboTurboEngine.__new__(FiboTurboEngine)
+        engine.pipe = SimpleNamespace(transformer=transformer)
+        engine.device = "cuda"
+        engine.low_vram_manager = None
+        engine._transformer_placement_applied = "resident"
+        engine.emit_log = Mock()
+
+        def plan(ram_mb, free_vram_mb):
+            engine._available_vram_mb = Mock(return_value=free_vram_mb)
+            with (
+                patch("backend.engine.torch.cuda.is_available", return_value=True),
+                patch("backend.engine.query_system_ram_mb", return_value=(0.0, ram_mb)),
+                patch("backend.engine.ASSISTANT_RAM_MARGIN_MB", 10.0),
+                patch("backend.engine.QWEN_RESIDENCY_HEADROOM_MB", 0.0),
+            ):
+                return engine._fibo_vram_yield_plan(text_encoder)
+
+        blocks, moved_mb = plan(100.0, free_vram_mb=2.0)  # déficit 2 Mo -> 2 blocs
+        self.assertEqual(blocks, [transformer.layers[3], transformer.layers[2]])
+        self.assertGreaterEqual(moved_mb, 2.0)
+        self.assertEqual(plan(100.0, free_vram_mb=10.0), ([], 0.0))  # Qwen tient déjà
+        self.assertIsNone(plan(11.0, free_vram_mb=2.0))  # RAM insuffisante
+        self.assertIsNone(plan(100.0, free_vram_mb=-1.0))  # même tous les blocs ne suffisent pas
+        engine._transformer_placement_applied = "stream"
+        self.assertIsNone(plan(100.0, free_vram_mb=2.0))
+        engine._transformer_placement_applied = "resident"
+        transformer.is_loaded_in_4bit = True
+        self.assertIsNone(plan(100.0, free_vram_mb=2.0))
 
 
 if __name__ == "__main__":

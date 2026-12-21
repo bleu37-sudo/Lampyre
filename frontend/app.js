@@ -603,6 +603,7 @@
         }
         if (serverProcessing) handleJobQueueUpdate(data.active_job);
 
+        syncPromptReady(data);
         modelsRestoring = Boolean(data.models_restoring);
         if (data.state === "ready") {
           modelReady = true;
@@ -744,7 +745,7 @@
         isProcessing || editQueuedForEngine || updateBlocksGpuWork()
         || !(imageLoaded && (modelReady || modelLoading));
       updateRenderCountControls();
-      document.getElementById("promptHelperBtn").disabled = gpuWorkLocked || !modelReady;
+      document.getElementById("promptHelperBtn").disabled = gpuWorkLocked || !assistantReady();
       document.getElementById("clearMaskBtn").disabled = isProcessing || !imageLoaded;
       document.getElementById("importMaskBtn").disabled = isProcessing || !imageLoaded;
       document.getElementById("saveMaskBtn").disabled = isProcessing || !imageLoaded;
@@ -1413,7 +1414,7 @@
     }
 
     function openPromptHelper() {
-      if (!imageLoaded || !modelReady || isProcessing) return;
+      if (!imageLoaded || !assistantReady() || isProcessing) return;
       const preview = buildMaskedCropData(false);
       document.getElementById("helperPreviewImg").src = preview.url;
       document.getElementById("helperRegionMeta").textContent = preview.hasMask
@@ -1442,7 +1443,7 @@
     }
 
     async function extractPromptFromMask() {
-      if (!imageLoaded || !modelReady || isProcessing || updateBlocksGpuWork()) return;
+      if (!imageLoaded || !assistantReady() || isProcessing || updateBlocksGpuWork()) return;
       const lang = document.getElementById("helperLang").value || "fr";
       const crop = buildMaskedCropData(false);
       const encoderName = document.getElementById("optPromptEncoder").value.startsWith("molmo2")

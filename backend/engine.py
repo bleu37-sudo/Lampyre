@@ -1,4 +1,5 @@
 from collections import OrderedDict
+from contextlib import contextmanager
 import hashlib
 import os
 import json
@@ -68,6 +69,10 @@ PROMPT_CONTEXT_MAX_SIDE = 768
 VRAM_6GB_FALLBACK_MB = 4200
 VRAM_8GB_FALLBACK_MB = 5600
 QWEN_RESIDENCY_HEADROOM_MB = 1500.0
+QWEN_OOM_REDUCTION_STEP_MB = 512.0
+QWEN_OOM_MAX_RETRIES = 4
+# RAM laissée au système quand le transformer FIBO est temporairement déplacé en RAM.
+ASSISTANT_RAM_MARGIN_MB = 3072.0
 
 EXPECTED_MODEL_INDEX = {
     "_class_name": "BriaFibo2Pipeline",
@@ -128,6 +133,12 @@ class FiboTurboEngine:
         self._model_variant_applied = "official"
         self._nf4_cache_state = "inactif"
         self._prompt_embeds_cache: OrderedDict[tuple, Any] = OrderedDict()
+        # Qwen3-VL chargé seul avant FIBO (assistant prompt), repris ensuite par le pipeline.
+        self._prompt_encoder: dict | None = None
+        self._edit_instruction_cache: OrderedDict[str, str] = OrderedDict()
+        self.last_prompt_encoder_load_ms = None
+        self.last_assistant_timings_ms = None
+        self._qwen_residency_reduction_mb = 0.0
         self._operation_lock = threading.RLock()
         self.loaded_dtype = None
         self.offload_mode = "none"
@@ -345,6 +356,7 @@ class FiboTurboEngine:
             "last_phase_timings_ms": self.last_phase_timings_ms,
             "last_model_load_ms": self.last_model_load_ms,
             "last_model_load_phase_timings_ms": self.last_model_load_phase_timings_ms,
+            "prompt_encoder": self.prompt_encoder_status(),
             "last_peak_vram_mb": self.last_peak_vram_mb,
             "last_edit_region": self.last_edit_region,
             "last_hq_stats": self.last_hq_stats,
@@ -693,7 +705,7 @@ class FiboTurboEngine:
             self.low_vram_manager.close()
             self.low_vram_manager = None
         self._remove_custom_hooks()
-        had_resident_model = False
+        had_resident_model = self._drop_standalone_prompt_encoder()
         molmo_released = False
         if getattr(self, "molmo_model", None) is not None:
             self.molmo_model = None
@@ -1007,6 +1019,9 @@ class FiboTurboEngine:
 
     def _qwen_residency_budget_mb(self) -> float:
         """Budget de couches Qwen3-VL gardées en VRAM, borné par le plafond de l'allocateur."""
+        if self.pipe is None and getattr(self, "_prompt_encoder", None) is not None:
+            # Qwen3-VL seul sur le GPU : FIBO n'occupe encore aucune VRAM.
+            return max(0.0, self._available_vram_mb() - QWEN_RESIDENCY_HEADROOM_MB)
         tuning = getattr(self, "_small_vram_tuning", None)
         legacy_spec = getattr(self, "_active_legacy_spec", None)
         if tuning is not None:
@@ -1022,6 +1037,18 @@ class FiboTurboEngine:
         # et activations restent à charger ; 700 Mo provoquaient des OOM mesurés (check_models).
         headroom_mb = self._vram_cap_mb - reserved_mb - QWEN_RESIDENCY_HEADROOM_MB
         return max(0.0, min(configured_mb, headroom_mb))
+
+    def _available_vram_mb(self) -> float:
+        """VRAM libre réellement allouable : bornée par le plafond de l'allocateur s'il existe."""
+        if self.device != "cuda" or not torch.cuda.is_available():
+            return 0.0
+        _, free_mb = self._query_vram_mb()
+        if self._vram_cap_mb is not None:
+            free_mb = min(
+                free_mb,
+                self._vram_cap_mb - torch.cuda.memory_reserved(0) / (1024 ** 2),
+            )
+        return max(0.0, float(free_mb))
 
     def _upcast_vae_for_fp16(self):
         vae = getattr(self.pipe, "vae", None)
@@ -1620,6 +1647,226 @@ class FiboTurboEngine:
             raise last_err
         raise RuntimeError("Aucune classe de pipeline diffusers n'a pu être instanciée.")
 
+    def _qwen_components(self) -> tuple[Any, Any]:
+        """Qwen3-VL et son processeur : ceux du pipeline FIBO, sinon ceux chargés seuls."""
+        if self.pipe is not None:
+            return (
+                getattr(self.pipe, "text_encoder", None),
+                getattr(self.pipe, "processor", None),
+            )
+        standalone = getattr(self, "_prompt_encoder", None)
+        if standalone is not None:
+            return standalone["text_encoder"], standalone["processor"]
+        return None, None
+
+    def is_prompt_encoder_ready(self) -> bool:
+        text_encoder, processor = self._qwen_components()
+        return text_encoder is not None and processor is not None
+
+    def prompt_encoder_status(self) -> dict:
+        standalone = getattr(self, "_prompt_encoder", None)
+        if standalone is not None:
+            placement = standalone["placement"]
+        elif self.pipe is not None and getattr(self.pipe, "text_encoder", None) is not None:
+            placement = "pipeline"
+        else:
+            placement = "none"
+        return {
+            "ready": self.is_prompt_encoder_ready(),
+            "placement": placement,
+            "load_ms": getattr(self, "last_prompt_encoder_load_ms", None),
+            "last_assistant_timings_ms": getattr(self, "last_assistant_timings_ms", None),
+        }
+
+    def _prompt_encoder_load_plan(self, cfg_settings: dict) -> dict | None:
+        """Paramètres du chargement anticipé de Qwen3-VL, identiques à ceux de `load_model`.
+
+        None quand le pipeline doit charger lui-même son text encoder : Molmo choisi comme
+        assistant, modèle absent du disque ou variante pré-quantifiée.
+        """
+        encoder = str(cfg_settings.get("prompt_encoder", "qwen3-vl"))
+        if encoder.startswith("molmo2") or not self.is_model_downloaded():
+            return None
+        total_vram, _ = self._query_vram_mb()
+        profile = self._resolve_vram_profile(cfg_settings, total_vram)
+        cuda_arch = self._get_cuda_arch_info()
+        legacy_spec = self._resolve_legacy_gtx_spec(cfg_settings, total_vram)
+        tuning = self._resolve_small_vram_tuning(
+            cfg_settings, profile, total_vram, legacy_spec
+        )
+        variant, _ = model_variants.resolve_effective_variant(
+            str(cfg_settings.get("model_variant") or "official"),
+            profile=profile,
+            total_vram_mb=total_vram,
+            bnb_available=hardware.package_available("bitsandbytes"),
+            small_vram_active=tuning is not None,
+        )
+        if variant != "official":
+            return None
+        if cfg_settings.get("low_vram_enabled") and self.device == "cuda":
+            dtype = select_load_dtype(
+                torch,
+                cfg_settings,
+                device=self.device,
+                bf16_supported=bool(cuda_arch.get("bf16_supported")),
+            )
+        else:
+            dtype = self._select_cuda_dtype(profile)
+        return {
+            "profile": profile,
+            "legacy_spec": legacy_spec,
+            "tuning": tuning,
+            "dtype": dtype,
+        }
+
+    def _place_standalone_prompt_encoder(
+        self, text_encoder, plan: dict, cfg_settings: dict
+    ) -> tuple[str, list]:
+        """Qwen3-VL entier en VRAM s'il y tient avec sa marge, sinon streamé par couches."""
+        if self.device != "cuda":
+            return "cpu", []
+        if not cfg_settings.get("low_vram_enabled"):
+            # Le chargement de FIBO recalcule ce plafond, Qwen3-VL déchargé.
+            self._configure_vram_fraction(
+                plan["profile"], legacy_spec=plan["legacy_spec"]
+            )
+        text_encoder_mb = sum(
+            int(parameter.numel()) * int(parameter.element_size())
+            for parameter in text_encoder.parameters()
+        ) / (1024 ** 2)
+        available_mb = self._available_vram_mb()
+        if available_mb >= text_encoder_mb + QWEN_RESIDENCY_HEADROOM_MB:
+            text_encoder.to(torch.device("cuda"))
+            return "resident", []
+        # Sans épinglage : la RAM épinglée ici ne serait pas comptée dans le budget du pipeline.
+        handles = offload.attach_qwen_layer_offload(
+            text_encoder,
+            torch.device("cuda"),
+            torch.device("cpu"),
+            pin_budget=None,
+            enable_async_prefetch=True,
+        )
+        if handles is None:
+            raise RuntimeError("Qwen3-VL ne peut pas être streamé par couches.")
+        return "stream", handles
+
+    @serialized_operation
+    def load_prompt_encoder(
+        self, progress_callback=None, settings: dict | None = None
+    ) -> bool:
+        """Charge Qwen3-VL seul, avant FIBO : l'assistant prompt est le premier utilisé.
+
+        Renvoie False si ce chargement anticipé ne s'applique pas ; `load_model` charge
+        alors tout le pipeline comme avant.
+        """
+        if self.is_prompt_encoder_ready():
+            return True
+        started = time.perf_counter()
+
+        def notify(message):
+            self.emit_log(message)
+            if progress_callback:
+                progress_callback(message)
+
+        cfg_settings = normalize_settings(
+            settings or load_config().get("settings", DEFAULT_SETTINGS)
+        )
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.gpu_name = self._resolve_gpu_name()
+        cuda_valid, cuda_error = self._validate_cuda_runtime()
+        if not cuda_valid:
+            raise RuntimeError(cuda_error)
+        plan = self._prompt_encoder_load_plan(cfg_settings)
+        if plan is None:
+            return False
+        if self.sr_pipe is not None:
+            notify("[VRAM] Déchargement de Kandinsky ImageSR avant chargement de Qwen3-VL...")
+            self.unload_sr_model()
+
+        notify(f"[QWEN] Chargement prioritaire de Qwen3-VL pour l'assistant prompt ({plan['dtype']})...")
+        text_encoder = None
+        handles: list = []
+        try:
+            transformers = transformers_module()
+            text_encoder_cls = getattr(transformers, EXPECTED_MODEL_INDEX["text_encoder"][1])
+            processor_cls = getattr(transformers, EXPECTED_MODEL_INDEX["processor"][1])
+            text_encoder = text_encoder_cls.from_pretrained(
+                os.path.join(MODELS_DIR, "text_encoder"),
+                dtype=plan["dtype"],
+                local_files_only=True,
+            )
+            text_encoder.eval()
+            processor = processor_cls.from_pretrained(
+                os.path.join(MODELS_DIR, "processor"), local_files_only=True
+            )
+            placement, handles = self._place_standalone_prompt_encoder(
+                text_encoder, plan, cfg_settings
+            )
+        except Exception as exc:
+            logger.warning("Chargement anticipé de Qwen3-VL impossible", exc_info=True)
+            for handle in handles:
+                handle.remove()
+            text_encoder = None
+            self.flush_vram("échec du chargement anticipé de Qwen3-VL")
+            notify(
+                f"[QWEN] Chargement anticipé impossible ({exc}) ; "
+                "chargement complet du moteur."
+            )
+            return False
+
+        self._active_legacy_spec = plan["legacy_spec"]
+        self._small_vram_tuning = plan["tuning"]
+        self._qwen_residency_reduction_mb = 0.0
+        self._prompt_encoder = {
+            "text_encoder": text_encoder,
+            "processor": processor,
+            "dtype": plan["dtype"],
+            "placement": placement,
+            "handles": handles,
+        }
+        self.last_prompt_encoder_load_ms = round(
+            (time.perf_counter() - started) * 1000.0, 1
+        )
+        placement_label = {
+            "resident": "entièrement en VRAM",
+            "stream": "streamé par couches (VRAM insuffisante pour le garder entier)",
+            "cpu": "sur processeur",
+        }[placement]
+        notify(
+            f"[QWEN PRÊT] Qwen3-VL opérationnel en "
+            f"{self.last_prompt_encoder_load_ms / 1000.0:.1f}s ({placement_label})."
+        )
+        return True
+
+    def _detach_standalone_prompt_encoder(self) -> dict | None:
+        """Rend Qwen3-VL au pipeline : hooks retirés et poids sur CPU, comme un chargement neuf."""
+        standalone = getattr(self, "_prompt_encoder", None)
+        if standalone is None:
+            return None
+        self._prompt_encoder = None
+        for handle in standalone["handles"]:
+            try:
+                handle.remove()
+            except Exception as exc:
+                logger.warning("Retrait d'un hook Qwen3-VL impossible: %s", exc)
+        if self.device == "cuda":
+            standalone["text_encoder"].to(torch.device("cpu"))
+        self.flush_vram("Qwen3-VL transmis au pipeline FIBO")
+        return standalone
+
+    def _drop_standalone_prompt_encoder(self) -> bool:
+        standalone = getattr(self, "_prompt_encoder", None)
+        if standalone is None:
+            return False
+        self._prompt_encoder = None
+        for handle in standalone["handles"]:
+            try:
+                handle.remove()
+            except Exception as exc:
+                logger.warning("Retrait d'un hook Qwen3-VL impossible: %s", exc)
+        standalone.clear()
+        return True
+
     @serialized_operation
     def load_model(self, hf_token: str = "", progress_callback=None, settings: dict | None = None):
         load_started_at = time.perf_counter()
@@ -1639,6 +1886,10 @@ class FiboTurboEngine:
         cuda_valid, cuda_error = self._validate_cuda_runtime()
         if not cuda_valid:
             raise RuntimeError(cuda_error)
+        # Avant toute mesure de VRAM : les profils et placements doivent voir Qwen3-VL hors GPU.
+        standalone_prompt_encoder = (
+            self._detach_standalone_prompt_encoder() if self.pipe is None else None
+        )
         total_vram, free_vram = self._query_vram_mb()
         profile = self._resolve_vram_profile(cfg_settings, total_vram)
         cuda_arch = self._get_cuda_arch_info()
@@ -1879,6 +2130,16 @@ class FiboTurboEngine:
                     self.flush_vram("cache NF4 illisible")
         if variant != "official":
             components = self._load_prequantized_components(model_dir, variant, dtype, notify)
+        components_from_cache = components is not None
+        if standalone_prompt_encoder is not None:
+            if variant == "official" and standalone_prompt_encoder["dtype"] == dtype:
+                components = {
+                    **(components or {}),
+                    "text_encoder": standalone_prompt_encoder["text_encoder"],
+                    "processor": standalone_prompt_encoder["processor"],
+                }
+                notify("[QWEN] Qwen3-VL déjà chargé : réutilisé par le pipeline FIBO.")
+            standalone_prompt_encoder = None
         if quant_config is not None:
             notify(f"[CHARGEMENT] Instanciation du pipeline diffusers ({dtype}, quant={gpu_quant_mode})...")
         else:
@@ -1916,7 +2177,7 @@ class FiboTurboEngine:
         self._model_variant_applied = variant
         self._finalize_prequantized_weights(
             variant=variant,
-            from_cache=components is not None,
+            from_cache=components_from_cache,
             cache_dir=nf4_cache_dir,
             cache_manifest=nf4_cache_manifest,
             legacy_spec=legacy_spec,
@@ -1926,6 +2187,7 @@ class FiboTurboEngine:
         self._active_legacy_spec = legacy_spec
         self._small_vram_tuning = tuning
         self._prompt_embeds_cache.clear()
+        self._qwen_residency_reduction_mb = 0.0
         self.loaded_dtype = getattr(getattr(self.pipe, "dtype", None), "__name__", None) or dtype
         self._apply_transformer_weight_format(tuning, dtype, notify)
         self._align_quantized_timestep_embedder()
@@ -2988,14 +3250,182 @@ class FiboTurboEngine:
             processor.tokenizer.decode(generated_tokens, skip_special_tokens=True)
         )
 
+    @staticmethod
+    def _qwen_stop_token_ids(text_encoder, processor) -> set[int]:
+        """Fins de tour Qwen3-VL : `<|im_end|>` et `<|endoftext|>` (generation_config en liste deux)."""
+        tokenizer = getattr(processor, "tokenizer", None)
+        candidates: list[Any] = [getattr(tokenizer, "eos_token_id", None)]
+        configured = getattr(
+            getattr(text_encoder, "generation_config", None), "eos_token_id", None
+        )
+        candidates += list(configured) if isinstance(configured, (list, tuple)) else [configured]
+        convert = getattr(tokenizer, "convert_tokens_to_ids", None)
+        if callable(convert):
+            for token in ("<|im_end|>", "<|endoftext|>"):
+                try:
+                    candidates.append(convert(token))
+                except Exception as exc:
+                    logger.debug("Jeton %s introuvable: %s", token, exc)
+        unknown = getattr(tokenizer, "unk_token_id", None)
+        return {
+            int(value)
+            for value in candidates
+            if isinstance(value, int) and value >= 0 and value != unknown
+        }
+
+    def _run_qwen_decode(
+        self,
+        text_encoder,
+        processor,
+        inputs,
+        max_new_tokens: int,
+        stop_text: str | None = None,
+    ) -> str:
+        """Décodage Qwen3-VL ; un OOM réduit les couches résidentes au lieu d'échouer.
+
+        La réduction est conservée jusqu'au prochain chargement : la fragmentation qui
+        l'a provoquée persiste d'un appel à l'autre.
+        """
+        streamer = getattr(text_encoder, "_lampyre_qwen_streamer", None)
+        if getattr(self, "_qwen_full_residency", False):
+            return self._run_qwen_decode_once(
+                text_encoder, processor, inputs, max_new_tokens, stop_text, 0.0
+            )
+        for attempt in range(QWEN_OOM_MAX_RETRIES + 1):
+            budget_mb = max(
+                0.0,
+                self._qwen_residency_budget_mb()
+                - getattr(self, "_qwen_residency_reduction_mb", 0.0),
+            )
+            try:
+                return self._run_qwen_decode_once(
+                    text_encoder, processor, inputs, max_new_tokens, stop_text, budget_mb
+                )
+            except Exception as exc:
+                if (
+                    not self._is_cuda_oom(exc)
+                    or streamer is None
+                    or budget_mb <= 0
+                    or attempt == QWEN_OOM_MAX_RETRIES
+                ):
+                    raise
+                self._qwen_residency_reduction_mb = (
+                    getattr(self, "_qwen_residency_reduction_mb", 0.0)
+                    + QWEN_OOM_REDUCTION_STEP_MB
+                )
+                self.flush_vram("OOM Qwen3-VL : moins de couches résidentes")
+                self.emit_log(
+                    "[AIDE PROMPT] Mémoire GPU insuffisante : nouvel essai avec "
+                    f"{QWEN_OOM_REDUCTION_STEP_MB:.0f} Mo de couches Qwen3-VL résidentes en moins."
+                )
+        raise RuntimeError("Décodage Qwen3-VL impossible.")
+
+    def _run_qwen_decode_once(
+        self,
+        text_encoder,
+        processor,
+        inputs,
+        max_new_tokens: int,
+        stop_text: str | None,
+        qwen_resident_vram_mb: float,
+    ) -> str:
+        """Décodage glouton de Qwen3-VL avec arrêt anticipé et chronométrage par phase."""
+        try:
+            te_params = set(inspect.signature(text_encoder.forward).parameters.keys())
+        except Exception as exc:
+            logger.debug(
+                "Signature du text encoder indisponible; past_key_values utilisé: %s",
+                exc,
+            )
+            te_params = set()
+        cache_kw = "cache" if "cache" in te_params else "past_key_values"
+        stop_ids = self._qwen_stop_token_ids(text_encoder, processor)
+        tokenizer = processor.tokenizer
+        generated_ids: list[int] = []
+        stop_reason = "limit"
+
+        legacy_spec = getattr(self, "_active_legacy_spec", None)
+        qwen_streamer = getattr(text_encoder, "_lampyre_qwen_streamer", None)
+        residency_ctx = (
+            qwen_streamer.temporary_vram_residency(qwen_resident_vram_mb)
+            if (qwen_resident_vram_mb > 0 and qwen_streamer is not None)
+            else hardware.nullcontext(0)
+        )
+        started = time.perf_counter()
+        with (
+            torch.inference_mode(),
+            hardware.legacy_cuda_math_context(torch, legacy_spec),
+            residency_ctx as resident_count,
+        ):
+            residency_ms = (time.perf_counter() - started) * 1000.0
+            if resident_count:
+                self.emit_log(
+                    f"[AIDE PROMPT] {resident_count}/{len(qwen_streamer.layers)} "
+                    "couche(s) Qwen3-VL résidentes en VRAM."
+                )
+            prefill_started = time.perf_counter()
+            prefill_kwargs = {"use_cache": True}
+            if "logits_to_keep" in te_params:
+                # Seul le dernier token sert : évite des logits (séquence × 152k) en VRAM.
+                prefill_kwargs["logits_to_keep"] = 1
+            out = text_encoder(**inputs, **prefill_kwargs)
+            past = getattr(out, "past_key_values", None)
+            next_tok = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
+            tok_id = int(next_tok.item())
+            prefill_ms = (time.perf_counter() - prefill_started) * 1000.0
+            decode_started = time.perf_counter()
+            for _ in range(max_new_tokens):
+                if tok_id in stop_ids:
+                    stop_reason = "eos"
+                    break
+                generated_ids.append(tok_id)
+                if stop_text and stop_text in tokenizer.decode(
+                    generated_ids[-24:], skip_special_tokens=False
+                ):
+                    stop_reason = "marker"
+                    break
+                step_kwargs = {"input_ids": next_tok, "use_cache": True}
+                if past is not None:
+                    step_kwargs[cache_kw] = past
+                out = text_encoder(**step_kwargs)
+                past = getattr(out, "past_key_values", None)
+                next_tok = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
+                tok_id = int(next_tok.item())
+            decode_ms = (time.perf_counter() - decode_started) * 1000.0
+
+        tokens = len(generated_ids)
+        tokens_per_s = tokens / (decode_ms / 1000.0) if decode_ms > 0 else 0.0
+        self.last_assistant_timings_ms = {
+            "residency_ms": round(residency_ms, 1),
+            "prefill_ms": round(prefill_ms, 1),
+            "decode_ms": round(decode_ms, 1),
+            "tokens": tokens,
+            "tokens_per_s": round(tokens_per_s, 2),
+            "stop": stop_reason,
+            "resident_layers": int(resident_count or 0),
+            "placement": (
+                "pipeline, FIBO cédé"
+                if getattr(self, "_qwen_full_residency", False)
+                else self.prompt_encoder_status()["placement"]
+            ),
+        }
+        self.emit_log(
+            f"[AIDE PROMPT] Préremplissage {prefill_ms / 1000.0:.1f}s | "
+            f"{tokens} token(s) en {decode_ms / 1000.0:.1f}s ({tokens_per_s:.1f} tok/s) | "
+            f"arrêt={stop_reason} | Qwen3-VL {self.last_assistant_timings_ms['placement']}."
+        )
+        return assistant.clean_generated_text(
+            tokenizer.decode(generated_ids, skip_special_tokens=True)
+        )
+
     def _generate_assistant_text_with_qwen(
         self,
         instruction: str,
         vis_img: Image.Image | None,
         max_new_tokens: int,
+        stop_text: str | None = None,
     ) -> str:
-        te = getattr(self.pipe, "text_encoder", None)
-        proc = getattr(self.pipe, "processor", None)
+        te, proc = self._qwen_components()
         if te is None or proc is None:
             raise RuntimeError(
                 "L'encodeur vision-langage (Qwen3-VL) n'est pas disponible dans le pipeline."
@@ -3025,59 +3455,134 @@ class FiboTurboEngine:
                 logger.debug("Réinitialisation CUDA indisponible: %s", exc)
 
         inputs = proc(**processor_kwargs).to(target_dev)
-        eos_id = getattr(proc.tokenizer, "eos_token_id", None)
-        generated_ids = []
-        try:
-            te_params = set(inspect.signature(te.forward).parameters.keys())
-        except Exception as exc:
-            logger.debug(
-                "Signature du text encoder indisponible; past_key_values utilisé: %s",
-                exc,
-            )
-            te_params = set()
-        cache_kw = "cache" if "cache" in te_params else "past_key_values"
+        return self._run_qwen_decode(te, proc, inputs, max_new_tokens, stop_text)
 
-        legacy_spec = getattr(self, "_active_legacy_spec", None)
-        qwen_streamer = getattr(te, "_lampyre_qwen_streamer", None)
-        qwen_resident_vram_mb = self._qwen_residency_budget_mb()
-        residency_ctx = (
-            qwen_streamer.temporary_vram_residency(
-                qwen_resident_vram_mb
-            )
-            if (qwen_resident_vram_mb > 0 and qwen_streamer is not None)
-            else hardware.nullcontext(0)
-        )
-        with (
-            torch.inference_mode(),
-            hardware.legacy_cuda_math_context(torch, legacy_spec),
-            residency_ctx as resident_count,
+    def _remember_edit_instruction(self, prompt: str, instruction: str) -> None:
+        cache = getattr(self, "_edit_instruction_cache", None)
+        if cache is None:
+            cache = self._edit_instruction_cache = OrderedDict()
+        key = assistant.instruction_cache_key(prompt)
+        cache[key] = instruction
+        cache.move_to_end(key)
+        while len(cache) > 32:
+            cache.popitem(last=False)
+
+    def _cached_edit_instruction(self, prompt: str) -> str | None:
+        cache = getattr(self, "_edit_instruction_cache", None)
+        if not cache:
+            return None
+        return cache.get(assistant.instruction_cache_key(prompt))
+
+    @staticmethod
+    def _module_mb(module) -> float:
+        return sum(
+            int(parameter.numel()) * int(parameter.element_size())
+            for parameter in module.parameters()
+        ) / (1024 ** 2)
+
+    def _fibo_vram_yield_plan(self, text_encoder) -> tuple[list, float] | None:
+        """Blocs du transformer FIBO à céder à Qwen3-VL, ou None si l'échange est impossible.
+
+        Seuls les blocs nécessaires pour garder Qwen3-VL entier en VRAM (avec sa marge)
+        passent en RAM : la RAM libre limite ce déplacement sur les machines modestes.
+        Exige un transformer dense résident (pas NF4/INT8 ni gestionnaire Low-VRAM) et
+        Qwen3-VL offloadé par nos hooks.
+        """
+        transformer = getattr(self.pipe, "transformer", None) if self.pipe is not None else None
+        if (
+            self.device != "cuda"
+            or transformer is None
+            or text_encoder is None
+            or self.low_vram_manager is not None
+            or self._transformer_placement_applied != "resident"
+            or getattr(text_encoder, "_lampyre_offload_registry", None) is None
+            or bool(getattr(transformer, "is_loaded_in_4bit", False))
+            or bool(getattr(transformer, "is_loaded_in_8bit", False))
+            or not torch.cuda.is_available()
         ):
-            if resident_count:
-                self.emit_log(
-                    f"[AIDE PROMPT] {resident_count} couche(s) Qwen3-VL résidentes en VRAM."
-                )
-            prefill_kwargs = {"use_cache": True}
-            if "logits_to_keep" in te_params:
-                # Seul le dernier token sert : évite des logits (séquence × 152k) en VRAM.
-                prefill_kwargs["logits_to_keep"] = 1
-            out = te(**inputs, **prefill_kwargs)
-            past = getattr(out, "past_key_values", None)
-            next_tok = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
-            for _ in range(max_new_tokens):
-                tok_id = int(next_tok.item())
-                if eos_id is not None and tok_id == eos_id:
-                    break
-                generated_ids.append(tok_id)
-                step_kwargs = {"input_ids": next_tok, "use_cache": True}
-                if past is not None:
-                    step_kwargs[cache_kw] = past
-                out = te(**step_kwargs)
-                past = getattr(out, "past_key_values", None)
-                next_tok = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
-
-        return assistant.clean_generated_text(
-            proc.tokenizer.decode(generated_ids, skip_special_tokens=True)
+            return None
+        blocks: list = []
+        for name in ("layers", "transformer_blocks", "single_transformer_blocks"):
+            container = getattr(transformer, name, None)
+            if isinstance(container, torch.nn.ModuleList):
+                blocks.extend(container)
+        if not blocks:
+            return None
+        deficit_mb = (
+            self._module_mb(text_encoder)
+            + QWEN_RESIDENCY_HEADROOM_MB
+            - self._available_vram_mb()
         )
+        if deficit_mb <= 0:
+            return [], 0.0
+        selected: list = []
+        moved_mb = 0.0
+        for block in reversed(blocks):
+            if moved_mb >= deficit_mb:
+                break
+            selected.append(block)
+            moved_mb += self._module_mb(block)
+        if moved_mb < deficit_mb:
+            return None
+        _, ram_available_mb = query_system_ram_mb()
+        if ram_available_mb < moved_mb + ASSISTANT_RAM_MARGIN_MB:
+            self.emit_log(
+                f"[AIDE PROMPT] RAM libre insuffisante ({ram_available_mb:.0f} Mo) pour céder "
+                f"{moved_mb:.0f} Mo de VRAM de FIBO : Qwen3-VL reste streamé."
+            )
+            return None
+        return selected, moved_mb
+
+    @contextmanager
+    def _assistant_vram_session(self, text_encoder):
+        """Pendant l'assistant, FIBO cède les blocs nécessaires : Qwen3-VL tourne entier sur
+        le GPU au lieu de transférer ~6 Go par le PCIe à chaque token. FIBO les récupère
+        à la sortie."""
+        plan = (
+            self._fibo_vram_yield_plan(text_encoder)
+            if not getattr(self, "_qwen_full_residency", False)
+            else None
+        )
+        if plan is None:
+            yield False
+            return
+        blocks, moved_mb = plan
+        cuda_device = torch.device("cuda")
+        started = time.perf_counter()
+        moved: list = []
+        try:
+            for block in blocks:
+                block.to(torch.device("cpu"))
+                moved.append(block)
+            if moved:
+                self.flush_vram("blocs FIBO cédés à Qwen3-VL")
+            with offload.full_vram_residency(text_encoder, cuda_device) as resident_count:
+                self._qwen_full_residency = True
+                self.emit_log(
+                    f"[AIDE PROMPT] Qwen3-VL entier sur le GPU ({resident_count} couches) ; "
+                    f"FIBO a cédé {len(moved)} bloc(s) ({moved_mb:.0f} Mo en RAM) en "
+                    f"{time.perf_counter() - started:.1f}s."
+                )
+                yield True
+        finally:
+            self._qwen_full_residency = False
+            if moved:
+                self.flush_vram("Qwen3-VL rendu à la RAM")
+                restore_started = time.perf_counter()
+                try:
+                    for block in moved:
+                        block.to(cuda_device)
+                    self.emit_log(
+                        f"[AIDE PROMPT] Blocs FIBO de retour en VRAM en "
+                        f"{time.perf_counter() - restore_started:.1f}s."
+                    )
+                except Exception as exc:
+                    logger.error("Retour des blocs FIBO en VRAM impossible", exc_info=True)
+                    self.emit_log(
+                        f"[AIDE PROMPT] Retour de FIBO en VRAM impossible ({exc}) ; "
+                        "le moteur sera rechargé à la prochaine retouche."
+                    )
+                    self.unload_model()
 
     def condense_edit_prompt(
         self,
@@ -3091,10 +3596,14 @@ class FiboTurboEngine:
         """
         if not assistant.should_condense_prompt(prompt):
             return None
-        if (
-            getattr(self.pipe, "text_encoder", None) is None
-            or getattr(self.pipe, "processor", None) is None
-        ):
+        prepared = self._cached_edit_instruction(prompt)
+        if prepared:
+            self.emit_log(
+                "[PROMPT] Instruction courte préparée par l'assistant réutilisée "
+                f"(aucune passe Qwen3-VL supplémentaire) : « {prepared} »"
+            )
+            return prepared
+        if not self.is_prompt_encoder_ready():
             return None
         vis_img = image.convert("RGB")
         if mask is not None:
@@ -3151,6 +3660,10 @@ class FiboTurboEngine:
             )
 
         started = time.perf_counter()
+        encoder_choice = normalize_settings(settings).get(
+            "prompt_encoder", "qwen3-vl"
+        )
+        self._ensure_assistant_encoder(encoder_choice, settings)
         vis_img = None
         context_label = "texte seul"
         if image is not None:
@@ -3176,19 +3689,15 @@ class FiboTurboEngine:
                 Image.Resampling.LANCZOS,
             )
 
-        if self.pipe is None:
-            self.load_model(settings=settings)
+        has_image = vis_img is not None
         instruction = assistant.enhance_instruction(
             clean_prompt,
             mode=normalized_mode,
             language=language,
-            has_image=vis_img is not None,
+            has_image=has_image,
         )
         token_limit = assistant.bounded_enhance_token_count(
             max_new_tokens, normalized_mode
-        )
-        encoder_choice = normalize_settings(settings).get(
-            "prompt_encoder", "qwen3-vl"
         )
 
         try:
@@ -3199,13 +3708,20 @@ class FiboTurboEngine:
                     encoder_choice=encoder_choice,
                     max_new_tokens=token_limit,
                 )
+                enhance_timings = None
+                parsed = assistant.parse_enhancement_output(generated, normalized_mode)
             else:
-                generated = self._generate_assistant_text_with_qwen(
-                    instruction=instruction,
-                    vis_img=vis_img,
-                    max_new_tokens=token_limit,
-                )
-            parsed = assistant.parse_enhancement_output(generated, normalized_mode)
+                with self._assistant_vram_session(self._qwen_components()[0]):
+                    generated = self._generate_assistant_text_with_qwen(
+                        instruction=instruction,
+                        vis_img=vis_img,
+                        max_new_tokens=token_limit,
+                        stop_text=assistant.enhance_stop_marker(normalized_mode),
+                    )
+                    enhance_timings = getattr(self, "last_assistant_timings_ms", None)
+                    parsed = assistant.parse_enhancement_output(generated, normalized_mode)
+                    if normalized_mode == "detailed" and has_image:
+                        self._prepare_edit_instruction(parsed["enhanced_prompt"], vis_img)
             if normalized_mode == "json" and not parsed["valid_json"]:
                 raise ValueError(
                     "Le modèle n'a pas renvoyé un JSON valide. Veuillez relancer l'amélioration."
@@ -3218,9 +3734,53 @@ class FiboTurboEngine:
             return {
                 **parsed,
                 "duration_ms": duration_ms,
+                "timings_ms": enhance_timings,
             }
         finally:
             self.flush_vram("fin amélioration du prompt")
+
+    def _prepare_edit_instruction(self, prompt: str, vis_img: Image.Image) -> None:
+        """Reformule le prompt amélioré tant que Qwen3-VL est chargé, pour que la retouche
+        FIBO n'ait pas à relancer Qwen3-VL. Même consigne que `condense_edit_prompt`."""
+        if not assistant.should_condense_prompt(prompt) or self._cached_edit_instruction(prompt):
+            return
+        started = time.perf_counter()
+        try:
+            generated = self._generate_assistant_text_with_qwen(
+                instruction=assistant.condense_instruction(prompt),
+                vis_img=vis_img,
+                max_new_tokens=64,
+            )
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            if self._is_cuda_oom(exc):
+                self.flush_vram("préparation de l'instruction courte")
+            self.emit_log(
+                f"[PROMPT] Instruction courte non préparée ({exc}) ; "
+                "elle sera calculée à la retouche."
+            )
+            return
+        condensed = assistant.parse_condensed_prompt(generated)
+        if condensed is None:
+            return
+        self._remember_edit_instruction(prompt, condensed)
+        self.emit_log(
+            f"[PROMPT] Instruction courte préparée pour FIBO en "
+            f"{time.perf_counter() - started:.1f}s : « {condensed} »"
+        )
+
+    def _ensure_assistant_encoder(self, encoder_choice: str, settings: dict | None) -> None:
+        """Qwen3-VL seul suffit à l'assistant : FIBO n'est chargé que si c'est impossible."""
+        if self.pipe is not None:
+            return
+        if encoder_choice.startswith("molmo2"):
+            self.load_model(settings=settings)
+            return
+        if not self.is_prompt_encoder_ready() and not self.load_prompt_encoder(
+            settings=settings
+        ):
+            self.load_model(settings=settings)
 
     @serialized_operation
     def describe_masked_region(
@@ -3233,8 +3793,8 @@ class FiboTurboEngine:
     ) -> dict:
         """Extrait un prompt descriptif uniquement à partir du crop de la zone masquée."""
         t0 = time.perf_counter()
-        if self.pipe is None:
-            self.load_model()
+        encoder_choice = normalize_settings(settings).get("prompt_encoder", "qwen3-vl")
+        self._ensure_assistant_encoder(encoder_choice, settings)
 
         orig_w, orig_h = image.size
         full_rgb = image.convert("RGB")
@@ -3257,7 +3817,6 @@ class FiboTurboEngine:
 
         instruction = assistant.description_instruction(language)
 
-        encoder_choice = normalize_settings(settings).get("prompt_encoder", "qwen3-vl")
         if encoder_choice.startswith("molmo2"):
             return self._describe_with_molmo(
                 vis_img=vis_img,
@@ -3268,8 +3827,7 @@ class FiboTurboEngine:
                 max_new_tokens=max_new_tokens,
             )
 
-        te = getattr(self.pipe, "text_encoder", None)
-        proc = getattr(self.pipe, "processor", None)
+        te, proc = self._qwen_components()
         if te is None or proc is None:
             raise RuntimeError("L'encodeur vision-langage (Qwen3-VL) n'est pas disponible dans le pipeline.")
 
@@ -3289,60 +3847,10 @@ class FiboTurboEngine:
                 logger.debug("Réinitialisation CUDA indisponible: %s", exc)
 
         inputs = proc(text=[prompt_txt], images=[vis_img], return_tensors="pt").to(target_dev)
-        eos_id = getattr(proc.tokenizer, "eos_token_id", None)
-        generated_ids = []
-
-        # Vérifier si forward accepte `cache` (transformers >=5.x) ou `past_key_values`
-        te_params = set()
-        try:
-            te_params = set(inspect.signature(te.forward).parameters.keys())
-        except Exception as exc:
-            logger.debug(
-                "Signature du text encoder indisponible; past_key_values utilisé: %s",
-                exc,
+        with self._assistant_vram_session(te):
+            extracted = self._run_qwen_decode(
+                te, proc, inputs, assistant.bounded_token_count(max_new_tokens)
             )
-        cache_kw = "cache" if "cache" in te_params else "past_key_values"
-
-        legacy_spec = getattr(self, "_active_legacy_spec", None)
-        qwen_streamer = getattr(te, "_lampyre_qwen_streamer", None)
-        qwen_resident_vram_mb = self._qwen_residency_budget_mb()
-        residency_ctx = (
-            qwen_streamer.temporary_vram_residency(
-                qwen_resident_vram_mb
-            )
-            if (qwen_resident_vram_mb > 0 and qwen_streamer is not None)
-            else hardware.nullcontext(0)
-        )
-        with (
-            torch.inference_mode(),
-            hardware.legacy_cuda_math_context(torch, legacy_spec),
-            residency_ctx as resident_count,
-        ):
-            if resident_count:
-                self.emit_log(
-                    f"[AIDE PROMPT] {resident_count} couche(s) Qwen3-VL résidentes en VRAM."
-                )
-            prefill_kwargs = {"use_cache": True}
-            if "logits_to_keep" in te_params:
-                prefill_kwargs["logits_to_keep"] = 1
-            out = te(**inputs, **prefill_kwargs)
-            past = getattr(out, "past_key_values", None)
-            next_tok = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
-            for _ in range(assistant.bounded_token_count(max_new_tokens)):
-                tok_id = int(next_tok.item())
-                if eos_id is not None and tok_id == eos_id:
-                    break
-                generated_ids.append(tok_id)
-                step_kwargs = {"input_ids": next_tok, "use_cache": True}
-                if past is not None:
-                    step_kwargs[cache_kw] = past
-                out = te(**step_kwargs)
-                past = getattr(out, "past_key_values", None)
-                next_tok = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
-
-        extracted = assistant.clean_generated_text(
-            proc.tokenizer.decode(generated_ids, skip_special_tokens=True)
-        )
 
         duration_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         peak_mb = None

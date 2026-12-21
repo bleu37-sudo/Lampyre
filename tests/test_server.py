@@ -482,6 +482,49 @@ class ServerEndpointTests(unittest.TestCase):
         finally:
             server._inference_lock.release()
 
+    def test_prompt_assistant_is_available_once_qwen_is_loaded_before_fibo(self):
+        server.engine.pipe = None
+        server._set_status(state="loading")
+        enhanced = {"enhanced_prompt": "Lumière douce.", "mode": "detailed", "valid_json": None}
+        with patch.object(server.engine, "is_prompt_encoder_ready", return_value=True):
+            self.assertTrue(self.client.get("/api/status").json()["prompt_ready"])
+            self.assertEqual(
+                self.client.post("/api/edit", json=self.edit_payload()).status_code, 503
+            )
+            with patch.object(server.engine, "enhance_prompt", return_value=enhanced):
+                response = self.client.post(
+                    "/api/enhance-prompt",
+                    json={"prompt": "Améliorer la lumière", "mode": "detailed"},
+                )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(server._status_snapshot()["state"], "loading")
+
+    def test_init_loads_qwen_first_then_fibo_after_releasing_gpu_lock(self):
+        server.engine.pipe = None
+        order = []
+
+        def load_qwen(**_kwargs):
+            order.append("qwen")
+            return True
+
+        def load_fibo(**_kwargs):
+            order.append(("fibo", server._status_snapshot()["state"]))
+
+        def gap():
+            order.append(("gap", server._inference_lock.locked()))
+
+        with (
+            patch.object(server.engine, "is_model_downloaded", return_value=True),
+            patch.object(server.engine, "load_prompt_encoder", side_effect=load_qwen),
+            patch.object(server.engine, "load_model", side_effect=load_fibo),
+            patch.object(server, "_wait_for_idle_gpu_queue", side_effect=gap),
+        ):
+            server._init_worker()
+
+        self.assertEqual(order, ["qwen", ("gap", False), ("fibo", "loading")])
+        self.assertEqual(server._status_snapshot()["state"], "ready")
+        self.assertFalse(server._inference_lock.locked())
+
     def test_init_reload_reuses_compatible_model_instead_of_unloading(self):
         with (
             patch.object(server.engine, "is_model_downloaded", return_value=True),
