@@ -196,6 +196,23 @@ class FrontendContractTests(unittest.TestCase):
         self.assertIn('addEventListener("keydown"', self.script)
         self.assertIn("--prompt-input-height", self.styles)
 
+    def test_mobile_toolbar_keeps_header_and_prompt_actions_compact(self):
+        mobile_start = self.styles.index("@media (max-width: 760px)")
+        mobile_end = self.styles.index("@media (max-width: 480px)", mobile_start)
+        mobile_styles = self.styles[mobile_start:mobile_end]
+        self.assertIn("body { height: 100dvh; }", mobile_styles)
+        self.assertIn("header {", mobile_styles)
+        self.assertIn("height: 54px;", mobile_styles)
+        self.assertIn("flex-wrap: nowrap;", mobile_styles)
+        self.assertIn(".telemetry-strip { display: none; }", mobile_styles)
+        self.assertIn("overflow-x: auto;", mobile_styles)
+        self.assertIn("#promptHelperBtn {", mobile_styles)
+        self.assertIn("font-size: 0;", mobile_styles)
+        self.assertIn("bottom: 58px;", mobile_styles)
+        self.assertIn("calc(7px + env(safe-area-inset-bottom))", mobile_styles)
+        self.assertIn("min-height: 0;", self.styles)
+        self.assertIn("flex: 0 0 auto;", self.styles)
+
     def test_applying_enhanced_prompt_keeps_editor_open_and_resets_result(self):
         start = self.script.index("function applyEnhancedPrompt(runAfter = false)")
         end = self.script.index("function cancelPromptEnhancement()", start)
@@ -399,7 +416,6 @@ class FrontendContractTests(unittest.TestCase):
             "optHRDilation",
             "optHRFeather",
             "optHRTileCoverage",
-            "optHRMaskAuto",
             "optPromptCondense",
         ):
             self.assertIn(f'id="{setting_id}"', self.html)
@@ -412,14 +428,22 @@ class FrontendContractTests(unittest.TestCase):
             "hr_dilation_px",
             "hr_feather_px",
             "hr_tile_min_coverage",
-            "hr_mask_selection_auto",
             "prompt_condense",
         ):
             self.assertIn(setting, self.script)
-        toolbar = self.html[
-            self.html.index('id="maskToolbar"'):self.html.index('id="settingsDrawer"')
-        ]
-        self.assertIn('id="optHRMaskAuto"', toolbar)
+
+    def test_header_mask_mode_button_cycles_and_is_sent_per_edit(self):
+        header = self.html[self.html.index("<header>"):self.html.index("</header>")]
+        self.assertIn('id="maskModeBtn"', header)
+        self.assertIn('data-action="cycleMaskMode"', header)
+        self.assertIn(">Masque AUTO<", header)
+        self.assertIn('MASK_MODES = ["auto", "semi_auto", "manual"]', self.script)
+        for label in ("Masque Semi-Auto", "Masque Manuel"):
+            self.assertIn(label, self.script)
+        self.assertIn("mask_mode: maskMode", self.script)
+        self.assertIn("createEmptyMaskCanvas()", self.script)
+        self.assertIn("body:not(.mask-manual) #maskToolbar { display: none; }", self.styles)
+        self.assertNotIn("optHRMaskAuto", self.source)
 
     def test_resolution_modal_uses_a_slider_and_explains_compute_time(self):
         self.assertIn("Choisir la résolution de l’image", self.source)

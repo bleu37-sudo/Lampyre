@@ -749,7 +749,7 @@
       document.getElementById("importMaskBtn").disabled = isProcessing || !imageLoaded;
       document.getElementById("saveMaskBtn").disabled = isProcessing || !imageLoaded;
       document.getElementById("invertMaskBtn").disabled = isProcessing || !imageLoaded;
-      document.getElementById("optHRMaskAuto").disabled = isProcessing;
+      document.getElementById("maskModeBtn").disabled = isProcessing;
       document.getElementById("saveBtn").disabled = isProcessing || !imageLoaded;
       document.getElementById("closeImageBtn").disabled = isProcessing || !imageLoaded;
       document.getElementById("upscaleBtn").disabled = gpuWorkLocked || !imageLoaded;
@@ -1633,6 +1633,7 @@
       if (renderVersionsPanel && versions.length > 0) renderVersionsPanel();
       renderPromptHistory();
       updatePromptEditorControls();
+      updateMaskModeUi();
       try {
         localStorage.setItem(LANGUAGE_STORAGE_KEY, language);
       } catch (_) {}
@@ -1676,9 +1677,6 @@
     });
 
     document.getElementById("compareRefSelect").addEventListener("change", refreshCompareSource);
-    document.getElementById("optHRMaskAuto").addEventListener("change", () => {
-      if (!isProcessing) saveSettings(false);
-    });
     document.getElementById("compareSlider").addEventListener("input", (event) => {
       updateCompare(event.target.value);
     });

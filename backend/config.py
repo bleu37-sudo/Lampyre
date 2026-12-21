@@ -71,6 +71,9 @@ LEGACY_HQ_SETTINGS = {
 }
 HQ_OVERLAP_CHOICES = (64, 96, 128)
 EDIT_MODES = ("standard", "tiles", "global_then_hr_tiles")
+# Choix du masque propre à chaque utilisateur, transmis avec chaque retouche
+# et jamais enregistré dans config.json.
+MASK_MODES = ("auto", "semi_auto", "manual")
 MODEL_VARIANTS = ("official", "hybrid_nf4", "full_nf4")
 HR_SETTING_ALIASES = {
     "auto_hr_enabled": "hr_auto_enabled",
@@ -276,6 +279,11 @@ def normalize_settings(settings: dict | None) -> dict[str, Any]:
     ):
         if key in source:
             normalized[key] = _boolean(source[key], key)
+    if "mask_mode" in source:
+        value = str(source["mask_mode"]).strip().lower().replace("-", "_")
+        if value in MASK_MODES:
+            normalized["mask_mode"] = value
+            normalized["hr_mask_selection_auto"] = value != "semi_auto"
     normalized.update(normalize_low_vram_settings(source))
     return normalized
 
@@ -345,6 +353,7 @@ def save_config(config: dict[str, Any]) -> dict[str, Any]:
     global _cached_config, _cached_mtime_ns
     os.makedirs(DATA_DIR, exist_ok=True)
     settings = normalize_settings((config or {}).get("settings") or {})
+    settings.pop("mask_mode", None)
     merged: dict[str, Any] = {
         "hf_token": str((config or {}).get("hf_token") or "").strip(),
         "settings": {**DEFAULT_SETTINGS, **settings},

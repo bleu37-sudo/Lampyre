@@ -569,8 +569,8 @@
       const cancelBtn = document.getElementById("cancelHQBtn");
       cancelBtn.disabled = false;
       cancelBtn.textContent = language === "en"
-        ? "Request cancellation"
-        : "Demander l'annulation";
+        ? "Stop processing"
+        : "Arrêter le traitement";
       cancelBtn.style.display = "none";
       document.getElementById("processingOverlay").classList.remove("active");
     }
@@ -618,13 +618,17 @@
       resolutionCheckPending = true;
       let promptText = document.getElementById("promptInput").value.trim();
       const s = readSettingsFromForm();
-      const hasMask = maskHasPixels();
+      const usePaintedMask = maskMode === "manual";
+      const hasMask = usePaintedMask && maskHasPixels();
 
       if (!hasMask && !promptText) {
         resolutionCheckPending = false;
-        showToast(tr(
+        showToast(usePaintedMask ? tr(
           "No mask is selected and the prompt is empty. Draw an area or describe an edit for the whole image.",
           "Aucun masque sélectionné et prompt vide : dessinez une zone ou décrivez la retouche de l'image entière."
+        ) : tr(
+          "The prompt is empty: describe the edit, the mask will be found from the changes.",
+          "Prompt vide : décrivez la retouche, le masque sera déduit des modifications."
         ), "err");
         return;
       }
@@ -672,7 +676,7 @@
       try {
         [imageBlob, maskBlob] = await Promise.all([
           canvasToBlob(imgCanvas),
-          canvasToBlob(createBinaryMaskCanvas()),
+          canvasToBlob(usePaintedMask ? createBinaryMaskCanvas() : createEmptyMaskCanvas()),
         ]);
       } catch (estimateError) {
         resolutionCheckPending = false;
@@ -713,7 +717,7 @@
             steps: s.steps,
             seed: renderSeed,
             reference_count: 1,
-            settings: { ...s, seed: renderSeed },
+            settings: { ...s, seed: renderSeed, mask_mode: maskMode },
             resolution_policy: "native",
             progress_id: createTileProgressId(),
           };
@@ -830,7 +834,7 @@
         applyBtn.textContent = tr("Apply", "Appliquer");
         const cancelBtn = document.getElementById("cancelHQBtn");
         cancelBtn.disabled = false;
-        cancelBtn.textContent = language === "en" ? "Request cancellation" : "Demander l'annulation";
+        cancelBtn.textContent = language === "en" ? "Stop processing" : "Arrêter le traitement";
         cancelBtn.style.display = "none";
         serverProcessing = false;
         editCancellationRequested = false;
@@ -858,7 +862,7 @@
         editCancellationRequested = false;
         showToast(tr("Error: ", "Erreur : ") + err.message, "err");
         btn.disabled = false;
-        btn.textContent = language === "en" ? "Request cancellation" : "Demander l'annulation";
+        btn.textContent = language === "en" ? "Stop processing" : "Arrêter le traitement";
       }
     }
 
@@ -1020,7 +1024,7 @@
       } finally {
         const cancelBtn = document.getElementById("cancelHQBtn");
         cancelBtn.disabled = false;
-        cancelBtn.textContent = language === "en" ? "Request cancellation" : "Demander l'annulation";
+        cancelBtn.textContent = language === "en" ? "Stop processing" : "Arrêter le traitement";
         cancelBtn.style.display = "none";
         serverProcessing = false;
         editCancellationRequested = false;

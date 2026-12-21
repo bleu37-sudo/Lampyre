@@ -194,6 +194,15 @@ def edit_image(
     engine.last_vhr_global_image = None
     t0 = time.perf_counter()
     engine._check_cancelled()
+    mask_mode = (settings or {}).get("mask_mode")
+    if mask_mode in ("auto", "semi_auto"):
+        mask = Image.new("L", image.size, 0)
+        engine.emit_log(
+            "[MASQUE] Mode "
+            f"{'AUTO' if mask_mode == 'auto' else 'Semi-Auto'} : masque peint ignoré, "
+            "zone déterminée par les différences"
+            + (" (choix automatique)." if mask_mode == "auto" else " (propositions à valider).")
+        )
     image, mask, settings, resolution = engine.prepare_edit_resolution(
         image=image,
         mask=mask,

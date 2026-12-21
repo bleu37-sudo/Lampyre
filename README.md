@@ -169,11 +169,20 @@ mesures. Le test `Tester_Images.bat` rapporte, pour chaque image, le ΔE00 et la
 dominante (ΔL/Δa/Δb) des parties du masque non redessinées ; au-delà de 2 ΔE00
 (seuil perceptible pour un œil exercé), le cas passe en ALERTE.
 
-Sans masque peint, la case **Mode Auto** de la barre d'outils du masque
-(active par défaut) choisit automatiquement le masque de différences
-« Équilibré », qui suit la forme de chaque élément modifié (jamais un rectangle
-englobant) et ignore les sujets nets simplement redessinés. Décochée, les trois
-propositions sont affichées pour validation manuelle. Un long prompt libre est
+Le bouton **Masque AUTO** de la barre de titre (actif par défaut) change à
+chaque clic de mode ; le choix est mémorisé dans le navigateur de chaque
+utilisateur et transmis avec chacune de ses retouches :
+
+- **Masque AUTO** : la fenêtre d'outils du masque est masquée et le masque
+  peint ignoré ; le masque de différences « Équilibré », qui suit la forme de
+  chaque élément modifié (jamais un rectangle englobant) et ignore les sujets
+  nets simplement redessinés, est choisi automatiquement ;
+- **Masque Semi-Auto** : même détection, mais les trois propositions de masque
+  sont affichées pour validation manuelle ;
+- **Masque Manuel** : la fenêtre d'outils du masque est affichée et la
+  retouche se limite au masque peint.
+
+Un long prompt libre est
 par ailleurs reformulé par Qwen3-VL en une instruction courte qui nomme chaque
 élément à modifier (option désactivable dans les réglages).
 

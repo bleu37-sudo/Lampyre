@@ -84,6 +84,16 @@ class SettingsValidationTests(unittest.TestCase):
         self.assertTrue(DEFAULT_SETTINGS["hr_mask_selection_auto"])
         self.assertTrue(DEFAULT_SETTINGS["prompt_condense"])
 
+    def test_mask_mode_drives_vhr_mask_selection_and_is_never_saved(self):
+        self.assertNotIn("mask_mode", normalize_settings({}))
+        self.assertNotIn("mask_mode", normalize_settings({"mask_mode": "bogus"}))
+        for mode, auto in (("auto", True), ("semi-auto", False), ("manual", True)):
+            normalized = normalize_settings(
+                {"mask_mode": mode, "hr_mask_selection_auto": not auto}
+            )
+            self.assertEqual(normalized["mask_mode"], mode.replace("-", "_"))
+            self.assertIs(normalized["hr_mask_selection_auto"], auto)
+
     def test_legacy_hq_boolean_selects_tile_mode(self):
         normalized = normalize_settings({"hq_mode": True})
         self.assertTrue(normalized["hq_mode"])

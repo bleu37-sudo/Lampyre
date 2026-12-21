@@ -55,6 +55,7 @@
         <option value="fr">FR</option>
         <option value="en">EN</option>
       </select>
+      <button class="secondary mask-mode-btn active" id="maskModeBtn" type="button" data-action="cycleMaskMode" data-mask-mode="auto" aria-pressed="true">Masque AUTO</button>
       <button class="secondary" id="versionsToggleBtn" data-action="toggleVersionsPanel" disabled><span>Versions (<span id="versionsCount">0</span>)</span></button>
       <button class="secondary" id="settingsToggleBtn" data-action="toggleSettingsDrawer">Réglages &amp; VRAM</button>
       <button class="secondary" id="openFileBtn" data-action="openFilePicker">Ouvrir une photo</button>
@@ -106,7 +107,7 @@
       </section>
       <p class="proc-hint">Le rendu est en cours. L'interface reste disponible pour consulter le projet ou demander son arrêt.</p>
       <div class="proc-log" id="procLog">Préparation du crop et envoi au moteur FIBO 2.0...</div>
-      <button class="secondary" id="cancelHQBtn" type="button" data-action="cancelHQEdit" style="display:none;">Demander l'annulation</button>
+      <button class="secondary" id="cancelHQBtn" type="button" data-action="cancelHQEdit" style="display:none;">Arrêter le traitement</button>
     </div>
   </div>
 
@@ -352,12 +353,6 @@
             <label for="maskHue">Teinte</label>
             <input type="range" id="maskHue" min="0" max="360" value="0" />
           </div>
-        </div>
-        <div class="mask-tools-row">
-          <label class="checkbox-row mask-auto-toggle" title="Choisit automatiquement le masque VHR quand aucun masque n'est dessiné" aria-label="Choisit automatiquement le masque VHR quand aucun masque n'est dessiné">
-            <input type="checkbox" id="optHRMaskAuto" checked />
-            <span>Mode Auto</span>
-          </label>
         </div>
       </div>
 

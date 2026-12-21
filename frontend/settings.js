@@ -12,7 +12,6 @@ function applySettingsToForm(s) {
       document.getElementById("optHQOverlap").value = String(s.hq_overlap_px == null ? 96 : s.hq_overlap_px);
       document.getElementById("optHQFallback").checked = s.hq_fallback_to_current !== false;
       document.getElementById("optHRAuto").checked = Boolean(s.hr_auto_enabled);
-      document.getElementById("optHRMaskAuto").checked = s.hr_mask_selection_auto !== false;
       document.getElementById("optPromptCondense").checked = s.prompt_condense !== false;
       document.getElementById("optHRAutoThreshold").value = s.hr_auto_threshold_mp == null ? 16 : s.hr_auto_threshold_mp;
       document.getElementById("optHRGlobalSide").value = s.hr_global_max_side == null ? 1024 : s.hr_global_max_side;
@@ -68,7 +67,6 @@ function applySettingsToForm(s) {
         hq_tile_batch_size: 1,
         hq_fallback_to_current: document.getElementById("optHQFallback").checked,
         hr_auto_enabled: document.getElementById("optHRAuto").checked,
-        hr_mask_selection_auto: document.getElementById("optHRMaskAuto").checked,
         prompt_condense: document.getElementById("optPromptCondense").checked,
         hr_auto_threshold_mp: Number(document.getElementById("optHRAutoThreshold").value || 16),
         hr_global_max_side: Number(document.getElementById("optHRGlobalSide").value || 1024),
@@ -236,4 +234,58 @@ function applySettingsToForm(s) {
       }
     }
 
+    const MASK_MODES = ["auto", "semi_auto", "manual"];
+    let maskMode = "auto";
 
+    function updateMaskModeUi() {
+      const button = document.getElementById("maskModeBtn");
+      const labels = {
+        auto: tr("AUTO Mask", "Masque AUTO"),
+        semi_auto: tr("Semi-Auto Mask", "Masque Semi-Auto"),
+        manual: tr("Manual Mask", "Masque Manuel"),
+      };
+      const titles = {
+        auto: tr(
+          "The edited area is detected and chosen automatically. Click for Semi-Auto.",
+          "La zone retouchée est détectée et choisie automatiquement. Cliquez pour Semi-Auto."
+        ),
+        semi_auto: tr(
+          "The detected masks are proposed for validation. Click for Manual.",
+          "Les masques détectés sont proposés pour validation. Cliquez pour Manuel."
+        ),
+        manual: tr(
+          "Paint the mask yourself with the mask tools. Click for AUTO.",
+          "Peignez vous-même le masque avec les outils de masque. Cliquez pour AUTO."
+        ),
+      };
+      button.textContent = labels[maskMode];
+      button.title = titles[maskMode];
+      button.dataset.maskMode = maskMode;
+      button.classList.toggle("active", maskMode === "auto");
+      button.setAttribute("aria-pressed", maskMode === "auto" ? "true" : "false");
+      document.body.classList.toggle("mask-manual", maskMode === "manual");
+    }
+
+    function cycleMaskMode() {
+      if (isProcessing) return;
+      maskMode = MASK_MODES[(MASK_MODES.indexOf(maskMode) + 1) % MASK_MODES.length];
+      if (maskMode !== "manual") {
+        drawing = false;
+        lassoPoints = [];
+        rectangleStart = null;
+        rectangleEnd = null;
+        brushCursor.style.display = "none";
+        document.getElementById("selectionRectangle").style.display = "none";
+      }
+      updateMaskModeUi();
+    }
+
+    function createEmptyMaskCanvas() {
+      const tmp = document.createElement("canvas");
+      tmp.width = maskCanvas.width;
+      tmp.height = maskCanvas.height;
+      const tCtx = tmp.getContext("2d");
+      tCtx.fillStyle = "#000000";
+      tCtx.fillRect(0, 0, tmp.width, tmp.height);
+      return tmp;
+    }

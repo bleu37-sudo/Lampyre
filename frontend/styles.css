@@ -25,6 +25,7 @@
 
     header {
       height: 58px;
+      flex: 0 0 auto;
       background: var(--surface);
       border-bottom: 1px solid var(--border);
       padding: 0 18px;
@@ -59,10 +60,8 @@
       padding-top: 1px;
       border-top: 1px solid rgba(46, 50, 63, 0.7);
     }
-    .mask-toolbar .mask-auto-toggle {
-      margin-bottom: 0;
-      font-size: 0.78rem;
-    }
+    body:not(.mask-manual) #maskToolbar { display: none; }
+    body:not(.mask-manual) #maskCanvas { visibility: hidden; pointer-events: none; }
     .mask-drag-handle {
       cursor: grab;
       touch-action: none;
@@ -165,9 +164,17 @@
     button.secondary:hover:not(:disabled), a.btn-link.secondary:hover { background: #2c303c; }
     button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
 
-    .content-shell { flex: 1; display: flex; overflow: hidden; position: relative; }
+    .content-shell {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      overflow: hidden;
+      position: relative;
+    }
     main {
       flex: 1;
+      min-width: 0;
+      min-height: 0;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -961,6 +968,10 @@
     }
 
     .toolbar {
+      flex: 0 0 auto;
+      width: 100%;
+      position: relative;
+      z-index: 30;
       background: var(--surface);
       border-top: 1px solid var(--border);
       padding: 10px 18px;
@@ -1267,20 +1278,78 @@
     }
 
     @media (max-width: 760px) {
-      header { height: auto; min-height: 58px; padding: 8px 12px; flex-wrap: wrap; }
-      .telemetry-strip { order: 3; width: 100%; }
-      .hardware-line { max-width: calc(100vw - 42px); }
-      .header-actions { gap: 5px; flex-wrap: wrap; justify-content: flex-end; }
+      body { height: 100dvh; }
+      header {
+        height: 54px;
+        min-height: 54px;
+        padding: 6px 8px;
+        gap: 8px;
+        flex-wrap: nowrap;
+        overflow: hidden;
+      }
+      .brand-logo { width: 36px; height: 36px; }
+      .telemetry-strip { display: none; }
+      .header-actions {
+        min-width: 0;
+        gap: 5px;
+        flex: 1 1 auto;
+        flex-wrap: nowrap;
+        justify-content: flex-start;
+        overflow-x: auto;
+        overflow-y: hidden;
+        scrollbar-width: none;
+        -webkit-overflow-scrolling: touch;
+      }
+      .header-actions::-webkit-scrollbar { display: none; }
+      .header-actions > * { flex: 0 0 auto; }
+      .header-actions button,
+      .header-actions select { height: 34px; padding: 6px 9px; }
+      #versionsToggleBtn {
+        order: -5;
+        position: sticky;
+        left: 0;
+        z-index: 1;
+        box-shadow: 6px 0 8px -4px rgba(0, 0, 0, 0.6);
+      }
+      #versionsToggleBtn:disabled {
+        opacity: 1;
+        color: rgba(255, 255, 255, 0.4);
+      }
+      #openFileBtn { order: -4; }
+      #maskModeBtn { order: -3; }
+      #settingsToggleBtn { order: -2; }
+      #uiLanguage { order: -1; }
       .mask-toolbar { left: 0; bottom: 8px; padding: 6px; gap: 5px; }
       .mask-tools-row { flex-wrap: wrap; }
       .mask-toolbar .tool-group { padding: 3px 6px; gap: 5px; }
       .mask-toolbar .tool-group input[type="range"] { width: 64px; }
-      .toolbar { padding: 8px; gap: 6px; }
-      .prompt-controls { flex-basis: 100%; }
+      .toolbar {
+        padding: 7px 8px calc(7px + env(safe-area-inset-bottom));
+        gap: 6px;
+        flex-wrap: nowrap;
+      }
+      .prompt-controls { flex: 1 1 auto; min-width: 0; gap: 6px; }
+      #promptHelperBtn {
+        width: 34px;
+        min-width: 34px;
+        padding: 6px;
+        justify-content: center;
+        overflow: hidden;
+        font-size: 0;
+      }
+      #promptHelperBtn svg { width: 17px; height: 17px; }
+      #applyBtn { flex: 0 0 auto; padding: 7px 9px; }
+      .render-count-control { flex: 0 0 auto; }
+      .render-count-control button {
+        min-width: 28px;
+        height: 34px;
+        padding: 4px 7px;
+      }
+      .render-count-control output { min-width: 22px; padding: 0 4px; }
       .prompt-editor-shell.expanded {
         left: 8px;
         right: 8px;
-        bottom: 104px;
+        bottom: 58px;
         height: min(66.67vh, calc(100vh - 120px));
       }
       .prompt-editor-shell.expanded .prompt-editor-header {
@@ -1302,6 +1371,11 @@
       .prompt-json-status {
         display: none;
       }
+    }
+
+    @media (max-width: 480px) {
+      .brand > .brand-link > span { display: none; }
+      .brand-link { gap: 0; }
     }
 
     #splashScreen {
